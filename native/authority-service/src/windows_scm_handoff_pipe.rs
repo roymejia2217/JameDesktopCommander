@@ -283,12 +283,14 @@ mod tests {
         .unwrap()
     }
     fn unique_name() -> Vec<u16> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         format!(
-            r"\\.\pipe\JDC-T011-SCM-HANDOFF-{}-{suffix}",
+            r"\\.\pipe\JDC-T011-SCM-HANDOFF-{}-{suffix}-{sequence}",
             std::process::id()
         )
         .encode_utf16()
@@ -340,6 +342,66 @@ mod tests {
         let actual = server.receive(current, &sid).unwrap();
         assert_eq!(actual.encode(), handoff.encode());
     }
+    // NPFS checks the initial server open against its DACL on some hosts.
+    // Create with only the actual test principal and SYSTEM authorized,
+    // then install and observe the exact restricted DACL BEFORE client open.
+    // This is a local fixture; real SCM creation uses separate principals.
+    fn limited_test_server(
+        name: &[u16],
+        sid: &str,
+        final_sd: &super::super::Local,
+        max_instances: u32,
+    ) -> HandoffPipe {
+        use super::super::{dacl, descriptor_for_sids, object_security};
+        use windows_sys::Win32::{
+            Foundation::GetLastError,
+            Security::{
+                Authorization::{SetSecurityInfo, SE_KERNEL_OBJECT},
+                DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            },
+            Storage::FileSystem::WRITE_DAC,
+        };
+        let initial = descriptor_for_sids(sid, None, FILE_ALL_ACCESS).unwrap();
+        let raw = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_INBOUND
+                    | FILE_FLAG_FIRST_PIPE_INSTANCE
+                    | FILE_FLAG_OVERLAPPED
+                    | WRITE_DAC,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                max_instances,
+                0,
+                256,
+                0,
+                &attributes(&initial),
+            )
+        };
+        assert_ne!(
+            raw,
+            INVALID_HANDLE_VALUE,
+            "test server creation Win32 error {}",
+            unsafe { GetLastError() }
+        );
+        let pipe = HandoffPipe(owned(raw).unwrap());
+        let owner = object_security(pipe.0.as_handle()).unwrap().0;
+        verify_security(pipe.0.as_handle(), &owner, &initial).unwrap();
+        let status = unsafe {
+            SetSecurityInfo(
+                pipe.0.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl(final_sd).unwrap(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, 0, "test restricted DACL installation");
+        verify_security(pipe.0.as_handle(), &owner, final_sd).unwrap();
+        pipe
+    }
+
     #[test]
     fn limited_client_acl_admits_create_file_without_generic_write() {
         use super::super::{descriptor_for_sids, sid_string};
@@ -356,7 +418,7 @@ mod tests {
         let old =
             descriptor_for_sids("S-1-0-0", Some((&sid, old_rights)), FILE_ALL_ACCESS).unwrap();
         let old_name = unique_name();
-        let _old_server = HandoffPipe::create_raw(&old_name, &attributes(&old)).unwrap();
+        let _old_server = limited_test_server(&old_name, &sid, &old, 1);
         // Reproduce the exact previous request, not the new access mask.
         let raw = unsafe {
             CreateFileW(
@@ -390,19 +452,7 @@ mod tests {
         let instance_name = unique_name();
         let sa = attributes(&revised);
         let flags = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        let _first = owned(unsafe {
-            CreateNamedPipeW(
-                instance_name.as_ptr(),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                flags,
-                2,
-                0,
-                256,
-                0,
-                &sa,
-            )
-        })
-        .unwrap();
+        let _first = limited_test_server(&instance_name, &sid, &revised, 2);
         let second = unsafe {
             CreateNamedPipeW(
                 instance_name.as_ptr(),
@@ -429,7 +479,7 @@ mod tests {
             WRITE_OWNER,
         ] {
             let name = unique_name();
-            let _server = HandoffPipe::create_raw(&name, &attributes(&revised)).unwrap();
+            let _server = limited_test_server(&name, &sid, &revised, 1);
             let raw = unsafe {
                 CreateFileW(
                     name.as_ptr(),
@@ -452,7 +502,7 @@ mod tests {
             );
         }
         let name = unique_name();
-        let server = HandoffPipe::create_raw(&name, &attributes(&revised)).unwrap();
+        let server = limited_test_server(&name, &sid, &revised, 1);
         let pin = current_pin();
         let expected = handoff(Stamp::capture(pin.as_handle()).unwrap());
         let _client = send_frame(&name, expected.encode().as_bytes())

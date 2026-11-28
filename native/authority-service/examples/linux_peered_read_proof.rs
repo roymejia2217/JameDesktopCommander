@@ -703,6 +703,16 @@ mod proof {
         Ok(())
     }
 
+    // Never pass a caller's regular log file across the SDK's credential,
+    // mount and AppArmor transitions. Node validates its standard handles at
+    // startup; anonymous pipes keep diagnostics independent of file custody.
+    fn configure_sdk_output(command: &mut Command) -> Result<std::io::PipeReader, &'static str> {
+        let (reader, writer) = io(std::io::pipe())?;
+        command.stdout(Stdio::from(io(writer.try_clone())?));
+        command.stderr(Stdio::from(writer));
+        Ok(reader)
+    }
+
     fn issue(
         issuer_socket: &Path,
         client_socket: &Path,
@@ -757,9 +767,31 @@ mod proof {
         };
         // Only the non-SDK control uses CommandExt::uid directly. The SDK
         // must create its namespace while still root, before dropping IDs.
+        let diagnostics = if sdk.is_some() {
+            Some(configure_sdk_output(&mut command)?)
+        } else {
+            None
+        };
         let mut child = io(command.spawn())?;
-        // Release the builder's copy of the child-side readiness endpoint.
+        // Release the builder's copy of the child-side readiness endpoint
+        // and diagnostic writers before waiting for the child.
         drop(command);
+        // Drain continuously so bounded startup cannot deadlock on a full
+        // pipe. Only the trusted issuer writes to the runner's log file.
+        let drain = match diagnostics {
+            Some(mut reader) => match std::thread::Builder::new()
+                .name("sdk-diagnostics".into())
+                .spawn(move || std::io::copy(&mut reader, &mut std::io::stderr()))
+            {
+                Ok(thread) => Some(thread),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("E_PEER_SDK_DIAGNOSTIC_THREAD");
+                }
+            },
+            None => None,
+        };
         let outcome = (|| {
             let raw =
                 unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0u32) };
@@ -812,6 +844,13 @@ mod proof {
         if outcome.is_err() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(thread) = drain {
+            match thread.join() {
+                Ok(Ok(_)) => {}
+                _ if outcome.is_ok() => return Err("E_PEER_SDK_DIAGNOSTIC_IO"),
+                _ => {}
+            }
         }
         outcome
     }
@@ -1011,6 +1050,21 @@ mod proof {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn sdk_diagnostic_output_uses_anonymous_pipes_and_preserves_both_streams() {
+            // The real child checks its own kernel descriptor types, not
+            // the command-builder configuration or a synthetic marker.
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "test -p /proc/self/fd/1 && test -p /proc/self/fd/2 && printf stdout && printf stderr >&2"]);
+            let mut reader = configure_sdk_output(&mut command).unwrap();
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let mut output = String::new();
+            reader.read_to_string(&mut output).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(output, "stdoutstderr");
+        }
 
         #[test]
         fn descriptor_transfer_preserves_identity_but_rejects_host_mount() {

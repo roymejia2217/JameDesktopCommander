@@ -1,6 +1,8 @@
 //! CI-only admitted NTFS adapter. No shipping entrypoint, generic grant,
 //! caller-selected mutation path, or policy administration interface.
-use super::{serve_fresh_sdk_mutations, AtomicBool, JournaledDomain, Operation, Phase};
+use super::{
+    serve_fresh_sdk_mutations, AtomicBool, JournaledDomain, Operation, Phase, ReadyDomain,
+};
 use crate::{
     windows_managed_volume::{sid_bytes, valid_drive, valid_guid_root, VerifiedVolume},
     windows_mutation_pipe::MutationPipe,
@@ -48,7 +50,7 @@ impl Admission {
             owner: (*owner).into(),
         })
     }
-    fn open(&self) -> Result<JournaledDomain, IdentityDenied> {
+    fn open(&self) -> Result<ReadyDomain, IdentityDenied> {
         JournaledDomain::open_verified_windows(
             &self.drive,
             &self.guid,
@@ -56,6 +58,7 @@ impl Admission {
             &self.owner,
             DOMAIN,
         )
+        .and_then(JournaledDomain::into_ready)
         .map_err(|_| IdentityDenied)
     }
     fn root(&self) -> &Path {
@@ -82,7 +85,7 @@ impl Admission {
 /// must protect and pin the manifest, pipe, and job before invoking this.
 pub struct ScmAdmittedStorage {
     spec: Admission,
-    domain: JournaledDomain,
+    domain: ReadyDomain,
     cancellation: bool,
 }
 impl ScmAdmittedStorage {

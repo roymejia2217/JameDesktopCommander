@@ -1140,11 +1140,21 @@ native tests passed, including strict SCM-feature Clippy. The existing
 mandatory hosted admitted-storage test now includes all four boundaries
 (unarmed, armed, staged, published); hosted results remain unverified.
 
-Limitations: reconciliation is currently an explicit nonshipping test
-entrypoint, not production startup or a public MCP operation. Unknown
-preexisting stages remain fail closed, even with an unarmed intent; no
-automatic deletion of an unidentified object, reset or operator-granted
-outcome is authorized. Unsupported anonymous staging or retention
+Startup integration: a fresh exclusive JournaledDomain transitions into
+a ReadyDomain only after reconciliation. The SCM admitted-storage adapter
+and Linux hosted SDK service perform this transition before opening their
+IPC listeners. The four-boundary hosted recovery case now exercises the
+same startup transition. A local regression confirms pending intent is
+reconciled before any new operation, while an unexplained stage blocks
+readiness, preserves bytes and releases the failed owner's lock. Native
+Linux: 43 passed, 10 ignored; Windows: 71 passed, 14 ignored; Windows
+SCM binary: 17 passed, 1 ignored; strict Clippy on both and SCM feature.
+This is still the fixed nonshipping service admission path; it is not an
+installed production bootstrap or a public MCP recovery command.
+
+Limitations: unknown preexisting stages remain fail closed, even with
+an unarmed intent; no automatic deletion of an unidentified object,
+reset or operator-granted outcome is authorized. Unsupported anonymous staging or retention
 operations cannot grant publication. Independent protected-volume
 acceptance, durable identity/anti-rollback across power loss, and review
 of the recovery lifecycle remain release gates. This change cannot close

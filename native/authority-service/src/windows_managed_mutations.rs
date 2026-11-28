@@ -576,7 +576,6 @@ impl Domain {
         }
     }
 
-    #[cfg(test)]
     fn remove_recovery_stage(&self, expected: ObjectStamp) -> Result<(), MutationError> {
         // Exclusive handle: never delete a path or an object with aliases.
         if let Some(file) = self.recovery_file(STAGE, FILE_GENERIC_READ | DELETE, 0)? {
@@ -589,7 +588,6 @@ impl Domain {
         self.require_clear_stage()
     }
 
-    #[cfg(test)]
     pub(super) fn recover(
         &self,
         evidence: &[u8],

@@ -88,7 +88,6 @@ impl ObjectStamp {
         out.extend_from_slice(&self.digest);
     }
 
-    #[cfg(test)]
     fn decode(input: &mut &[u8]) -> Option<Self> {
         let (stamp, tail) = input.split_at_checked(48)?;
         *input = tail;
@@ -145,7 +144,6 @@ impl RecoveryWitness {
         bytes
     }
 
-    #[cfg(test)]
     pub(super) fn decode(mut bytes: &[u8]) -> Result<Self, MutationError> {
         fn name<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
             let (&len, rest) = bytes.split_first()?;
@@ -176,7 +174,6 @@ impl RecoveryWitness {
         parse().ok_or(MutationError::RecoveryRequired)
     }
 
-    #[cfg(test)]
     pub(super) fn classify(
         &self,
         source: Option<ObjectStamp>,

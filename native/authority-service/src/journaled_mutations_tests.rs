@@ -436,6 +436,63 @@ fn restart_recovers_real_exit_before_stage_is_linked_without_unidentified_entry(
 }
 
 #[test]
+fn startup_only_returns_a_ready_owner_after_reconciliation() {
+    let f = Fixture::new();
+    let db = f.0.join("policy.sqlite3");
+    let mut journal = Journal::open_existing(&db, ID).unwrap();
+    journal.begin_recoverable(1, 1, [9; 32]).unwrap();
+    drop(journal);
+    let ready: ReadyDomain = f.open().into_ready().unwrap();
+    assert_eq!(f.state().phase, Phase::Rejected);
+    assert_eq!(
+        run(
+            &ready,
+            1,
+            Operation::Create {
+                name: "a",
+                bytes: b"REPLAY"
+            }
+        ),
+        Err(MutationError::Denied)
+    );
+    run(
+        &ready,
+        2,
+        Operation::Create {
+            name: "a",
+            bytes: b"NEXT",
+        },
+    )
+    .unwrap();
+    drop(ready);
+
+    // A terminal journal alone is insufficient: a foreign stage must
+    // block readiness, preserve bytes, and release the exclusive owner.
+    let stage = f.0.join("objects/.jdc-stage");
+    fs::write(&stage, b"UNKNOWN").unwrap();
+    let before = f.state();
+    assert!(matches!(
+        f.open().into_ready(),
+        Err(MutationError::RecoveryRequired)
+    ));
+    assert_eq!(f.state(), before);
+    assert_eq!(fs::read(&stage).unwrap(), b"UNKNOWN");
+    let reopened = f.open();
+    assert_eq!(
+        run(
+            &reopened,
+            3,
+            Operation::Create {
+                name: "b",
+                bytes: b"NEVER"
+            }
+        ),
+        Err(MutationError::RecoveryRequired)
+    );
+    assert!(!f.0.join("objects/b").exists());
+}
+
+#[test]
 fn recovery_denies_unproven_stage_and_never_removes_aliased_outside_object() {
     for linked in [false, true] {
         let f = Fixture::new();
@@ -835,7 +892,7 @@ fn admitted_recovery_cases(
             run(&domain, sequence + 1, op()),
             Err(MutationError::RecoveryRequired)
         );
-        domain.recover_pending().unwrap();
+        let domain = domain.into_ready().unwrap();
         assert_eq!(snapshot().phase, phase);
         assert_eq!(snapshot().sequence, sequence);
         assert!(!root.join(".jdc-stage").exists());
@@ -846,8 +903,7 @@ fn admitted_recovery_cases(
             assert!(!final_file.exists());
         }
     }
-    let domain = open();
-    domain.recover_pending().unwrap();
+    let domain = open().into_ready().unwrap();
     run(
         &domain,
         base_sequence + 5,
@@ -1355,7 +1411,9 @@ fn hosted_root_issued_sdk_to_journaled_native_mutations() {
     let socket = PathBuf::from(std::env::var_os("JDC_T011_MUTATION_SOCKET").unwrap());
     let issuer = PathBuf::from(std::env::var_os("JDC_T011_MUTATION_ISSUER_SOCKET").unwrap());
     crate::verify_service_identity().unwrap();
-    let domain = JournaledDomain::open_verified_linux(&root, ID).unwrap();
+    let domain = JournaledDomain::open_verified_linux(&root, ID)
+        .and_then(JournaledDomain::into_ready)
+        .unwrap();
     let db = root.join(".jdc-state/policy.sqlite3");
     let before = Journal::open_existing(&db, ID).unwrap().snapshot().unwrap();
     assert_eq!(before.sequence, 5);
@@ -1404,7 +1462,9 @@ fn hosted_root_issued_sdk_cancelled_staged_mutation_never_publishes() {
     let socket = PathBuf::from(std::env::var_os("JDC_T011_MUTATION_SOCKET").unwrap());
     let issuer = PathBuf::from(std::env::var_os("JDC_T011_MUTATION_ISSUER_SOCKET").unwrap());
     crate::verify_service_identity().unwrap();
-    let domain = JournaledDomain::open_verified_linux(&root, ID).unwrap();
+    let domain = JournaledDomain::open_verified_linux(&root, ID)
+        .and_then(JournaledDomain::into_ready)
+        .unwrap();
     let db = root.join(".jdc-state/policy.sqlite3");
     let before = Journal::open_existing(&db, ID).unwrap().snapshot().unwrap();
     assert_eq!(before.sequence, 10);

@@ -83,6 +83,18 @@ struct JournaledDomain {
     epoch: u64,
 }
 
+// A serving owner can only be constructed by the startup transition.
+// The raw owner is retained privately for diagnostic and fault-injection tests.
+struct ReadyDomain(JournaledDomain);
+
+impl std::ops::Deref for ReadyDomain {
+    type Target = JournaledDomain;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl JournaledDomain {
     #[cfg(test)]
     fn open_fixture(root: &Path, db: &Path, domain: [u8; 32]) -> Result<Self, MutationError> {
@@ -194,9 +206,16 @@ impl JournaledDomain {
             .map_err(|_| crate::IdentityDenied)
     }
 
+    // Trusted service startup consumes the fresh owner. No IPC listener or
+    // client can receive a usable owner until recovery has succeeded. Failure
+    // drops the owner and releases custody without resetting protected state.
+    fn into_ready(self) -> Result<ReadyDomain, MutationError> {
+        self.recover_pending()?;
+        Ok(ReadyDomain(self))
+    }
+
     // Deliberate recovery on a fresh exclusive owner, never an implicit retry.
     // Ambiguous evidence or a topology change leaves the journal pending.
-    #[cfg(test)]
     fn recover_pending(&self) -> Result<(), MutationError> {
         let mut state = self
             .state
@@ -240,7 +259,6 @@ impl JournaledDomain {
         result
     }
 
-    #[cfg(test)]
     fn revalidate_recovery_domain(&self) -> Result<(), MutationError> {
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.admitted_mount {

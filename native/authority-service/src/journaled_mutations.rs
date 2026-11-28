@@ -1,10 +1,12 @@
 //! Nonshipping, process-exit-scoped integration of the native engines and
 //! existing SQLite journal. Fixture paths are NOT admitted authority.
 //! Exclusive native-domain ownership must also fence any trusted reconciler.
-//! No runtime caller, policy advance, reconciliation, or power-loss guarantee.
+//! No runtime caller, policy advance, or power-loss guarantee.
 #[cfg(target_os = "linux")]
 use crate::linux_managed_mutations::Domain;
-use crate::managed_mutation_contract::{valid_name, MutationError, Operation, MAX_BYTES};
+use crate::managed_mutation_contract::{
+    valid_name, MutationError, Operation, RecoveryWitness, MAX_BYTES,
+};
 #[cfg(windows)]
 use crate::windows_managed_mutations::Domain;
 use jdc_authority_store::mutation_journal::Snapshot;
@@ -23,17 +25,7 @@ fn provision_fixture_journal(
     conn: &rusqlite::Connection,
     domain: [u8; 32],
 ) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "PRAGMA application_id=0x4A444331;
-         PRAGMA user_version=2;
-         CREATE TABLE protected_state (slot INTEGER PRIMARY KEY CHECK(slot=1), domain BLOB NOT NULL CHECK(typeof(domain)='blob' AND length(domain)=32), epoch BLOB NOT NULL CHECK(typeof(epoch)='blob' AND length(epoch)=8), digest BLOB NOT NULL CHECK(typeof(digest)='blob' AND length(digest)=32), sequence BLOB NOT NULL CHECK(typeof(sequence)='blob' AND length(sequence)=8), phase INTEGER NOT NULL CHECK(phase IN (0,1,2,3)), operation_epoch BLOB NOT NULL CHECK(typeof(operation_epoch)='blob' AND length(operation_epoch)=8), request_digest BLOB NOT NULL CHECK(typeof(request_digest)='blob' AND length(request_digest)=32));
-         INSERT INTO protected_state VALUES(1,zeroblob(32),x'0000000000000001',zeroblob(32),zeroblob(8),0,zeroblob(8),zeroblob(32));"
-    )?;
-    conn.execute(
-        "UPDATE protected_state SET domain=?1 WHERE slot=1",
-        [domain.as_slice()],
-    )?;
-    Ok(())
+    Journal::provision_empty(conn, domain).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 fn request_digest(
@@ -94,20 +86,24 @@ struct JournaledDomain {
 impl JournaledDomain {
     #[cfg(test)]
     fn open_fixture(root: &Path, db: &Path, domain: [u8; 32]) -> Result<Self, MutationError> {
-        let journal =
-            Journal::open_existing(db, domain).map_err(|_| MutationError::RecoveryRequired)?;
-        let Snapshot { epoch, .. } = journal
-            .snapshot()
-            .map_err(|_| MutationError::RecoveryRequired)?;
-        // Acquire the real native exclusive instance lock before admitting
-        // any execution. The fixture does not establish protected custody.
+        // Acquire the real native exclusive instance lock before reading
+        // protected state. Fixtures do not establish production custody.
+        let open_state = || {
+            let journal =
+                Journal::open_existing(db, domain).map_err(|_| MutationError::RecoveryRequired)?;
+            let epoch = journal
+                .snapshot()
+                .map_err(|_| MutationError::RecoveryRequired)?
+                .epoch;
+            Ok((epoch, (journal, epoch)))
+        };
         #[cfg(target_os = "linux")]
-        let native = Domain::new_fixture(
+        let (native, (journal, epoch)) = Domain::new_fixture_with(
             std::fs::File::open(root).map_err(|_| MutationError::Denied)?,
-            epoch,
+            open_state,
         )?;
         #[cfg(windows)]
-        let native = Domain::new_fixture(root, epoch)?;
+        let (native, (journal, epoch)) = Domain::open_fixture_with(root, open_state)?;
         Ok(Self {
             native,
             #[cfg(target_os = "linux")]
@@ -198,6 +194,65 @@ impl JournaledDomain {
             .map_err(|_| crate::IdentityDenied)
     }
 
+    // Deliberate recovery on a fresh exclusive owner, never an implicit retry.
+    // Ambiguous evidence or a topology change leaves the journal pending.
+    #[cfg(test)]
+    fn recover_pending(&self) -> Result<(), MutationError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if state.uncertain {
+            return Err(MutationError::RecoveryRequired);
+        }
+        let result = (|| {
+            self.revalidate_recovery_domain()?;
+            let snapshot = state
+                .journal
+                .snapshot()
+                .map_err(|_| MutationError::RecoveryRequired)?;
+            if snapshot.epoch != self.epoch {
+                return Err(MutationError::RecoveryRequired);
+            }
+            if snapshot.phase != Phase::Pending {
+                return self.native.require_clear_stage();
+            }
+            let evidence = state
+                .journal
+                .pending_recovery()
+                .map_err(|_| MutationError::RecoveryRequired)?
+                .ok_or(MutationError::RecoveryRequired)?;
+            let outcome = self.native.recover(&evidence)?;
+            self.revalidate_recovery_domain()?;
+            state
+                .journal
+                .finish(
+                    snapshot.epoch,
+                    snapshot.sequence,
+                    snapshot.request_digest,
+                    outcome,
+                )
+                .map_err(|_| MutationError::RecoveryRequired)
+        })();
+        if result.is_err() {
+            state.uncertain = true;
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn revalidate_recovery_domain(&self) -> Result<(), MutationError> {
+        #[cfg(target_os = "linux")]
+        if let Some(mount) = &self.admitted_mount {
+            mount.revalidate()?;
+        }
+        #[cfg(windows)]
+        if let Some(volume) = &self.admitted_volume {
+            volume.revalidate()?;
+        }
+        Ok(())
+    }
+
     // A single fixture owner serializes journal and engine as one logical
     // operation. No public path to native mutation bypasses this wrapper.
     // The unjournaled engines remain separate test-only component fixtures.
@@ -250,16 +305,24 @@ impl JournaledDomain {
         }
         let ticket = self.native.issue()?;
         // No native staging or mutation before the committed journal intent.
-        if state.journal.begin(epoch, sequence, digest).is_err() {
+        self.native.require_clear_stage()?;
+        if state
+            .journal
+            .begin_recoverable(epoch, sequence, digest)
+            .is_err()
+        {
             state.uncertain = true;
             return Err(MutationError::RecoveryRequired);
         }
-        #[cfg(target_os = "linux")]
-        let result = self
-            .native
-            .execute_with(&ticket, op, cancelled, before_commit);
-        #[cfg(windows)]
-        let result = self.native.execute(&ticket, op, cancelled, before_commit);
+        let mut arm = |witness: &RecoveryWitness| {
+            state
+                .journal
+                .arm_recovery(epoch, sequence, digest, &witness.encode())
+                .map_err(|_| MutationError::RecoveryRequired)
+        };
+        let result =
+            self.native
+                .execute_recorded(&ticket, op, cancelled, before_commit, Some(&mut arm));
         // Test-only process-exit fault boundary. A panic poisons the owner
         // mutex and leaves the pending row for external reconciliation.
         after_native();

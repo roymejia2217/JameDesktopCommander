@@ -383,7 +383,8 @@ jobs:
           $result | Write-Output
           if ($code -ne 0) { exit $code }
           if ($result -cnotcontains 'T011_STORAGE_WINDOWS_DOMAIN_PASS_NONRELEASE' -or
-              $result -cnotcontains 'T011_WINDOWS_STORAGE_DOMAIN_DEDICATED_TOKENS_PASS_NONRELEASE') {
+              $result -cnotcontains 'T011_WINDOWS_STORAGE_DOMAIN_DEDICATED_TOKENS_PASS_NONRELEASE' -or
+              $result -cnotcontains 'T011_WINDOWS_ADMITTED_PROCESS_EXIT_RECOVERY_PASS_NONRELEASE') {
             throw 'E_STORAGE_DOMAIN_VERDICT_MISSING'
           }
 

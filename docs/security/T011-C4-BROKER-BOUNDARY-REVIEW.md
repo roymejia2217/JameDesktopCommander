@@ -1091,6 +1091,50 @@ RELEASE PERMISSION. The current `main` continues deny-only for the native
 authority; #124, #139 and #148 remain P0. `releaseEligible:false` and
 production NO-GO remain.
 
+## Process-exit recovery increment (NONRELEASE)
+
+Candidate base `2a5235089a3aff0bd77fdcaed3697edd5f86488d` was published
+after the standard pre-push (818 passed, 19 skipped, no failures).
+Recovery is kept local while that exact candidate runs hosted acceptance.
+
+The protected experimental journal uses an explicit v3 schema, never
+silently migrates v2 or reinitializes an existing database. An admitted
+exclusive owner checks the reserved stage is absent before committing a
+new intent; the bounded witness is persisted exactly once before entering
+native rename. It records the source and destination names, native object
+identities, and SHA-256 of bounded contents, not the payload itself.
+Reconciliation under a fresh owner compares actual retained-root observations
+against both pre- and post-publication states; no user-supplied outcome,
+renumbered retry or re-execution is accepted. Only an exact matching private
+stage can be removed; missing or altered evidence keeps the intent pending.
+Normal Linux owner destruction explicitly unlocks flock so a transient
+inherited open-file description does not block a later cooperating owner.
+
+Local process-termination evidence on both platforms covers create,
+append, rewrite and rename before and after publication (eight cases per
+platform), consumed sequence rejection, subsequent successful work, exact
+outside bytes, unknown stage including hard-link alias, corrupted witness,
+and altered published bytes. Linux native library: 40 passed, 10 ignored;
+Windows native library: 69 passed, 14 ignored; journal: 7 passed on each.
+Strict Clippy passed including Windows SCM feature compilation. The focused
+T011 Node suite passed 222 tests with its required isolation preloader.
+The extra ignored case on each OS is now explicitly mandatory in the existing
+privileged storage harness: two actual child process exits, pending journal
+and replay denial, native reconciliation and subsequent append, then a fresh
+outside-sentinel hash comparison. Hosted execution remains unverified.
+The initial concurrent Linux reopen failure was reproduced deterministically
+with a duplicated descriptor and corrected before the successful full suite.
+
+Limitations: reconciliation is currently an explicit nonshipping test
+entrypoint, not production startup or a public MCP operation. If termination
+occurs after creation of the reserved stage but before the exact witness is
+armed, an unidentified existing stage is deliberately preserved and the
+journal stays pending. No automatic cleanup, reset, or operator-granted
+outcome is authorized. Independent protected-volume acceptance, durable
+identity/anti-rollback across power loss, and review of the recovery
+lifecycle remain release gates. This change cannot close #148 or #139/#124
+by itself.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

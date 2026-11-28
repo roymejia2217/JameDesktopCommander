@@ -1,7 +1,10 @@
 //! Windows test-only native mutation engine. Retained handles and NTFS
 //! visibility semantics, not domain admission, durable journal or IPC.
 use crate::{
-    managed_mutation_contract::{valid_name, MutationError, Operation, MAX_BYTES, STAGE},
+    managed_mutation_contract::{
+        valid_name, MutationError, ObjectStamp, Operation, RecoveryArm, RecoveryWitness, MAX_BYTES,
+        STAGE,
+    },
     policy_epoch::{PolicyFence, ReadTicket},
 };
 use std::{
@@ -312,6 +315,14 @@ enum Prepared<'a> {
 impl Domain {
     #[cfg(test)]
     pub(super) fn new_fixture(path: &Path, revision: u64) -> Result<Self, MutationError> {
+        Self::open_fixture_with(path, || Ok((revision, ()))).map(|(domain, ())| domain)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_fixture_with<T>(
+        path: &Path,
+        open_state: impl FnOnce() -> Result<(u64, T), MutationError>,
+    ) -> Result<(Self, T), MutationError> {
         // Fixture only; a production root must be independently admitted.
         // Do not share DELETE for this directory handle.
         let root = OpenOptions::new()
@@ -320,7 +331,7 @@ impl Domain {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .map_err(|_| MutationError::Denied)?;
-        Self::new_fixture_with(root, || Ok((revision, ()))).map(|(domain, ())| domain)
+        Self::new_fixture_with(root, open_state)
     }
 
     pub(super) fn new_fixture_with<T>(
@@ -369,7 +380,7 @@ impl Domain {
     pub(super) fn issue(&self) -> Result<ReadTicket, MutationError> {
         self.policy.issue_read().map_err(|_| MutationError::Denied)
     }
-    fn clear_stage(&self) -> Result<(), MutationError> {
+    pub(super) fn require_clear_stage(&self) -> Result<(), MutationError> {
         if self.recovery.load(Ordering::Acquire) {
             return Err(MutationError::RecoveryRequired);
         }
@@ -411,7 +422,7 @@ impl Domain {
         Ok(stage)
     }
     fn prepare<'a>(&'a self, op: Operation<'a>) -> Result<Prepared<'a>, MutationError> {
-        self.clear_stage()?;
+        self.require_clear_stage()?;
         match op {
             Operation::Create { name, bytes } => {
                 if !valid_name(name) {
@@ -465,6 +476,99 @@ impl Domain {
             }
         }
     }
+    fn recovery_file(
+        &self,
+        name: &str,
+        access: u32,
+        sharing: u32,
+    ) -> Result<Option<File>, MutationError> {
+        let file = match relative_open(&self.root, name, access, sharing, FILE_OPEN) {
+            Ok(file) => file,
+            Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_NO_SUCH_FILE) => return Ok(None),
+            Err(_) => return Err(MutationError::RecoveryRequired),
+        };
+        regular(&self.root, &file).map_err(|_| MutationError::RecoveryRequired)?;
+        if name != STAGE {
+            require_long_leaf(&file, name).map_err(|_| MutationError::RecoveryRequired)?;
+        }
+        Ok(Some(file))
+    }
+
+    fn stamp(&self, file: &File) -> Result<ObjectStamp, MutationError> {
+        regular(&self.root, file).map_err(|_| MutationError::RecoveryRequired)?;
+        let (volume, index) = identity(file).map_err(|_| MutationError::RecoveryRequired)?;
+        ObjectStamp::read(file, [u64::from(volume), index])
+    }
+
+    fn observe(&self, name: &str) -> Result<Option<ObjectStamp>, MutationError> {
+        self.recovery_file(name, FILE_GENERIC_READ, SHARING)?
+            .as_ref()
+            .map(|file| self.stamp(file))
+            .transpose()
+    }
+
+    fn witness(&self, prepared: &Prepared<'_>) -> Result<RecoveryWitness, MutationError> {
+        match prepared {
+            Prepared::Publish {
+                name,
+                expected,
+                stage,
+            } => {
+                if let Some(file) = expected {
+                    same_target(&self.root, name, file)?;
+                }
+                RecoveryWitness::new(STAGE, name, self.stamp(&stage.file)?, self.observe(name)?)
+            }
+            Prepared::Move { from, to, expected } => {
+                same_target(&self.root, from, expected)?;
+                RecoveryWitness::new(from, to, self.stamp(expected)?, self.observe(to)?)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn remove_recovery_stage(&self, expected: ObjectStamp) -> Result<(), MutationError> {
+        // Exclusive handle: never delete a path or an object with aliases.
+        if let Some(file) = self.recovery_file(STAGE, FILE_GENERIC_READ | DELETE, 0)? {
+            if self.stamp(&file)? != expected {
+                return Err(MutationError::RecoveryRequired);
+            }
+            self.io.cleanup(&file)?;
+            drop(file);
+        }
+        self.require_clear_stage()
+    }
+
+    #[cfg(test)]
+    pub(super) fn recover(
+        &self,
+        evidence: &[u8],
+    ) -> Result<jdc_authority_store::mutation_journal::Outcome, MutationError> {
+        use jdc_authority_store::mutation_journal::Outcome;
+        let _serial = self
+            .serializer
+            .lock()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if self.recovery.load(Ordering::Acquire) {
+            return Err(MutationError::RecoveryRequired);
+        }
+        if evidence.is_empty() {
+            self.require_clear_stage()?;
+            return Ok(Outcome::Rejected);
+        }
+        let witness = RecoveryWitness::decode(evidence)?;
+        if witness.source != STAGE {
+            self.require_clear_stage()?;
+        }
+        let source = self.observe(&witness.source)?;
+        let destination = self.observe(&witness.destination)?;
+        let outcome = witness.classify(source, destination)?;
+        if outcome == Outcome::Rejected && witness.source == STAGE {
+            self.remove_recovery_stage(witness.source_before)?;
+        }
+        Ok(outcome)
+    }
+
     fn uncertain(&self) -> MutationError {
         self.recovery.store(true, Ordering::Release);
         MutationError::RecoveryRequired
@@ -517,12 +621,24 @@ impl Domain {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn execute(
         &self,
         ticket: &ReadTicket,
         op: Operation<'_>,
         cancelled: &AtomicBool,
         before_commit: impl FnOnce(),
+    ) -> Result<(), MutationError> {
+        self.execute_recorded(ticket, op, cancelled, before_commit, None)
+    }
+
+    pub(super) fn execute_recorded(
+        &self,
+        ticket: &ReadTicket,
+        op: Operation<'_>,
+        cancelled: &AtomicBool,
+        before_commit: impl FnOnce(),
+        arm: Option<RecoveryArm<'_>>,
     ) -> Result<(), MutationError> {
         let _serial = self
             .serializer
@@ -537,6 +653,9 @@ impl Domain {
                         return Err(MutationError::Denied);
                     }
                     let prepared = self.prepare(op)?;
+                    if let Some(arm) = arm {
+                        arm(&self.witness(&prepared)?)?;
+                    }
                     before_commit();
                     Ok(prepared)
                 },

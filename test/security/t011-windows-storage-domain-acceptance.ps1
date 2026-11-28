@@ -878,6 +878,10 @@ exit
     if ((Get-FileHash -LiteralPath $outsideFile -Algorithm SHA256).Hash -ne $before) {
         throw 'E_STORAGE_EXTERIOR_BYTES_CHANGED'
     }
+    Invoke-AdmissionProbe 'journaled_mutations::tests::hosted_admitted_volume_recovers_process_exit' 'T011_WINDOWS_ADMITTED_PROCESS_EXIT_RECOVERY_PASS_NONRELEASE'
+    if ((Get-FileHash -LiteralPath $outsideFile -Algorithm SHA256).Hash -ne $before) {
+        throw 'E_STORAGE_RECOVERY_EXTERIOR_BYTES_CHANGED'
+    }
     Write-Output 'T011_STORAGE_EXTERIOR_BYTES_UNCHANGED'
     Write-Output 'T011_STORAGE_WINDOWS_DOMAIN_PASS_NONRELEASE'
 

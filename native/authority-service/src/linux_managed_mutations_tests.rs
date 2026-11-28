@@ -40,6 +40,21 @@ fn run(domain: &Domain, operation: Operation<'_>) -> Result<(), MutationError> {
 }
 
 #[test]
+fn dropping_owner_releases_flock_even_with_transient_inherited_description() {
+    let f = Fixture::new();
+    let d = f.domain();
+    // A concurrent fork can retain the same open-file description until
+    // exec. Model it deterministically with a duplicate, no timing race.
+    let inherited = d.root.try_clone().unwrap();
+    assert!(Domain::new_fixture(File::open(&f.0).unwrap(), 1).is_err());
+    drop(d);
+    let next = f.domain();
+    assert!(Domain::new_fixture(File::open(&f.0).unwrap(), 1).is_err());
+    drop(inherited);
+    drop(next);
+}
+
+#[test]
 fn real_create_append_rewrite_rename_and_collision_preserve_bytes() {
     let f = Fixture::new();
     let d = f.domain();

@@ -628,6 +628,8 @@ if findmnt --kernel --mountpoint "$base/client-state" --noheadings --output TARG
 fi
 [[ "$(sudo -n stat -c '%u:%g:%a' "$base/client-state")" == '0:0:700' ]]
 [[ -z "$(sudo -n find "$base/client-state" -mindepth 1 -maxdepth 1 -print -quit)" ]]
+run_admission_probe journaled_mutations::tests::hosted_admitted_mount_recovers_process_exit T011_LINUX_ADMITTED_PROCESS_EXIT_RECOVERY_PASS_NONRELEASE
+[[ "$(sudo -n -u nobody -- sha256sum "$outside_file" | cut -d ' ' -f1)" == "$outside_hash" ]] || exit 1
 echo 'T011_LINUX_OFFICIAL_SDK_TO_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE'
 echo 'T011_STORAGE_EXTERIOR_BYTES_UNCHANGED'
 echo 'T011_STORAGE_LINUX_DOMAIN_PASS_NONRELEASE'

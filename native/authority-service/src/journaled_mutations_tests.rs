@@ -233,6 +233,187 @@ fn actual_native_commit_without_ack_blocks_after_process_restart() {
 }
 
 #[test]
+fn restart_reconciles_real_native_publication_or_staging_without_replay() {
+    const CHILD: &str = "JDC_NATIVE_RECOVERY_CRASH";
+    fn operation(kind: &str) -> Operation<'static> {
+        match kind {
+            "create" => Operation::Create {
+                name: "new",
+                bytes: b"NEW",
+            },
+            "append" => Operation::Append {
+                name: "old",
+                bytes: b"+",
+            },
+            "rewrite" => Operation::Rewrite {
+                name: "old",
+                bytes: b"NEW",
+            },
+            "rename" => Operation::Rename {
+                from: "old",
+                to: "new",
+            },
+            _ => panic!("unknown fixture operation"),
+        }
+    }
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let kind = std::env::var("JDC_NATIVE_RECOVERY_KIND").unwrap();
+        let before = std::env::var("JDC_NATIVE_RECOVERY_POINT").unwrap() == "staged";
+        let d =
+            JournaledDomain::open_fixture(&root.join("objects"), &root.join("policy.sqlite3"), ID)
+                .unwrap();
+        d.execute(
+            1,
+            1,
+            operation(&kind),
+            &AtomicBool::new(false),
+            || {
+                if before {
+                    std::process::exit(76);
+                }
+            },
+            || std::process::exit(77),
+        )
+        .unwrap();
+        panic!("must terminate at selected boundary");
+    }
+    for kind in ["create", "append", "rewrite", "rename"] {
+        for point in ["staged", "published"] {
+            let f = Fixture::new();
+            fs::write(f.0.join("objects/old"), b"OLD").unwrap();
+            let outside = f.0.join("outside");
+            fs::write(&outside, b"OUTSIDE").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "journaled_mutations::tests::restart_reconciles_real_native_publication_or_staging_without_replay"])
+                .env(CHILD, &f.0).env("JDC_NATIVE_RECOVERY_KIND", kind)
+                .env("JDC_NATIVE_RECOVERY_POINT", point).status().unwrap();
+            let published = point == "published";
+            assert_eq!(status.code(), Some(if published { 77 } else { 76 }));
+            assert_eq!(f.state().phase, Phase::Pending);
+            let d = f.open();
+            assert_eq!(d.recover_pending(), Ok(()), "{kind}/{point}");
+            assert_eq!(
+                f.state().phase,
+                if published {
+                    Phase::Committed
+                } else {
+                    Phase::Rejected
+                }
+            );
+            assert!(!f.0.join("objects/.jdc-stage").exists());
+            assert_eq!(run(&d, 1, operation(kind)), Err(MutationError::Denied));
+            match (kind, published) {
+                ("create", true) => assert_eq!(f.bytes("new"), b"NEW"),
+                ("append", true) => assert_eq!(f.bytes("old"), b"OLD+"),
+                ("rewrite", true) => assert_eq!(f.bytes("old"), b"NEW"),
+                ("rename", true) => {
+                    assert_eq!(f.bytes("new"), b"OLD");
+                    assert!(!f.0.join("objects/old").exists());
+                }
+                _ => {
+                    assert_eq!(f.bytes("old"), b"OLD");
+                    assert!(!f.0.join("objects/new").exists());
+                }
+            }
+            assert_eq!(fs::read(outside).unwrap(), b"OUTSIDE");
+            run(
+                &d,
+                2,
+                Operation::Create {
+                    name: "next",
+                    bytes: b"NEXT",
+                },
+            )
+            .unwrap();
+            assert_eq!(f.bytes("next"), b"NEXT");
+        }
+    }
+}
+
+#[test]
+fn recovery_denies_unproven_stage_and_never_removes_aliased_outside_object() {
+    for linked in [false, true] {
+        let f = Fixture::new();
+        let db = f.0.join("policy.sqlite3");
+        let stage = f.0.join("objects/.jdc-stage");
+        let outside = f.0.join("outside");
+        fs::write(&outside, b"OUTSIDE").unwrap();
+        let mut journal = Journal::open_existing(&db, ID).unwrap();
+        journal.begin_recoverable(1, 1, [9; 32]).unwrap();
+        drop(journal);
+        if linked {
+            fs::hard_link(&outside, &stage).unwrap();
+        } else {
+            fs::write(&stage, b"UNKNOWN").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let d = f.open();
+        assert_eq!(d.recover_pending(), Err(MutationError::RecoveryRequired));
+        assert_eq!(f.state().phase, Phase::Pending);
+        assert_eq!(
+            fs::read(&stage).unwrap(),
+            if linked {
+                &b"OUTSIDE"[..]
+            } else {
+                &b"UNKNOWN"[..]
+            }
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"OUTSIDE");
+    }
+}
+
+#[test]
+fn recovery_rejects_altered_published_bytes_and_malformed_witness() {
+    for malformed in [false, true] {
+        let f = Fixture::new();
+        let db = f.0.join("policy.sqlite3");
+        let target = f.0.join("objects/a");
+        let d = f.open();
+        let blocker = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(
+            d.execute(
+                1,
+                1,
+                Operation::Create {
+                    name: "a",
+                    bytes: b"ORIGINAL"
+                },
+                &AtomicBool::new(false),
+                || {},
+                || blocker.execute_batch("BEGIN IMMEDIATE").unwrap()
+            ),
+            Err(MutationError::RecoveryRequired)
+        );
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(d);
+        if malformed {
+            blocker
+                .execute("UPDATE protected_state SET recovery=x'0101'", [])
+                .unwrap();
+        } else {
+            fs::write(&target, b"ALTERED!").unwrap();
+        }
+        drop(blocker);
+        let d = f.open();
+        assert_eq!(d.recover_pending(), Err(MutationError::RecoveryRequired));
+        assert_eq!(f.state().phase, Phase::Pending);
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            if malformed {
+                &b"ORIGINAL"[..]
+            } else {
+                &b"ALTERED!"[..]
+            }
+        );
+    }
+}
+
+#[test]
 fn request_digest_is_bound_to_domain_epoch_sequence_operation_and_bytes() {
     let op = Operation::Append {
         name: "a",
@@ -475,6 +656,124 @@ fn hosted_verified_mount_executes_journaled_native_mutations() {
         4
     );
     println!("\nT011_LINUX_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE");
+}
+
+// Exercise actual process termination under the independently admitted OS
+// principal and protected storage. The parent never grants a result to the
+// child; it observes the terminal kernel namespace and persisted intent.
+fn admitted_recovery_cases(
+    root: &Path,
+    base_sequence: u64,
+    open: impl Fn() -> JournaledDomain,
+    test_name: &str,
+) {
+    const POINT: &str = "JDC_T011_ADMITTED_RECOVERY_POINT";
+    let db = root.join(".jdc-state/policy.sqlite3");
+    let snapshot = || Journal::open_existing(&db, ID).unwrap().snapshot().unwrap();
+    let op = || Operation::Create {
+        name: "recovery-proof.bin",
+        bytes: b"RECOVERED",
+    };
+    if let Ok(point) = std::env::var(POINT) {
+        let (sequence, before) = match point.as_str() {
+            "staged" => (base_sequence + 1, true),
+            "published" => (base_sequence + 2, false),
+            _ => panic!("invalid recovery boundary"),
+        };
+        let domain = open();
+        domain
+            .execute(
+                1,
+                sequence,
+                op(),
+                &AtomicBool::new(false),
+                || {
+                    if before {
+                        std::process::exit(76);
+                    }
+                },
+                || std::process::exit(77),
+            )
+            .unwrap();
+        panic!("child did not terminate at requested boundary");
+    }
+    let final_file = root.join("recovery-proof.bin");
+    assert_eq!(snapshot().sequence, base_sequence);
+    assert!(!final_file.exists());
+    for (offset, point, exit_code, phase) in [
+        (1, "staged", 76, Phase::Rejected),
+        (2, "published", 77, Phase::Committed),
+    ] {
+        let sequence = base_sequence + offset;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", test_name, "--nocapture"])
+            .env(POINT, point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(exit_code));
+        assert_eq!(snapshot().phase, Phase::Pending);
+        assert_eq!(snapshot().sequence, sequence);
+        let domain = open();
+        assert_eq!(
+            run(&domain, sequence + 1, op()),
+            Err(MutationError::RecoveryRequired)
+        );
+        domain.recover_pending().unwrap();
+        assert_eq!(snapshot().phase, phase);
+        assert_eq!(snapshot().sequence, sequence);
+        assert!(!root.join(".jdc-stage").exists());
+        assert_eq!(run(&domain, sequence, op()), Err(MutationError::Denied));
+        if phase == Phase::Committed {
+            assert_eq!(fs::read(&final_file).unwrap(), b"RECOVERED");
+        } else {
+            assert!(!final_file.exists());
+        }
+    }
+    let domain = open();
+    domain.recover_pending().unwrap();
+    run(
+        &domain,
+        base_sequence + 3,
+        Operation::Append {
+            name: "recovery-proof.bin",
+            bytes: b"-NEXT",
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read(&final_file).unwrap(), b"RECOVERED-NEXT");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the same admitted private tmpfs after the complete SDK acceptance"]
+fn hosted_admitted_mount_recovers_process_exit() {
+    crate::verify_service_identity().unwrap();
+    let root = PathBuf::from(std::env::var_os("JDC_T011_ADMITTED_MOUNT").unwrap());
+    admitted_recovery_cases(
+        &root,
+        11,
+        || JournaledDomain::open_verified_linux(&root, ID).unwrap(),
+        "journaled_mutations::tests::hosted_admitted_mount_recovers_process_exit",
+    );
+    println!("\nT011_LINUX_ADMITTED_PROCESS_EXIT_RECOVERY_PASS_NONRELEASE");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the same admitted NTFS VHD and independent service SID"]
+fn hosted_admitted_volume_recovers_process_exit() {
+    let input = fs::read_to_string("admission-input.txt").unwrap();
+    let fields: Vec<_> = input.lines().collect();
+    let [drive, guid, service, owner] = fields.as_slice() else {
+        panic!("invalid hosted input")
+    };
+    admitted_recovery_cases(
+        Path::new(guid),
+        5,
+        || JournaledDomain::open_verified_windows(drive, guid, service, owner, ID).unwrap(),
+        "journaled_mutations::tests::hosted_admitted_volume_recovers_process_exit",
+    );
+    println!("\nT011_WINDOWS_ADMITTED_PROCESS_EXIT_RECOVERY_PASS_NONRELEASE");
 }
 
 #[cfg(target_os = "linux")]

@@ -4,7 +4,10 @@
 //! Exclusive mutation custody is an external prerequisite; flock coordinates
 //! cooperating instances, not hostile processes with the broker's rights.
 use crate::{
-    managed_mutation_contract::{valid_name, MutationError, Operation, MAX_BYTES, STAGE},
+    managed_mutation_contract::{
+        valid_name, MutationError, ObjectStamp, Operation, RecoveryArm, RecoveryWitness, MAX_BYTES,
+        STAGE,
+    },
     policy_epoch::{PolicyFence, ReadTicket},
 };
 use rustix::{
@@ -56,6 +59,16 @@ pub(super) struct Domain {
     serializer: Mutex<()>,
     policy: PolicyFence,
     recovery: AtomicBool,
+}
+
+impl Drop for Domain {
+    fn drop(&mut self) {
+        // The journal owner drops its state before this native domain.
+        // Explicitly release our flock even if a concurrent fork retains
+        // the same open-file description until exec. No other cooperating
+        // owner can have acquired it while this domain is alive.
+        let _ = flock(&self.root, FlockOperation::Unlock);
+    }
 }
 
 fn resolve() -> ResolveFlags {
@@ -177,13 +190,24 @@ impl Domain {
         }
         flock(&root, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| MutationError::Denied)?;
-        let (revision, state) = open_state()?;
+        let initialized = open_state().and_then(|(revision, state)| {
+            PolicyFence::new(revision)
+                .map(|policy| (policy, state))
+                .map_err(|_| MutationError::Denied)
+        });
+        let (policy, state) = match initialized {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = flock(&root, FlockOperation::Unlock);
+                return Err(error);
+            }
+        };
         Ok((
             Self {
                 root,
                 io: Box::new(SystemIo),
                 serializer: Mutex::new(()),
-                policy: PolicyFence::new(revision).map_err(|_| MutationError::Denied)?,
+                policy,
                 recovery: AtomicBool::new(false),
             },
             state,
@@ -194,7 +218,7 @@ impl Domain {
         self.policy.issue_read().map_err(|_| MutationError::Denied)
     }
 
-    fn require_clear_stage(&self) -> Result<(), MutationError> {
+    pub(super) fn require_clear_stage(&self) -> Result<(), MutationError> {
         if self.recovery.load(Ordering::Acquire) {
             return Err(MutationError::RecoveryRequired);
         }
@@ -212,7 +236,7 @@ impl Domain {
             openat2(
                 &self.root,
                 STAGE,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
                 Mode::RUSR | Mode::WUSR,
                 resolve(),
             )
@@ -294,6 +318,135 @@ impl Domain {
         }
     }
 
+    // The native owner is already exclusive; every observation still uses a
+    // retained root and rejects symlinks, other mounts and linked objects.
+    fn recovery_file(&self, name: &str, flags: OFlags) -> Result<Option<File>, MutationError> {
+        if name != STAGE && !valid_name(name) {
+            return Err(MutationError::RecoveryRequired);
+        }
+        let file = match openat2(
+            &self.root,
+            name,
+            flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            resolve(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(MutationError::RecoveryRequired),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        let root = self
+            .root
+            .metadata()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.dev() != root.dev()
+            || meta.len() > MAX_BYTES as u64
+            || (name == STAGE && (meta.uid() != root.uid() || meta.mode() & 0o177 != 0))
+        {
+            return Err(MutationError::RecoveryRequired);
+        }
+        Ok(Some(file))
+    }
+
+    fn stamp(file: &File) -> Result<ObjectStamp, MutationError> {
+        let meta = file
+            .metadata()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(MutationError::RecoveryRequired);
+        }
+        ObjectStamp::read(file, [meta.dev(), meta.ino()])
+    }
+
+    fn observe(&self, name: &str) -> Result<Option<ObjectStamp>, MutationError> {
+        self.recovery_file(name, OFlags::RDONLY)?
+            .as_ref()
+            .map(Self::stamp)
+            .transpose()
+    }
+
+    fn witness(&self, prepared: &Prepared<'_>) -> Result<RecoveryWitness, MutationError> {
+        match prepared {
+            Prepared::Publish {
+                name,
+                expected,
+                stage,
+            } => {
+                stage.verify_entry()?;
+                if let Some(file) = expected {
+                    same_target(&self.root, name, file)?;
+                }
+                RecoveryWitness::new(STAGE, name, Self::stamp(&stage.file)?, self.observe(name)?)
+            }
+            Prepared::Move { from, to, expected } => {
+                same_target(&self.root, from, expected)?;
+                RecoveryWitness::new(from, to, Self::stamp(expected)?, self.observe(to)?)
+            }
+        }
+    }
+
+    fn remove_recovery_stage(&self, expected: ObjectStamp) -> Result<(), MutationError> {
+        if let Some(file) = self.recovery_file(STAGE, OFlags::RDONLY)? {
+            if Self::stamp(&file)? != expected {
+                return Err(MutationError::RecoveryRequired);
+            }
+            let held = file
+                .metadata()
+                .map_err(|_| MutationError::RecoveryRequired)?;
+            let entry = statat(&self.root, STAGE, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| MutationError::RecoveryRequired)?;
+            if held.dev() != entry.st_dev || held.ino() != entry.st_ino || entry.st_nlink != 1 {
+                return Err(MutationError::RecoveryRequired);
+            }
+            self.io
+                .cleanup(&self.root)
+                .map_err(|_| MutationError::RecoveryRequired)?;
+        }
+        self.io
+            .sync_root(&self.root)
+            .map_err(|_| MutationError::RecoveryRequired)
+    }
+
+    pub(super) fn recover(
+        &self,
+        evidence: &[u8],
+    ) -> Result<jdc_authority_store::mutation_journal::Outcome, MutationError> {
+        use jdc_authority_store::mutation_journal::Outcome;
+        let _serial = self
+            .serializer
+            .lock()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if self.recovery.load(Ordering::Acquire) {
+            return Err(MutationError::RecoveryRequired);
+        }
+        if evidence.is_empty() {
+            // No publication is possible without an armed witness, but
+            // an existing stage is not yet identified. Preserve it.
+            self.require_clear_stage()?;
+            return Ok(Outcome::Rejected);
+        }
+        let witness = RecoveryWitness::decode(evidence)?;
+        if witness.source != STAGE {
+            self.require_clear_stage()?;
+        }
+        let source = self.observe(&witness.source)?;
+        let destination = self.observe(&witness.destination)?;
+        let outcome = witness.classify(source, destination)?;
+        if outcome == Outcome::Rejected && witness.source == STAGE {
+            self.remove_recovery_stage(witness.source_before)?;
+        } else {
+            self.io
+                .sync_root(&self.root)
+                .map_err(|_| MutationError::RecoveryRequired)?;
+        }
+        Ok(outcome)
+    }
+
     fn commit(&self, prepared: Prepared<'_>, cancelled: &AtomicBool) -> Result<(), MutationError> {
         match prepared {
             Prepared::Publish {
@@ -365,6 +518,17 @@ impl Domain {
         cancelled: &AtomicBool,
         before_commit: impl FnOnce(),
     ) -> Result<(), MutationError> {
+        self.execute_recorded(ticket, operation, cancelled, before_commit, None)
+    }
+
+    pub(super) fn execute_recorded(
+        &self,
+        ticket: &ReadTicket,
+        operation: Operation<'_>,
+        cancelled: &AtomicBool,
+        before_commit: impl FnOnce(),
+        arm: Option<RecoveryArm<'_>>,
+    ) -> Result<(), MutationError> {
         let _serial = self
             .serializer
             .lock()
@@ -378,6 +542,9 @@ impl Domain {
                         return Err(MutationError::Denied);
                     }
                     let prepared = self.prepare(operation)?;
+                    if let Some(arm) = arm {
+                        arm(&self.witness(&prepared)?)?;
+                    }
                     before_commit();
                     Ok(prepared)
                 },

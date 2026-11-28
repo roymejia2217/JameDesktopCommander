@@ -8,17 +8,7 @@ const DOMAIN: [u8; 32] = [7; 32];
 const REQUEST: [u8; 32] = [9; 32];
 fn provision(path: &Path) {
     let conn = Connection::open(path).unwrap();
-    conn.execute_batch(
-        "PRAGMA application_id=0x4A444331;
-         PRAGMA user_version=2;
-         CREATE TABLE protected_state (slot INTEGER PRIMARY KEY CHECK(slot=1), domain BLOB NOT NULL CHECK(typeof(domain)='blob' AND length(domain)=32), epoch BLOB NOT NULL CHECK(typeof(epoch)='blob' AND length(epoch)=8), digest BLOB NOT NULL CHECK(typeof(digest)='blob' AND length(digest)=32), sequence BLOB NOT NULL CHECK(typeof(sequence)='blob' AND length(sequence)=8), phase INTEGER NOT NULL CHECK(phase IN (0,1,2,3)), operation_epoch BLOB NOT NULL CHECK(typeof(operation_epoch)='blob' AND length(operation_epoch)=8), request_digest BLOB NOT NULL CHECK(typeof(request_digest)='blob' AND length(request_digest)=32));
-         INSERT INTO protected_state VALUES(1,zeroblob(32),x'0000000000000001',zeroblob(32),zeroblob(8),0,zeroblob(8),zeroblob(32));",
-    ).unwrap();
-    conn.execute(
-        "UPDATE protected_state SET domain=?1 WHERE slot=1",
-        [DOMAIN.as_slice()],
-    )
-    .unwrap();
+    Journal::provision_empty(&conn, DOMAIN).unwrap();
 }
 
 #[test]
@@ -136,6 +126,57 @@ fn durable_intent_survives_process_exit_after_real_rename() {
     let mut journal = Journal::open_existing(&path, DOMAIN).unwrap();
     assert_eq!(journal.snapshot().unwrap().phase, Phase::Pending);
     assert!(journal.begin(1, 2, REQUEST).is_err());
+}
+
+#[test]
+fn provisioning_never_reinitializes_existing_or_legacy_journal() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("policy.sqlite3");
+    provision(&path);
+    let mut journal = Journal::open_existing(&path, DOMAIN).unwrap();
+    journal.begin_recoverable(1, 1, REQUEST).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    assert!(Journal::provision_empty(&conn, DOMAIN).is_err());
+    assert_eq!(journal.snapshot().unwrap().phase, Phase::Pending);
+    let legacy = dir.path().join("legacy.sqlite3");
+    let conn = Connection::open(&legacy).unwrap();
+    conn.execute_batch("PRAGMA application_id=0x4A444331; PRAGMA user_version=2;")
+        .unwrap();
+    assert!(Journal::provision_empty(&conn, DOMAIN).is_err());
+    assert!(Journal::open_existing(&legacy, DOMAIN).is_err());
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn recovery_witness_is_bound_once_to_the_pending_intent_and_cleared_on_finish() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("policy.sqlite3");
+    provision(&path);
+    let mut journal = Journal::open_existing(&path, DOMAIN).unwrap();
+    journal.begin_recoverable(1, 1, REQUEST).unwrap();
+    assert_eq!(journal.pending_recovery().unwrap(), Some(vec![]));
+    assert!(journal.arm_recovery(1, 2, REQUEST, b"witness").is_err());
+    assert!(journal.arm_recovery(1, 1, [8; 32], b"witness").is_err());
+    assert!(journal.arm_recovery(1, 1, REQUEST, b"").is_err());
+    assert!(journal.arm_recovery(1, 1, REQUEST, &[1; 1025]).is_err());
+    journal.arm_recovery(1, 1, REQUEST, b"witness").unwrap();
+    assert!(journal.arm_recovery(1, 1, REQUEST, b"other").is_err());
+    drop(journal);
+    let mut journal = Journal::open_existing(&path, DOMAIN).unwrap();
+    assert_eq!(
+        journal.pending_recovery().unwrap(),
+        Some(b"witness".to_vec())
+    );
+    assert!(journal.begin(1, 2, REQUEST).is_err());
+    journal.finish(1, 1, REQUEST, Outcome::Committed).unwrap();
+    assert_eq!(journal.pending_recovery().unwrap(), None);
+    journal.begin(1, 2, REQUEST).unwrap();
+    assert_eq!(journal.pending_recovery().unwrap(), None);
+    assert!(journal.arm_recovery(1, 2, REQUEST, b"witness").is_err());
 }
 
 #[test]

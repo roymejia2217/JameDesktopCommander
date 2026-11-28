@@ -331,6 +331,110 @@ fn restart_reconciles_real_native_publication_or_staging_without_replay() {
     }
 }
 
+// Exercise the real native preparation and journal arm boundary, without
+// pretending a Rust panic models abrupt process termination.
+fn exit_during_stage_arm(
+    d: &JournaledDomain,
+    objects: &Path,
+    sequence: u64,
+    op: Operation<'_>,
+    armed: bool,
+) -> ! {
+    d.revalidate_recovery_domain().unwrap();
+    let digest = request_digest(d.domain, d.epoch, sequence, &op).unwrap();
+    let mut state = d.state.lock().unwrap();
+    d.native.require_clear_stage().unwrap();
+    state
+        .journal
+        .begin_recoverable(d.epoch, sequence, digest)
+        .unwrap();
+    let mut arm = |witness: &RecoveryWitness| {
+        if cfg!(target_os = "linux") {
+            assert!(!objects.join(".jdc-stage").exists());
+        }
+        if armed {
+            state
+                .journal
+                .arm_recovery(d.epoch, sequence, digest, &witness.encode())
+                .unwrap();
+        }
+        std::process::exit(78);
+    };
+    d.native
+        .execute_recorded(
+            &d.native.issue().unwrap(),
+            op,
+            &AtomicBool::new(false),
+            || panic!("must not reach commit"),
+            Some(&mut arm),
+        )
+        .unwrap();
+    panic!("must terminate before stage retention");
+}
+
+#[test]
+fn restart_recovers_real_exit_before_stage_is_linked_without_unidentified_entry() {
+    const CHILD: &str = "JDC_T011_UNLINKED_RECOVERY_CHILD";
+    const ARMED: &str = "JDC_T011_UNLINKED_RECOVERY_ARMED";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let d =
+            JournaledDomain::open_fixture(&root.join("objects"), &root.join("policy.sqlite3"), ID)
+                .unwrap();
+        let op = Operation::Create {
+            name: "a",
+            bytes: b"NEVER",
+        };
+        exit_during_stage_arm(
+            &d,
+            &root.join("objects"),
+            1,
+            op,
+            std::env::var(ARMED).as_deref() == Ok("yes"),
+        );
+    }
+    for armed in ["no", "yes"] {
+        let f = Fixture::new();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "journaled_mutations::tests::restart_recovers_real_exit_before_stage_is_linked_without_unidentified_entry"])
+            .env(CHILD, &f.0).env(ARMED, armed).status().unwrap();
+        assert_eq!(status.code(), Some(78));
+        assert_eq!(f.state().phase, Phase::Pending);
+        assert!(!f.0.join("objects/.jdc-stage").exists());
+        assert!(!f.0.join("objects/a").exists());
+        let journal = Journal::open_existing(&f.0.join("policy.sqlite3"), ID).unwrap();
+        assert_eq!(
+            journal.pending_recovery().unwrap().unwrap().is_empty(),
+            armed == "no"
+        );
+        drop(journal);
+        let d = f.open();
+        d.recover_pending().unwrap();
+        assert_eq!(f.state().phase, Phase::Rejected);
+        assert_eq!(
+            run(
+                &d,
+                1,
+                Operation::Create {
+                    name: "a",
+                    bytes: b"REPLAY"
+                }
+            ),
+            Err(MutationError::Denied)
+        );
+        run(
+            &d,
+            2,
+            Operation::Create {
+                name: "a",
+                bytes: b"NEXT",
+            },
+        )
+        .unwrap();
+        assert_eq!(f.bytes("a"), b"NEXT");
+    }
+}
+
 #[test]
 fn recovery_denies_unproven_stage_and_never_removes_aliased_outside_object() {
     for linked in [false, true] {
@@ -676,8 +780,10 @@ fn admitted_recovery_cases(
     };
     if let Ok(point) = std::env::var(POINT) {
         let (sequence, before) = match point.as_str() {
-            "staged" => (base_sequence + 1, true),
-            "published" => (base_sequence + 2, false),
+            "unarmed" => exit_during_stage_arm(&open(), root, base_sequence + 1, op(), false),
+            "armed" => exit_during_stage_arm(&open(), root, base_sequence + 2, op(), true),
+            "staged" => (base_sequence + 3, true),
+            "published" => (base_sequence + 4, false),
             _ => panic!("invalid recovery boundary"),
         };
         let domain = open();
@@ -701,8 +807,10 @@ fn admitted_recovery_cases(
     assert_eq!(snapshot().sequence, base_sequence);
     assert!(!final_file.exists());
     for (offset, point, exit_code, phase) in [
-        (1, "staged", 76, Phase::Rejected),
-        (2, "published", 77, Phase::Committed),
+        (1, "unarmed", 78, Phase::Rejected),
+        (2, "armed", 78, Phase::Rejected),
+        (3, "staged", 76, Phase::Rejected),
+        (4, "published", 77, Phase::Committed),
     ] {
         let sequence = base_sequence + offset;
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -713,6 +821,15 @@ fn admitted_recovery_cases(
         assert_eq!(status.code(), Some(exit_code));
         assert_eq!(snapshot().phase, Phase::Pending);
         assert_eq!(snapshot().sequence, sequence);
+        let journal = Journal::open_existing(&db, ID).unwrap();
+        assert_eq!(
+            journal.pending_recovery().unwrap().unwrap().is_empty(),
+            point == "unarmed"
+        );
+        drop(journal);
+        if matches!(point, "unarmed" | "armed") {
+            assert!(!root.join(".jdc-stage").exists());
+        }
         let domain = open();
         assert_eq!(
             run(&domain, sequence + 1, op()),
@@ -733,7 +850,7 @@ fn admitted_recovery_cases(
     domain.recover_pending().unwrap();
     run(
         &domain,
-        base_sequence + 3,
+        base_sequence + 5,
         Operation::Append {
             name: "recovery-proof.bin",
             bytes: b"-NEXT",

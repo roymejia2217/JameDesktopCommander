@@ -12,15 +12,15 @@ use crate::{
 };
 use rustix::{
     fs::{
-        fchmod, flock, openat2, renameat, renameat_with, statat, unlinkat, AtFlags, FlockOperation,
-        Mode, OFlags, RenameFlags, ResolveFlags,
+        fchmod, flock, linkat, openat2, renameat, renameat_with, statat, unlinkat, AtFlags,
+        FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, CWD,
     },
     io::Errno,
 };
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -119,6 +119,52 @@ struct Stage<'a> {
     cleanup_on_drop: bool,
 }
 impl Stage<'_> {
+    fn anonymous_stamp(&self) -> Result<ObjectStamp, MutationError> {
+        let held = self
+            .file
+            .metadata()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        let root = self
+            .domain
+            .root
+            .metadata()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if !held.is_file()
+            || held.nlink() != 0
+            || held.dev() != root.dev()
+            || held.uid() != root.uid()
+            || held.mode() & 0o777 != 0o600
+        {
+            return Err(MutationError::RecoveryRequired);
+        }
+        ObjectStamp::read(&self.file, [held.dev(), held.ino()])
+    }
+
+    fn publish_stage_name(&mut self, expected: ObjectStamp) -> Result<(), MutationError> {
+        // Only after the exact unnamed inode and content witness is durable.
+        // Linux permits this procfs descriptor link without CAP_DAC_READ_SEARCH.
+        // No caller path or additional privilege participates.
+        if self.anonymous_stamp()? != expected {
+            self.domain.recovery.store(true, Ordering::Release);
+            return Err(MutationError::RecoveryRequired);
+        }
+        let descriptor = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+        if linkat(
+            CWD,
+            descriptor.as_str(),
+            &self.domain.root,
+            STAGE,
+            AtFlags::SYMLINK_FOLLOW,
+        )
+        .is_err()
+        {
+            self.domain.recovery.store(true, Ordering::Release);
+            return Err(MutationError::RecoveryRequired);
+        }
+        self.cleanup_on_drop = true;
+        self.verify_entry()
+    }
+
     fn verify_entry(&self) -> Result<(), MutationError> {
         let result = (|| {
             let held = self.file.metadata().ok()?;
@@ -228,19 +274,20 @@ impl Domain {
         }
     }
 
-    fn stage<'a>(&'a self, bytes: &[u8]) -> Result<Stage<'a>, MutationError> {
+    fn stage<'a>(&'a self, bytes: &[u8], anonymous: bool) -> Result<Stage<'a>, MutationError> {
         if bytes.len() > MAX_BYTES {
             return Err(MutationError::Denied);
         }
-        let file = File::from(
-            openat2(
-                &self.root,
+        let (name, flags) = if anonymous {
+            (".", OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC)
+        } else {
+            (
                 STAGE,
                 OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-                resolve(),
             )
-            .map_err(|e| {
+        };
+        let file = File::from(
+            openat2(&self.root, name, flags, Mode::RUSR | Mode::WUSR, resolve()).map_err(|e| {
                 if e == Errno::EXIST {
                     MutationError::RecoveryRequired
                 } else {
@@ -251,7 +298,7 @@ impl Domain {
         let mut stage = Stage {
             domain: self,
             file,
-            cleanup_on_drop: true,
+            cleanup_on_drop: !anonymous,
         };
         // The open mode is filtered by umask. Set the contract's private mode
         // through the retained descriptor, never by reopening the name.
@@ -265,7 +312,11 @@ impl Domain {
         Ok(stage)
     }
 
-    fn prepare<'a>(&'a self, operation: Operation<'a>) -> Result<Prepared<'a>, MutationError> {
+    fn prepare<'a>(
+        &'a self,
+        operation: Operation<'a>,
+        anonymous: bool,
+    ) -> Result<Prepared<'a>, MutationError> {
         self.require_clear_stage()?;
         match operation {
             Operation::Create { name, bytes } => {
@@ -275,7 +326,7 @@ impl Domain {
                 Ok(Prepared::Publish {
                     name,
                     expected: None,
-                    stage: self.stage(bytes)?,
+                    stage: self.stage(bytes, anonymous)?,
                 })
             }
             Operation::Rewrite { name, bytes } => {
@@ -283,7 +334,7 @@ impl Domain {
                 Ok(Prepared::Publish {
                     name,
                     expected: Some(expected),
-                    stage: self.stage(bytes)?,
+                    stage: self.stage(bytes, anonymous)?,
                 })
             }
             Operation::Append { name, bytes } => {
@@ -305,7 +356,7 @@ impl Domain {
                 Ok(Prepared::Publish {
                     name,
                     expected: Some(expected),
-                    stage: self.stage(&contents)?,
+                    stage: self.stage(&contents, anonymous)?,
                 })
             }
             Operation::Rename { from, to } => {
@@ -377,11 +428,10 @@ impl Domain {
                 expected,
                 stage,
             } => {
-                stage.verify_entry()?;
                 if let Some(file) = expected {
                     same_target(&self.root, name, file)?;
                 }
-                RecoveryWitness::new(STAGE, name, Self::stamp(&stage.file)?, self.observe(name)?)
+                RecoveryWitness::new(STAGE, name, stage.anonymous_stamp()?, self.observe(name)?)
             }
             Prepared::Move { from, to, expected } => {
                 same_target(&self.root, from, expected)?;
@@ -541,9 +591,13 @@ impl Domain {
                     if cancelled.load(Ordering::Acquire) {
                         return Err(MutationError::Denied);
                     }
-                    let prepared = self.prepare(operation)?;
+                    let mut prepared = self.prepare(operation, arm.is_some())?;
                     if let Some(arm) = arm {
-                        arm(&self.witness(&prepared)?)?;
+                        let witness = self.witness(&prepared)?;
+                        arm(&witness)?;
+                        if let Prepared::Publish { stage, .. } = &mut prepared {
+                            stage.publish_stage_name(witness.source_before)?;
+                        }
                     }
                     before_commit();
                     Ok(prepared)

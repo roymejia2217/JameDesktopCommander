@@ -1125,15 +1125,30 @@ outside-sentinel hash comparison. Hosted execution remains unverified.
 The initial concurrent Linux reopen failure was reproduced deterministically
 with a duplicated descriptor and corrected before the successful full suite.
 
+Follow-up: eliminate the pre-arm orphan window without trusting a
+reserved filename. Linux journaled writes use O_TMPFILE and retain the
+unnamed inode until the exact witness is durable; linkat of the kernel's
+own /proc/self/fd descriptor requires no new capability. Windows atomically
+creates its exclusive NTFS stage with FILE_DELETE_ON_CLOSE, then clears
+that state using FileDispositionInformationEx on the retained handle only
+after the witness is durable. Both compare the full stamp again before
+retention. A real subprocess exits before and after arming; both platforms
+observe no remaining stage, a pending journal, rejected reconciliation,
+consumed sequence denial and a successful next write. Linux 42 native
+tests passed, including a separate tmpfs early-exit check; Windows 70
+native tests passed, including strict SCM-feature Clippy. The existing
+mandatory hosted admitted-storage test now includes all four boundaries
+(unarmed, armed, staged, published); hosted results remain unverified.
+
 Limitations: reconciliation is currently an explicit nonshipping test
-entrypoint, not production startup or a public MCP operation. If termination
-occurs after creation of the reserved stage but before the exact witness is
-armed, an unidentified existing stage is deliberately preserved and the
-journal stays pending. No automatic cleanup, reset, or operator-granted
-outcome is authorized. Independent protected-volume acceptance, durable
-identity/anti-rollback across power loss, and review of the recovery
-lifecycle remain release gates. This change cannot close #148 or #139/#124
-by itself.
+entrypoint, not production startup or a public MCP operation. Unknown
+preexisting stages remain fail closed, even with an unarmed intent; no
+automatic deletion of an unidentified object, reset or operator-granted
+outcome is authorized. Unsupported anonymous staging or retention
+operations cannot grant publication. Independent protected-volume
+acceptance, durable identity/anti-rollback across power loss, and review
+of the recovery lifecycle remain release gates. This change cannot close
+#148 or #139/#124 by itself.
 
 ## Official primitive references
 

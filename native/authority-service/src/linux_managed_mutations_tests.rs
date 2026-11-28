@@ -40,6 +40,51 @@ fn run(domain: &Domain, operation: Operation<'_>) -> Result<(), MutationError> {
 }
 
 #[test]
+fn recorded_stage_is_unlinked_until_witness_is_durable() {
+    let f = Fixture::new();
+    let domain = f.domain();
+    let stage = f.0.join(STAGE);
+    let mut arm = |_: &RecoveryWitness| {
+        assert!(!stage.exists(), "unarmed stage must not have a name");
+        Ok(())
+    };
+    domain
+        .execute_recorded(
+            &domain.issue().unwrap(),
+            Operation::Create {
+                name: "a",
+                bytes: b"PROTECTED",
+            },
+            &AtomicBool::new(false),
+            || assert_eq!(fs::read(&stage).unwrap(), b"PROTECTED"),
+            Some(&mut arm),
+        )
+        .unwrap();
+    assert_eq!(f.bytes("a"), b"PROTECTED");
+    assert!(!stage.exists());
+
+    let mut failed_arm = |_: &RecoveryWitness| {
+        assert!(!stage.exists());
+        Err(MutationError::RecoveryRequired)
+    };
+    assert_eq!(
+        domain.execute_recorded(
+            &domain.issue().unwrap(),
+            Operation::Create {
+                name: "b",
+                bytes: b"NEVER"
+            },
+            &AtomicBool::new(false),
+            || panic!("unarmed stage must never publish"),
+            Some(&mut failed_arm),
+        ),
+        Err(MutationError::RecoveryRequired)
+    );
+    assert!(!stage.exists());
+    assert!(!f.0.join("b").exists());
+}
+
+#[test]
 fn dropping_owner_releases_flock_even_with_transient_inherited_description() {
     let f = Fixture::new();
     let d = f.domain();

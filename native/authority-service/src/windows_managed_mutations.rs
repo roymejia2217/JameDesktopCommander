@@ -22,11 +22,12 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FileDispositionInformation, FileRenameInformationEx, NtCreateFile,
-            NtSetInformationFile, FILE_CREATE, FILE_DISPOSITION_INFORMATION,
-            FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
-            FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
-            FILE_SYNCHRONOUS_IO_NONALERT,
+            FileDispositionInformation, FileDispositionInformationEx, FileRenameInformationEx,
+            NtCreateFile, NtSetInformationFile, FILE_CREATE, FILE_DELETE_ON_CLOSE,
+            FILE_DISPOSITION_INFORMATION, FILE_DISPOSITION_INFORMATION_EX,
+            FILE_DISPOSITION_ON_CLOSE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
+            FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
+            FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
         },
     },
     Win32::{
@@ -63,6 +64,17 @@ fn relative_open(
     share: u32,
     disposition: u32,
 ) -> Result<File, NTSTATUS> {
+    relative_open_with_options(root, name, access, share, disposition, 0)
+}
+
+fn relative_open_with_options(
+    root: &File,
+    name: &str,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+) -> Result<File, NTSTATUS> {
     // All call sites use an admitted flat public name or a fixed private name.
     if !valid_name(name) && !matches!(name, STAGE | LOCK) {
         return Err(windows_sys::Win32::Foundation::STATUS_INVALID_PARAMETER);
@@ -96,7 +108,10 @@ fn relative_open(
             FILE_ATTRIBUTE_NORMAL,
             share,
             disposition,
-            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_NON_DIRECTORY_FILE
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | options,
             ptr::null(),
             0,
         )
@@ -291,6 +306,36 @@ struct Stage<'a> {
     file: File,
     cleanup: bool,
 }
+impl Stage<'_> {
+    fn retain_after_witness(&mut self, expected: ObjectStamp) -> Result<(), MutationError> {
+        // The exclusive handle was atomically created delete-on-close.
+        // Clear that state only after the exact witness is persisted.
+        if self.domain.stamp(&self.file)? != expected {
+            return Err(MutationError::RecoveryRequired);
+        }
+        let request = FILE_DISPOSITION_INFORMATION_EX {
+            Flags: FILE_DISPOSITION_ON_CLOSE,
+        };
+        let mut iosb = IO_STATUS_BLOCK::default();
+        // SAFETY: the retained handle has DELETE access and the request
+        // remains live for the complete synchronous information call.
+        let status = unsafe {
+            NtSetInformationFile(
+                self.file.as_raw_handle(),
+                &mut iosb,
+                (&request as *const FILE_DISPOSITION_INFORMATION_EX).cast(),
+                size_of::<FILE_DISPOSITION_INFORMATION_EX>() as u32,
+                FileDispositionInformationEx,
+            )
+        };
+        if status != STATUS_SUCCESS {
+            return Err(self.domain.uncertain());
+        }
+        self.cleanup = true;
+        Ok(())
+    }
+}
+
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
         // Delete the exact held stage, never a substituted pathname.
@@ -389,16 +434,17 @@ impl Domain {
             _ => Err(MutationError::RecoveryRequired),
         }
     }
-    fn stage(&self, bytes: &[u8]) -> Result<Stage<'_>, MutationError> {
+    fn stage(&self, bytes: &[u8], transient: bool) -> Result<Stage<'_>, MutationError> {
         if bytes.len() > MAX_BYTES {
             return Err(MutationError::Denied);
         }
-        let file = relative_open(
+        let file = relative_open_with_options(
             &self.root,
             STAGE,
             FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
             0,
             FILE_CREATE,
+            if transient { FILE_DELETE_ON_CLOSE } else { 0 },
         )
         .map_err(|e| {
             if e == STATUS_OBJECT_NAME_COLLISION {
@@ -410,7 +456,7 @@ impl Domain {
         let mut stage = Stage {
             domain: self,
             file,
-            cleanup: true,
+            cleanup: !transient,
         };
         regular(&self.root, &stage.file)?;
         self.io
@@ -421,7 +467,11 @@ impl Domain {
             .map_err(|_| MutationError::Denied)?;
         Ok(stage)
     }
-    fn prepare<'a>(&'a self, op: Operation<'a>) -> Result<Prepared<'a>, MutationError> {
+    fn prepare<'a>(
+        &'a self,
+        op: Operation<'a>,
+        transient: bool,
+    ) -> Result<Prepared<'a>, MutationError> {
         self.require_clear_stage()?;
         match op {
             Operation::Create { name, bytes } => {
@@ -431,7 +481,7 @@ impl Domain {
                 Ok(Prepared::Publish {
                     name,
                     expected: None,
-                    stage: self.stage(bytes)?,
+                    stage: self.stage(bytes, transient)?,
                 })
             }
             Operation::Rewrite { name, bytes } => {
@@ -440,7 +490,7 @@ impl Domain {
                 Ok(Prepared::Publish {
                     name,
                     expected: Some(expected),
-                    stage: self.stage(bytes)?,
+                    stage: self.stage(bytes, transient)?,
                 })
             }
             Operation::Append { name, bytes } => {
@@ -461,7 +511,7 @@ impl Domain {
                 Ok(Prepared::Publish {
                     name,
                     expected: Some(expected),
-                    stage: self.stage(&contents)?,
+                    stage: self.stage(&contents, transient)?,
                 })
             }
             Operation::Rename { from, to } => {
@@ -652,9 +702,13 @@ impl Domain {
                     if cancelled.load(Ordering::Acquire) {
                         return Err(MutationError::Denied);
                     }
-                    let prepared = self.prepare(op)?;
+                    let mut prepared = self.prepare(op, arm.is_some())?;
                     if let Some(arm) = arm {
-                        arm(&self.witness(&prepared)?)?;
+                        let witness = self.witness(&prepared)?;
+                        arm(&witness)?;
+                        if let Prepared::Publish { stage, .. } = &mut prepared {
+                            stage.retain_after_witness(witness.source_before)?;
+                        }
                     }
                     before_commit();
                     Ok(prepared)

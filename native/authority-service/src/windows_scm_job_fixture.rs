@@ -31,9 +31,9 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             GetSecurityInfo, SE_KERNEL_OBJECT,
         },
-        GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, IsValidAcl,
-        SetKernelObjectSecurity, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, SetKernelObjectSecurity, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+        SE_DACL_PROTECTED,
     },
     Storage::FileSystem::{STANDARD_RIGHTS_REQUIRED, SYNCHRONIZE},
     System::{
@@ -49,6 +49,8 @@ use windows_sys::Win32::{
         },
     },
 };
+#[path = "windows_acl_snapshot.rs"]
+mod acl_snapshot;
 #[path = "windows_bounded_pipe_io.rs"]
 mod bounded_io;
 #[path = "windows_scm_handoff_pipe.rs"]
@@ -411,45 +413,6 @@ fn dacl(sd: &Local) -> Result<*mut ACL, IdentityDenied> {
     }
     Ok(acl)
 }
-fn acl_aces(acl: *mut ACL) -> Result<Vec<Vec<u8>>, IdentityDenied> {
-    if acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
-        return Err(IdentityDenied);
-    }
-    let length = unsafe { (*acl).AclSize } as usize;
-    let count = unsafe { (*acl).AceCount };
-    if !(size_of::<ACL>()..=4096).contains(&length) || !(1..=4).contains(&count) {
-        return Err(IdentityDenied);
-    }
-    let mut aces = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let mut raw = ptr::null_mut();
-        if unsafe { GetAce(acl, u32::from(index), &mut raw) } == 0 || raw.is_null() {
-            return Err(IdentityDenied);
-        }
-        let offset = (raw as usize)
-            .checked_sub(acl as usize)
-            .ok_or(IdentityDenied)?;
-        if offset < size_of::<ACL>()
-            || offset
-                .checked_add(size_of::<ACE_HEADER>())
-                .filter(|end| *end <= length)
-                .is_none()
-        {
-            return Err(IdentityDenied);
-        }
-        let size = unsafe { (*raw.cast::<ACE_HEADER>()).AceSize } as usize;
-        if size < size_of::<ACE_HEADER>()
-            || offset
-                .checked_add(size)
-                .filter(|end| *end <= length)
-                .is_none()
-        {
-            return Err(IdentityDenied);
-        }
-        aces.push(unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), size) }.to_vec());
-    }
-    Ok(aces)
-}
 fn object_security(
     handle: BorrowedHandle<'_>,
 ) -> Result<(String, Vec<Vec<u8>>, bool), IdentityDenied> {
@@ -478,7 +441,8 @@ fn object_security(
     }
     Ok((
         sid_string(owner)?,
-        acl_aces(acl)?,
+        // SAFETY: the GetSecurityInfo descriptor and its ACL remain owned by sd.
+        unsafe { acl_snapshot::copy_aces(sd.0, acl) }?,
         control & SE_DACL_PROTECTED != 0,
     ))
 }
@@ -488,7 +452,9 @@ fn verify_security(
     expected: &Local,
 ) -> Result<(), IdentityDenied> {
     let (actual_owner, actual_aces, protected) = object_security(handle)?;
-    if !protected || actual_owner != owner || actual_aces != acl_aces(dacl(expected)?)? {
+    // SAFETY: the expected descriptor was created by the Windows SDDL API.
+    let expected_aces = unsafe { acl_snapshot::copy_aces(expected.0, dacl(expected)?) }?;
+    if !protected || actual_owner != owner || actual_aces != expected_aces {
         return Err(IdentityDenied);
     }
     Ok(())

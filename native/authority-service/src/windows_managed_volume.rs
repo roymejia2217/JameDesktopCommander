@@ -1,12 +1,15 @@
 //! Nonshipping whole-volume admission for an administrator-provisioned NTFS
 //! VHD fixture. The trusted issuer controls disk attachment, device namespace,
 //! token issuance and all privileged accounts. No production authority.
-use crate::{managed_mutation_contract::MutationError, windows_pipe_peer::observe_process_sid};
+use crate::{
+    managed_mutation_contract::MutationError, windows_pipe_peer::observe_process_sid,
+    IdentityDenied,
+};
 use std::{
     collections::HashSet,
     ffi::c_void,
     fs::{File, OpenOptions},
-    mem::{offset_of, size_of, MaybeUninit},
+    mem::{size_of, MaybeUninit},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr,
@@ -15,9 +18,8 @@ use windows_sys::Win32::{
     Foundation::{GetLastError, LocalFree, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
     Security::{
         Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT},
-        GetAce, GetLengthSid, GetSecurityDescriptorControl, IsValidAcl, IsValidSid,
-        ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        SE_DACL_PROTECTED,
+        GetLengthSid, GetSecurityDescriptorControl, IsValidSid, ACL, DACL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
     },
     Storage::FileSystem::{
         FileIdInfo, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetFileInformationByHandle,
@@ -28,6 +30,9 @@ use windows_sys::Win32::{
         FILE_SHARE_WRITE, VOLUME_NAME_GUID,
     },
 };
+#[path = "windows_acl_snapshot.rs"]
+mod acl_snapshot;
+
 const FULL: u32 = 0x1f01ff;
 const MODIFY: u32 = 0x1301bf;
 
@@ -378,6 +383,20 @@ fn check_aces(aces: &[Ace], service: &[u8], flags: u8) -> Result<(), MutationErr
 fn check_root_aces(aces: &[Ace], service: &[u8]) -> Result<(), MutationError> {
     check_aces(aces, service, 3)
 }
+fn allowed_ace(entry: &[u8]) -> Result<Ace, MutationError> {
+    if entry.len() < 16 || entry[0] != 0 {
+        return Err(admission_denied("acl-ace-header", None));
+    }
+    let bytes = &entry[8..];
+    if crate::token_policy::bounded_sid_bytes(bytes) != Some(bytes.len()) {
+        return Err(admission_denied("acl-ace-sid-bounds", None));
+    }
+    Ok(Ace {
+        sid: bytes.to_vec(),
+        mask: u32::from_le_bytes(entry[4..8].try_into().map_err(|_| MutationError::Denied)?),
+        flags: entry[1],
+    })
+}
 fn security(
     file: &File,
     service: &[u8],
@@ -404,7 +423,7 @@ fn security(
     if status != 0 {
         return Err(admission_denied("security-info-api", Some(status)));
     }
-    if sd.is_null() || acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
+    if sd.is_null() || acl.is_null() {
         return Err(admission_denied("security-descriptor-structure", None));
     }
     let owner = copy_sid(owner)?;
@@ -421,42 +440,16 @@ fn security(
     if (root && control & SE_DACL_PROTECTED == 0) || (!root && control & SE_DACL_PROTECTED != 0) {
         return Err(admission_denied("acl-inheritance-protection", None));
     }
-    if unsafe { (*acl).AceCount } != 3 {
+    // SAFETY: GetSecurityInfo returned a live descriptor and its DACL;
+    // the Local owner remains alive until this function exits.
+    let entries = unsafe { acl_snapshot::copy_aces(sd, acl) }
+        .map_err(|_| admission_denied("acl-snapshot", None))?;
+    if entries.len() != 3 {
         return Err(admission_denied("acl-ace-count", None));
     }
     let mut aces = Vec::new();
-    for i in 0..3 {
-        let mut raw = ptr::null_mut();
-        if unsafe { GetAce(acl, i, &mut raw) } == 0 {
-            return Err(admission_denied(
-                "acl-get-ace-api",
-                Some(unsafe { GetLastError() }),
-            ));
-        }
-        if raw.is_null() {
-            return Err(admission_denied("acl-null-ace", None));
-        }
-        // IsValidAcl and GetAce validate the OS-returned ACL; check the
-        // fixed header and contained SID length before using SID APIs.
-        let a = raw.cast::<ACCESS_ALLOWED_ACE>();
-        let header = unsafe { (*a).Header };
-        let offset = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-        let n = header.AceSize as usize;
-        if header.AceType != 0 || n < offset + 8 {
-            return Err(admission_denied("acl-ace-header", None));
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(raw.cast::<u8>().add(offset), n - offset) };
-        let len = crate::token_policy::bounded_sid_bytes(bytes)
-            .ok_or_else(|| admission_denied("acl-ace-sid-bounds", None))?;
-        if len != bytes.len() {
-            return Err(admission_denied("acl-ace-sid-length", None));
-        }
-        let sid = copy_sid(unsafe { raw.cast::<u8>().add(offset).cast() })?;
-        aces.push(Ace {
-            sid,
-            mask: unsafe { (*a).Mask },
-            flags: header.AceFlags,
-        });
+    for entry in entries {
+        aces.push(allowed_ace(&entry)?);
     }
     if root {
         check_root_aces(&aces, service)

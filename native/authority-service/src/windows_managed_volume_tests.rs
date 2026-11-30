@@ -303,24 +303,13 @@ fn actual_ntfs_descriptor_accepts_exact_acl_and_rejects_extra_ace() {
             0
         );
         assert_eq!(control & SE_DACL_PROTECTED, 0);
-        assert_eq!(unsafe { (*acl).AceCount }, 4);
+        // SAFETY: the descriptor returned by GetSecurityInfo is held by Local.
+        let entries = unsafe { acl_snapshot::copy_aces(sd, acl) }.unwrap();
+        assert_eq!(entries.len(), 4);
         let everyone = sid_bytes("S-1-1-0").unwrap();
-        let found = (0..4).any(|i| {
-            let mut raw = ptr::null_mut();
-            assert_ne!(unsafe { GetAce(acl, i, &mut raw) }, 0);
-            let a = raw.cast::<ACCESS_ALLOWED_ACE>();
-            unsafe {
-                (*a).Header.AceType == 0
-                    && (*a).Header.AceFlags == 0
-                    && (*a).Mask == 0x120089
-                    && copy_sid(
-                        raw.cast::<u8>()
-                            .add(offset_of!(ACCESS_ALLOWED_ACE, SidStart))
-                            .cast(),
-                    )
-                    .unwrap()
-                        == everyone
-            }
+        let found = entries.iter().any(|entry| {
+            let a = allowed_ace(entry).unwrap();
+            a.flags == 0 && a.mask == 0x120089 && a.sid == everyone
         });
         assert!(found, "expected actual explicit Everyone ACE");
         assert!(security(&file, &service, &owner, false, directory).is_err());

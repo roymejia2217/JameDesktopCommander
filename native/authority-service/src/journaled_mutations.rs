@@ -503,7 +503,7 @@ fn serve_fresh_sdk_cancellation(
     }
     pipe.challenge(child)?;
     let observed = pipe.receive(child, sid, 4096, Duration::from_secs(5))?;
-    if observed != sdk_mutation_payload(1, b"/managed/cancelled.txt", b"MUST-NOT-PUBLISH")
+    if observed != sdk_mutation_payload(4, b"/managed/cancelled.txt", b"MUST-NOT-PUBLISH")
         || !custody()
         || !pipe.commit_allowed(child, sid)
     {
@@ -562,9 +562,9 @@ fn sdk_mutation_payload(tag: u8, first: &[u8], second: &[u8]) -> Vec<u8> {
 fn fixed_sdk_mutation_plan() -> [(Vec<u8>, Option<Operation<'static>>); 6] {
     let payload = sdk_mutation_payload;
     [
-        (payload(1, b"/managed/ungranted.txt", b"never"), None),
+        (payload(4, b"/managed/ungranted.txt", b"never"), None),
         (
-            payload(1, b"/managed/report.txt", b"BEGIN"),
+            payload(4, b"/managed/report.txt", b"BEGIN"),
             Some(Operation::Create {
                 name: "report.txt",
                 bytes: b"BEGIN",

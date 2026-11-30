@@ -1160,6 +1160,22 @@ acceptance, durable identity/anti-rollback across power loss, and review
 of the recovery lifecycle remain release gates. This change cannot close
 #148 or #139/#124 by itself.
 
+## Managed write intent (nonrelease)
+
+The managed MCP dispatcher no longer translates an omitted write mode into
+rewrite. Omission maps to create-only intent; explicit rewrite and append
+remain distinct, and the fixed native SDK proof carries separate wire tags.
+Inherited or accessor-supplied modes are rejected. The existing journaled
+native Create collision test preserves existing bytes; the SDK plan exercises
+creation, explicit append/rewrite, move, cancellation and lost acknowledgement.
+This conservative managed-mode contract rejects existing empty files too;
+legacy empty-file compatibility is not established for production activation.
+Windows local: 222 focused T011 Node tests passed (one platform skip), 72 native
+library tests passed, five real SDK/native cases passed, and strict Clippy
+passed with and without the SCM feature. Linux and exact-head hosted evidence
+remain pending. No production broker authorization or general request decoder
+is introduced by this change.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

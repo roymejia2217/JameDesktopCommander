@@ -1357,7 +1357,7 @@ fn exercise_sdk_cancellation(
     let received = receive_attested_frame(&conn, peer, 4096, Duration::from_secs(5)).unwrap();
     assert_eq!(
         received,
-        sdk_mutation_payload(1, b"/managed/cancelled.txt", b"MUST-NOT-PUBLISH")
+        sdk_mutation_payload(4, b"/managed/cancelled.txt", b"MUST-NOT-PUBLISH")
     );
     let op = Operation::Create {
         name: "cancelled.txt",
@@ -1935,7 +1935,7 @@ fn local_windows_issued_sdk_cancelled_staged_mutation_never_publishes() {
     pipe.challenge().unwrap();
     assert_eq!(
         pipe.receive(4096, Duration::from_secs(5)).unwrap(),
-        sdk_mutation_payload(1, b"/managed/cancelled.txt", b"MUST-NOT-PUBLISH")
+        sdk_mutation_payload(4, b"/managed/cancelled.txt", b"MUST-NOT-PUBLISH")
     );
     let before = f.state();
     assert_eq!(before.sequence, 0);

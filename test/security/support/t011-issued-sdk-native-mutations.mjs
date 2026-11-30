@@ -51,7 +51,7 @@ const { createJdcServer } = await import('../../../dist/server.js');
 function encode(request) {
   // Fixed proof protocol, not a general authority-frame version. Only
   // fields forwarded by the real managed dispatcher are serialized.
-  const tag = request.kind === 'move' ? 3 : request.mode === 'append' ? 2 : 1;
+  const tag = request.kind === 'move' ? 3 : request.mode === 'append' ? 2 : request.mode === 'create' ? 4 : 1;
   const fields = request.kind === 'move'
     ? [request.source, request.destination]
     : [request.path, request.content];
@@ -179,8 +179,8 @@ async function mutate(request, signal) {
 const server = createJdcServer({ managedMutation: mutate });
 const sdk = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-const write = (path, content, mode = 'rewrite') =>
-  sdk.callTool({ name: 'write_file', arguments: { path, content, mode } });
+const write = (path, content, mode) =>
+  sdk.callTool({ name: 'write_file', arguments: mode === undefined ? { path, content } : { path, content, mode } });
 const text = result => result.content[0].text;
 try {
   await server.connect(serverTransport);
@@ -228,7 +228,7 @@ try {
   for (const reply of [
     await write('/managed/report.txt', 'BEGIN'),
     await write('/managed/report.txt', '-APPEND', 'append'),
-    await write('/managed/report.txt', 'REWRITE'),
+    await write('/managed/report.txt', 'REWRITE', 'rewrite'),
     await sdk.callTool({ name: 'move_file', arguments: { source: '/managed/report.txt', destination: '/managed/final.txt' } }),
   ]) {
     assert.equal(reply.isError, false);

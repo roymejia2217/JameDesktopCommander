@@ -28,7 +28,7 @@ test('real JDC SDK dispatches managed text writes and moves without legacy fallb
       assert.equal(reply.content[0].text, 'NATIVE_MUTATION_COMMITTED');
     }
     assert.deepEqual(calls, [
-      { kind: 'write', path, content: marker, mode: 'rewrite' },
+      { kind: 'write', path, content: marker, mode: 'create' },
       { kind: 'write', path, content: 'append', mode: 'append' },
       { kind: 'move', source: path, destination: '/managed/final.txt' },
     ]);
@@ -56,6 +56,23 @@ test('real JDC SDK dispatches managed text writes and moves without legacy fallb
     await sdk.close();
     await server.close();
   }
+});
+
+test('managed write preserves explicit intent and rejects inherited or accessor mode', async () => {
+  const { handleManagedMutation } = await import('../dist/handlers/managed-mutation.js');
+  const calls = [];
+  const backend = async request => { calls.push(request); return { status: 'committed' }; };
+  const args = { path: '/managed/a.txt', content: 'x' };
+  for (const mode of [undefined, 'rewrite', 'append']) {
+    assert.equal((await handleManagedMutation(backend, 'write_file', { ...args, mode })).isError, false);
+  }
+  assert.deepEqual(calls.map(request => request.mode), ['create', 'rewrite', 'append']);
+  const inherited = Object.assign(Object.create({ mode: 'rewrite' }), args);
+  const accessor = { ...args, get mode() { throw Error('getter must not execute'); } };
+  for (const input of [inherited, accessor, { ...args, mode: 'create' }]) {
+    assert.equal((await handleManagedMutation(backend, 'write_file', input)).isError, true);
+  }
+  assert.equal(calls.length, 3);
 });
 
 test('mutation cancellation after submission never claims clean rejection', { timeout: 2000 }, async () => {

@@ -1,4 +1,5 @@
 import { addAbortListener } from 'node:events';
+import { types as utilTypes } from 'node:util';
 import { z } from 'zod';
 import type { ServerResult } from '../types.js';
 
@@ -16,13 +17,13 @@ const writeSchema = z.object({
     content: z.string().refine(value =>
         Buffer.byteLength(value, 'utf8') <= MAX_BYTES &&
         Buffer.from(value, 'utf8').toString('utf8') === value),
-    mode: z.enum(['rewrite', 'append']).default('rewrite'),
+    mode: z.enum(['rewrite', 'append']).optional(),
     origin: z.literal('llm').optional(),
 }).strict();
 const moveSchema = z.object({ source: pathSchema, destination: pathSchema }).strict();
 
 export type ManagedMutationRequest =
-    | Readonly<{ kind: 'write'; path: string; content: string; mode: 'rewrite' | 'append' }>
+    | Readonly<{ kind: 'write'; path: string; content: string; mode: 'create' | 'rewrite' | 'append' }>
     | Readonly<{ kind: 'move'; source: string; destination: string }>;
 
 export type ManagedMutationResult = Readonly<{
@@ -30,7 +31,7 @@ export type ManagedMutationResult = Readonly<{
 }>;
 
 /** Startup-only dependency. The protected broker, not this dispatcher,
- * decides create-vs-rewrite, authorizes the native object and persists
+ * treats omitted mode as create-only, authorizes the native object and persists
  * intent/result. A rejection means a confirmed nonmutation; disconnect,
  * timeout and uncertainty must never be reported as a clean rejection.
  * No automatic retry after submission. This is not an authority grant.
@@ -48,10 +49,21 @@ export async function handleManagedMutation(
 ): Promise<ServerResult> {
     let request: ManagedMutationRequest;
     if (name === 'write_file') {
-        const parsed = writeSchema.safeParse(args);
+        // A missing mode may create a new file, never replace an existing
+        // object. Only an explicit own data property can request overwrite.
+        if (args === null || typeof args !== 'object' || utilTypes.isProxy(args) ||
+            ![Object.prototype, null].includes(Object.getPrototypeOf(args))) {
+            return rejected('E_NATIVE_MUTATION_UNSUPPORTED');
+        }
+        const descriptors = Object.getOwnPropertyDescriptors(args);
+        if (Object.values(descriptors).some(descriptor =>
+            !Object.prototype.hasOwnProperty.call(descriptor, 'value'))) {
+            return rejected('E_NATIVE_MUTATION_UNSUPPORTED');
+        }
+        const parsed = writeSchema.safeParse(Object.assign(Object.create(null), args));
         if (!parsed.success) return rejected('E_NATIVE_MUTATION_UNSUPPORTED');
         const { path, content, mode } = parsed.data;
-        request = Object.freeze({ kind: 'write', path, content, mode });
+        request = Object.freeze({ kind: 'write', path, content, mode: mode ?? 'create' });
     } else if (name === 'move_file') {
         const parsed = moveSchema.safeParse(args);
         if (!parsed.success) return rejected('E_NATIVE_MUTATION_UNSUPPORTED');

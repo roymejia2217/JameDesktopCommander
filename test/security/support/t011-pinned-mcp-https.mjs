@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { createServer, request } from 'node:https';
+import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -43,6 +44,15 @@ export function createPinnedFixtureServer(pki, handler) {
     }
     handler(req, res);
   });
+}
+
+export async function closePinnedFixtureServer(server) {
+  if (!server?.listening) return;
+  const closed = once(server, 'close');
+  server.close();
+  // The accepted read has finished; no long-lived stream may hold the proof open.
+  server.closeAllConnections();
+  await closed;
 }
 
 export async function requestFixtureEndpoint(port, ca, pair = {}) {

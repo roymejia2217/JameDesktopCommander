@@ -5,6 +5,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import path from 'node:path';
 import { createManagedFixtureEndpoint } from './t011-official-tunnel-read.mjs';
+import { closePinnedFixtureServer } from './t011-pinned-mcp-https.mjs';
 
 try {
   const pipe = process.argv[2];
@@ -46,12 +47,7 @@ try {
     assert.equal(endpoint.binding.operations, 1);
   } finally {
     clearTimeout(timer);
-    if (endpoint.server.listening) {
-      const closed = once(endpoint.server, 'close');
-      endpoint.server.close();
-      endpoint.server.closeAllConnections();
-      await closed;
-    }
+    await closePinnedFixtureServer(endpoint.server);
   }
   process.exit(21);
 } catch {

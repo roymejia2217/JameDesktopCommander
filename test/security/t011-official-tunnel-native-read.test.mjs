@@ -12,7 +12,7 @@ import { watch } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { request } from 'node:https';
 import { createJdcServer } from '../../dist/server.js';
-import { makeFixturePki, requestFixtureEndpoint } from './support/t011-pinned-mcp-https.mjs';
+import { makeFixturePki, requestFixtureEndpoint, createPinnedFixtureServer, closePinnedFixtureServer } from './support/t011-pinned-mcp-https.mjs';
 import * as transportFixture from './support/t011-official-tunnel-read.mjs';
 import * as issuedFixture from './support/t011-issued-sdk-native-read.mjs';
 import { PassThrough } from 'node:stream';
@@ -31,6 +31,43 @@ test('issuer release tolerates delayed input without accepting EOF or wrong byte
     const rejected = new PassThrough();
     rejected.end(Buffer.from(bytes));
     await assert.rejects(issuedFixture.awaitIssuerRelease(rejected), /E_T011_SDK_STARTUP_PROTOCOL/);
+  }
+});
+
+test('pinned endpoint terminates even with an authenticated active event stream', { timeout: 15000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'jdc-tls-close-'));
+  let server, client, deadline;
+  try {
+    const pki = await makeFixturePki(dir);
+    server = createPinnedFixtureServer(pki, (_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: ready\n\n');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    client = request({ hostname: '127.0.0.1', port: server.address().port,
+      method: 'GET', path: '/mcp', ca: pki.ca, ...pki.host, agent: false });
+    const response = once(client, 'response');
+    client.end();
+    const [res] = await response;
+    assert.equal(res.statusCode, 200);
+    const [chunk] = await once(res, 'data');
+    assert.equal(chunk.toString(), 'data: ready\n\n');
+    assert.equal(res.complete, false, 'stream must still be active at shutdown');
+    res.on('error', () => {});
+    const closed = new Promise(resolve => res.once('close', resolve));
+    await Promise.race([
+      closePinnedFixtureServer(server),
+      new Promise((_, reject) => { deadline = setTimeout(() => reject(Error('E_ACTIVE_STREAM_SHUTDOWN_TIMEOUT')), 1000); }),
+    ]);
+    await closed;
+    assert.equal(server.listening, false);
+  } finally {
+    clearTimeout(deadline);
+    client?.destroy();
+    if (server?.listening) server.close();
+    server?.closeAllConnections();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

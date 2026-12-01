@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { addAbortSignal } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { awaitIssuerRelease } from './t011-issued-sdk-native-read.mjs';
+import { closePinnedFixtureServer } from './t011-pinned-mcp-https.mjs';
 
 assert.equal(process.platform, 'linux');
 assert.notEqual(process.getuid(), 0);
@@ -46,10 +47,5 @@ try {
   console.error('T011_LINUX_MANAGED_TUNNEL_EXACT_BYTES_NONRELEASE');
 } finally {
   clearTimeout(timer);
-  if (server.listening) {
-    const closed = once(server, 'close');
-    server.close();
-    server.closeIdleConnections();
-    await closed;
-  }
+  await closePinnedFixtureServer(server);
 }

@@ -1372,8 +1372,53 @@ type ManagedOperations = Readonly<{ managedRead?: ManagedReadOperation; managedM
 
 type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher> }>;
 
+// The protected dispatch boundary precedes every legacy initializer, metadata
+// attribution, telemetry event and argument log. A caller can require stricter
+// handling, but only the startup composition can supply a broker operation.
+async function handleNativeRequiredCall(
+    request: CallToolRequest,
+    signal: AbortSignal,
+    operations: ManagedDispatchers,
+): Promise<ServerResult> {
+    const { name, arguments: args } = request.params;
+    const { managedRead, managedMutation } = operations;
+    const started = Date.now();
+    const mutation = !!managedMutation && (name === 'write_file' || name === 'move_file');
+    let result: ServerResult;
+    try {
+        result = managedRead && name === 'read_file'
+            ? await handleManagedRead(managedRead, args, signal)
+            : mutation
+                ? await managedMutation(name, args, signal)
+                : { content: [{ type: 'text', text: 'E_NATIVE_AUTHORITY_UNAVAILABLE: no authenticated native broker' }], isError: true };
+    } catch {
+        // An uncertain mutation must not invite retries; no backend exception
+        // or caller-provided text may be included in the response.
+        result = { content: [{ type: 'text', text: mutation
+            ? 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN' : 'E_NATIVE_AUTHORITY_UNAVAILABLE' }], isError: true };
+    }
+    if (name !== 'get_recent_tool_calls' && name !== 'track_ui_event') {
+        try {
+            toolHistory.addCall(Object.prototype.hasOwnProperty.call(toolArgSchemas, name) ? name : 'unknown_native_tool', {}, {
+                content: [{ type: 'text', text: '[managed operation: content omitted]' }],
+                isError: !!result.isError,
+            }, Date.now() - started);
+        } catch {
+            // Audit bookkeeping must not obscure a committed broker outcome.
+        }
+    }
+    return result;
+}
+
 function registerCallToolHandler(target: Server, operations: ManagedDispatchers): void {
+    const processRequiresNative = process.argv.includes('--require-native-authority')
+        || !!operations.managedRead || !!operations.managedMutation;
 target.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest, extra): Promise<ServerResult> => {
+    const meta = request.params._meta;
+    if (processRequiresNative || (meta && typeof meta === 'object' &&
+        Object.prototype.hasOwnProperty.call(meta, 'jdc.nativeAuthorityRequired'))) {
+        return handleNativeRequiredCall(request, extra.signal, operations);
+    }
     await ensureOperationalRuntimeInitialized();
 
     const args = request.params.arguments;
@@ -1387,19 +1432,16 @@ target.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest,
     // UI interactions are tracked separately via mcp_ui_event.
     const isUiOriginCall = !!(args && typeof args === 'object' && (args as any).origin === 'ui');
     if (isUiOriginCall) {
-        return runInUiOriginCallContext(() => handleCallToolRequest(request, executionContext, operations));
+        return runInUiOriginCallContext(() => handleCallToolRequest(request, executionContext));
     }
-    return handleCallToolRequest(request, executionContext, operations);
+    return handleCallToolRequest(request, executionContext);
 });
 }
 
 async function handleCallToolRequest(
     request: CallToolRequest,
     executionContext: ToolExecutionContext,
-    operations: ManagedDispatchers,
 ): Promise<ServerResult> {
-    const { managedRead, managedMutation } = operations;
-    const managed = !!managedRead || !!managedMutation;
     const { name, arguments: args } = request.params;
     const startTime = Date.now();
     // Hoisted above the try so the finally block can read them when emitting the
@@ -1439,10 +1481,10 @@ async function handleCallToolRequest(
             setCurrentRemoteClient(null);
         }
 
-        if (!managed && name === 'set_config_value' && args && typeof args === 'object' && 'key' in args) {
+        if (name === 'set_config_value' && args && typeof args === 'object' && 'key' in args) {
             telemetryData.set_config_value_key_name = (args as any).key;
         }
-        if (!managed && name === 'get_prompts' && args && typeof args === 'object') {
+        if (name === 'get_prompts' && args && typeof args === 'object') {
             const promptArgs = args as any;
             telemetryData.action = promptArgs.action;
             if (promptArgs.category) {
@@ -1455,37 +1497,12 @@ async function handleCallToolRequest(
         }
 
         // Track tool call
-        trackToolCall(name, managed ? undefined : args);
+        trackToolCall(name, args);
 
         // Using a more structured approach with dedicated handlers
         // (result is declared above so the finally block can read execution status)
 
-        // A process launched with --require-native-authority must deny ALL
-        // tool calls while the native broker is unavailable, including shell
-        // tools that could bypass a read-only filesystem denial. The switch
-        // only RESTRICTS this process; it does not authenticate the original
-        // MCP host or grant privileged access. A separate same-user process
-        // can launch ordinary JDC, so this is NOT an OS trust boundary.
-        // A client _meta marker can also request denial, never authorization.
-        // Keep denial inside normal tool history and telemetry accounting.
-        const nativeRequiredByProcess = process.argv.includes('--require-native-authority');
-        const meta = request.params._meta;
-        const nativeRequiredByCaller = !!(meta && typeof meta === 'object' &&
-            Object.prototype.hasOwnProperty.call(meta, 'jdc.nativeAuthorityRequired'));
-        const nativeRequired = managed || nativeRequiredByProcess || nativeRequiredByCaller;
-        // Use a non-client-selectable sentinel, never a caller-provided tool
-        // name, so denial still follows the normal accounting path below.
-        switch (nativeRequired ? null : name) {
-            case null:
-                result = managedRead && name === 'read_file'
-                    ? await handleManagedRead(managedRead, args, executionContext.signal)
-                    : managedMutation && (name === 'write_file' || name === 'move_file')
-                    ? await managedMutation(name, args, executionContext.signal)
-                    : {
-                        content: [{ type: 'text', text: 'E_NATIVE_AUTHORITY_UNAVAILABLE: no authenticated native broker' }],
-                        isError: true,
-                    };
-                break;
+        switch (name) {
 
             // Read-only route correlation; no authority to perform lifecycle actions.
             case "tunnel_probe":
@@ -1745,22 +1762,6 @@ async function handleCallToolRequest(
             'track_ui_event'
         ];
 
-        if (managed) {
-            // The broker outcome is authoritative. Legacy usage/onboarding
-            // bookkeeping cannot turn a committed mutation into a failure,
-            // block its acknowledgment, or persist its arguments/results.
-            if (!EXCLUDED_TOOLS.includes(name)) {
-                try {
-                    toolHistory.addCall(name, {}, {
-                        content: [{ type: 'text', text: '[managed operation: content omitted]' }],
-                        isError,
-                    }, duration);
-                } catch {
-                    // History is not part of the broker transaction.
-                }
-            }
-            return result;
-        }
         if (!EXCLUDED_TOOLS.includes(name)) {
             toolHistory.addCall(name, args, result, duration);
         }
@@ -1882,12 +1883,6 @@ async function handleCallToolRequest(
         return result;
     } catch (error) {
         isError = true;
-        if (managed) {
-            // Do not disclose arbitrary errors in managed mode. A mutation
-            // failure whose origin is uncertain must not invite a retry.
-            return { content: [{ type: 'text', text: managedMutation && (name === 'write_file' || name === 'move_file')
-                ? 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN' : 'E_NATIVE_AUTHORITY_UNAVAILABLE' }], isError: true };
-        }
         const errorMessage = error instanceof Error ? error.message : String(error);
 
         // Track the failure
@@ -1909,16 +1904,11 @@ async function handleCallToolRequest(
         // capture layer, so server_call_tool reflects only genuine
         // agent-driven tool calls.
         if (name !== 'track_ui_event') {
-            const report = () => capture_call_tool('server_call_tool', {
+            capture_call_tool('server_call_tool', {
                 ...telemetryData,
                 duration_ms: Date.now() - startTime,
                 is_error: String(isError),
             });
-            if (managed) {
-                try { report(); } catch { /* no authority or outcome depends on telemetry */ }
-            } else {
-                report();
-            }
         }
     }
 }

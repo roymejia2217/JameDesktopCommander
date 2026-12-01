@@ -15,6 +15,8 @@ test('pinned MCP HTTPS endpoint rejects missing and wrong certificates before di
   assert.equal(typeof transportFixture.verifyPinnedMcpChannel, 'function',
     'authenticated channel must be exercised before native read');
   await transportFixture.verifyPinnedMcpChannel();
+  assert.equal(typeof transportFixture.createManagedFixtureEndpoint, 'function',
+    'protected issued client must be able to listen without launching the official host');
 });
 
 

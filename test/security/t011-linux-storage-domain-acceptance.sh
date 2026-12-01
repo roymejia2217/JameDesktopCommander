@@ -495,6 +495,30 @@ done
 rm -f -- "$peer_server_log"
 peer_server_log=''
 echo 'T011_LINUX_OFFICIAL_SDK_TO_KERNEL_BOUND_READ_PASS_NONRELEASE'
+# Reuse the exact isolated root, root issuer and private Node namespace.
+# The real official host is separately provisioned by the hosted Go test.
+for fixture in t011-hosted-managed-tunnel-read.mjs t011-official-tunnel-read.mjs t011-pinned-mcp-https.mjs; do
+  source="$(realpath -e -- "test/security/support/$fixture")"
+  sudo -n install -o root -g root -m 0555 -- "$source" "$base/$fixture"
+  [[ "$(sha256sum "$source" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$base/$fixture" | cut -d ' ' -f1)" ]] || exit 1
+done
+[[ "${JDC_T011_HOSTED_TUNNEL_BIN:?}" = /* && -x "$JDC_T011_HOSTED_TUNNEL_BIN" ]]
+[[ "${JDC_T011_HOSTED_MANAGED_TEST:?}" = /* && -x "$JDC_T011_HOSTED_MANAGED_TEST" ]]
+managed_log="$(mktemp -p "${RUNNER_TEMP:?}" jdc-managed-native.XXXXXXXX)"
+if ! JDC_T011_HOSTED_MANAGED_READ=1 JDC_T011_HOSTED_BASE="$base" JDC_ACCEPTANCE_SOURCE_ROOT="$PWD" \
+    "$JDC_T011_HOSTED_MANAGED_TEST" -test.run '^TestRootIssuedManagedOfficialTunnelRead$' -test.v -test.timeout=3m 2>&1 | tee "$managed_log"; then
+  rm -f -- "$managed_log"
+  exit 1
+fi
+for marker in T011_LINUX_SYSTEMD_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE \
+              T011_LINUX_MANAGED_TUNNEL_EXACT_BYTES_NONRELEASE \
+              T011_LINUX_ROOT_ISSUED_PEER_BOUND_READ_PASS_NONRELEASE \
+              T011_LINUX_SAME_UID_FOREIGN_CLIENT_DENIED \
+              T011_LINUX_FOREIGN_UID_DENIED; do
+  grep -Fxq "$marker" "$managed_log" || { rm -f -- "$managed_log"; exit 1; }
+done
+grep -Eq '^--- PASS: TestRootIssuedManagedOfficialTunnelRead ' "$managed_log"
+rm -f -- "$managed_log"
 sudo -n umount -- "$bind_alias"
 if findmnt --kernel --mountpoint "$bind_alias" --noheadings --output TARGET >/dev/null; then
   echo 'E_STORAGE_BIND_ALIAS_REMAINS_MOUNTED' >&2; exit 1

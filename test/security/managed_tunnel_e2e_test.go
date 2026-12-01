@@ -265,6 +265,9 @@ type managedPlane struct {
 	mu            sync.Mutex
 	next          int
 	delivered     bool
+	paused        bool
+	firstPoll     chan struct{}
+	polled        bool
 	notifications int
 	responses     []wiretypes.TunnelResponsePayload
 	done          chan struct{}
@@ -273,7 +276,7 @@ type managedPlane struct {
 
 func newManagedPlane(t *testing.T, key, tunnelID string, commands []json.RawMessage) *managedPlane {
 	t.Helper()
-	p := &managedPlane{key: key, prefix: "/v1/tunnels/" + tunnelID, commands: commands, done: make(chan struct{})}
+	p := &managedPlane{key: key, prefix: "/v1/tunnels/" + tunnelID, commands: commands, done: make(chan struct{}), firstPoll: make(chan struct{})}
 	p.server = httptest.NewServer(p)
 	t.Cleanup(p.server.Close)
 	return p
@@ -329,8 +332,12 @@ func (p *managedPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == p.prefix+"/poll" && r.Method == http.MethodGet {
+		if !p.polled {
+			close(p.firstPoll)
+			p.polled = true
+		}
 		commands := []json.RawMessage{}
-		if p.err == nil && !p.delivered && p.next < len(p.commands) {
+		if p.err == nil && !p.paused && !p.delivered && p.next < len(p.commands) {
 			commands = append(commands, p.commands[p.next])
 			p.delivered = true
 		}
@@ -460,6 +467,18 @@ func TestManagedPlaneSeparatesNotificationsFromTerminalResponses(t *testing.T) {
 			t.Fatalf("missing or incorrect command %s", want)
 		}
 	}
+	p.mu.Lock()
+	p.paused = true
+	p.mu.Unlock()
+	poll("")
+	select {
+	case <-p.firstPoll:
+	default:
+		t.Fatal("authenticated poll was not observed")
+	}
+	p.mu.Lock()
+	p.paused = false
+	p.mu.Unlock()
 	poll("first")
 	for range 3 {
 		exchange(http.MethodPost, "/response", "first", `{"request_id":"first","resp_code":200,"resp_type":"jsonrpc_notify","resp_json":{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"test"}}}`)

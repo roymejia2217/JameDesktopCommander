@@ -30,7 +30,7 @@ mod proof {
             fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
             unix::{
                 ffi::OsStrExt,
-                fs::{MetadataExt, PermissionsExt},
+                fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
                 net::{UnixListener, UnixStream},
                 process::CommandExt,
             },
@@ -326,6 +326,50 @@ mod proof {
         Ok(())
     }
 
+    // The administrator-generated TLS server key is never readable by an
+    // ordinary process of the issued UID in the host mount namespace.
+    fn stage_hosted_server_key(node: &Path, account: DedicatedAccount) -> Result<(), &'static str> {
+        let parent = node.parent().ok_or("E_PEER_SDK_IMAGE_CUSTODY")?;
+        let pki = parent.join("managed-pki");
+        let metadata = io(fs::symlink_metadata(&pki))?;
+        if !metadata.is_dir()
+            || metadata.uid() != 0
+            || metadata.gid() != 0
+            || metadata.mode() & 0o7777 != 0o711
+            || io(fs::canonicalize(&pki))? != pki
+        {
+            return Err("E_PEER_SDK_TLS_CUSTODY");
+        }
+        let source = io(fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(pki.join("server.key")))?;
+        let metadata = io(source.metadata())?;
+        if !metadata.is_file()
+            || metadata.uid() != 0
+            || metadata.gid() != 0
+            || metadata.mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+            || metadata.len() == 0
+            || metadata.len() > 16384
+        {
+            return Err("E_PEER_SDK_TLS_CUSTODY");
+        }
+        let destination = io(fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(sdk_state_path(node)?.join("server.key")))?;
+        let mut bounded = source.take(16385);
+        let mut output = &destination;
+        if io(std::io::copy(&mut bounded, &mut output))? != metadata.len()
+            || unsafe { libc::fchown(destination.as_raw_fd(), account.uid, account.gid) } != 0
+        {
+            return Err("E_PEER_SDK_TLS_CUSTODY");
+        }
+        Ok(())
+    }
+
     fn verify_private_mount_namespace(namespace: &File) -> Result<(), &'static str> {
         if unsafe { libc::ioctl(namespace.as_raw_fd(), NS_GET_NSTYPE) } != libc::CLONE_NEWNS {
             return Err("E_PEER_SDK_MOUNT_NAMESPACE_TYPE");
@@ -576,6 +620,28 @@ mod proof {
         }
         drop(namespace);
         mount_sdk_state(node, account)?;
+        if script.file_name().and_then(|name| name.to_str())
+            == Some("t011-hosted-managed-tunnel-read.mjs")
+        {
+            if node
+                .parent()
+                .map(|parent| parent.join("t011-hosted-managed-tunnel-read.mjs"))
+                .as_deref()
+                != Some(script)
+            {
+                return Err("E_PEER_SDK_TLS_SCRIPT_CUSTODY");
+            }
+            let metadata = io(fs::symlink_metadata(script))?;
+            if !metadata.is_file()
+                || metadata.uid() != 0
+                || metadata.gid() != 0
+                || metadata.mode() & 0o7777 != 0o555
+                || metadata.nlink() != 1
+            {
+                return Err("E_PEER_SDK_TLS_SCRIPT_CUSTODY");
+            }
+            stage_hosted_server_key(node, account)?;
+        }
         if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
             return Err("E_PEER_SDK_NAMESPACE_CREATE");
         }
@@ -855,7 +921,12 @@ mod proof {
         outcome
     }
 
-    fn serve(root: &Path, socket: &Path, issuer_socket: &Path) -> Result<(), &'static str> {
+    fn serve(
+        root: &Path,
+        socket: &Path,
+        issuer_socket: &Path,
+        hosted_tunnel: bool,
+    ) -> Result<(), &'static str> {
         // An ordinary interactive process cannot impersonate this service.
         verify_service_identity().map_err(|_| "E_PEER_PROOF_SERVICE_IDENTITY")?;
         let root_fd = io(File::open(root))?;
@@ -892,13 +963,13 @@ mod proof {
         let (approved_pid, pinned) = receive_attestation(&issuer_listener)?;
         // Fixed disposable policy, not a durable installed-policy source.
         let policy = PolicyFence::new(1).map_err(|_| "E_PEER_PROOF_POLICY")?;
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(if hosted_tunnel { 60 } else { 12 });
         let mut foreign_denied = false;
         let mut same_uid_denied = false;
         let mut authentic_read = false;
         while !foreign_denied || !same_uid_denied || !authentic_read {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout = i32::try_from(remaining.as_millis().min(12_000))
+            let timeout = i32::try_from(remaining.as_millis().min(60_000))
                 .map_err(|_| "E_PEER_PROOF_TIMEOUT_OVERFLOW")?;
             if timeout == 0 {
                 return Err("E_PEER_PROOF_ACCEPT_TIMEOUT");
@@ -1096,8 +1167,15 @@ mod proof {
             args.next(),
             args.next(),
         ) {
-            (Some(role), Some(root), Some(socket), Some(issuer), None) if role == "serve" => {
-                serve(Path::new(&root), Path::new(&socket), Path::new(&issuer))
+            (Some(role), Some(root), Some(socket), Some(issuer), None)
+                if role == "serve" || role == "serve-hosted-tunnel" =>
+            {
+                serve(
+                    Path::new(&root),
+                    Path::new(&socket),
+                    Path::new(&issuer),
+                    role == "serve-hosted-tunnel",
+                )
             }
             (Some(role), Some(issuer), Some(socket), None, None) if role == "issue" => {
                 issue(Path::new(&issuer), Path::new(&socket), None)

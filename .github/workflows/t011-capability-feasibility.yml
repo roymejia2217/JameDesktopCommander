@@ -275,6 +275,42 @@ jobs:
           grep -Fxq T011_LINUX_NATIVE_JOURNAL_CANCELLED_STAGED_SDK_MUTATION_PASS_NONRELEASE "$log"
           grep -Eq '^test result: ok[.] 1 passed; 0 failed; 0 ignored;' "$log"
 
+      - name: Set up pinned Go for managed official host acceptance
+        if: matrix.target == 'linux-x64'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.3'
+          cache: false
+
+      - name: Prepare exact official host and control-plane acceptance
+        if: matrix.target == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          root="$RUNNER_TEMP/jdc-t011-managed-host"
+          test ! -e "$root"
+          test ! -L "$root"
+          mkdir "$root"
+          archive="$root/tunnel-client-v0.0.19-linux-amd64.zip"
+          curl --fail --location --retry 3 --max-time 120 --output "$archive" 'https://github.com/openai/tunnel-client/releases/download/v0.0.19/tunnel-client-v0.0.19-linux-amd64.zip'
+          node scripts/verify-tunnel-client-release.mjs linux-x64 "$archive"
+          unzip -q "$archive" -d "$root"
+          chmod 0755 "$root/tunnel-client"
+          "$root/tunnel-client" --version | grep '^0\.0\.19'
+          upstream="$root/upstream"
+          git init "$upstream"
+          git -C "$upstream" fetch --depth=1 https://github.com/openai/tunnel-client.git 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          git -C "$upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$upstream" rev-parse HEAD)" = 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          mkdir "$upstream/testsupport/jdcmanagedacceptance"
+          cp test/security/managed_tunnel_e2e_test.go test/security/managed_tunnel_native_read_test.go "$upstream/testsupport/jdcmanagedacceptance/"
+          (
+            cd "$upstream"
+            GOTOOLCHAIN=local go test -mod=readonly -c -o "$root/managed-read.test" ./testsupport/jdcmanagedacceptance
+          )
+          printf 'JDC_T011_HOSTED_TUNNEL_BIN=%s\nJDC_T011_HOSTED_MANAGED_TEST=%s\n' "$root/tunnel-client" "$root/managed-read.test" >> "$GITHUB_ENV"
+
       - name: Test Linux storage isolation and outside-object integrity
         if: matrix.target == 'linux-x64'
         run: |

@@ -70,36 +70,51 @@ export async function verifyPinnedMcpChannel() {
   }
 }
 
+// Independent listener: the root-issued Node process must not launch or
+// own the official host. A read result is observed only after HTTP finish.
+export function createManagedFixtureEndpoint(pki, socket, createJdcServer, onRead = () => {}) {
+  const binding = createIssuedJdcReadFixture(socket, 7000);
+  let dispatched = 0;
+  const server = createPinnedFixtureServer(pki, async (req, res) => {
+    dispatched++;
+    if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
+    let read;
+    const mcp = createJdcServer({ managedRead: async (request, signal) => {
+      const result = await binding.managedRead(request, signal);
+      if (result.status === 'read') read = result.text;
+      return result;
+    } });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.once('finish', () => { if (read !== undefined) onRead(read); });
+    res.once('close', () => { void mcp.close().catch(() => {}); });
+    try {
+      await mcp.connect(transport);
+      await transport.handleRequest(req, res);
+    } catch {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    }
+  });
+  return { server, binding, get dispatched() { return dispatched; } };
+}
+
 export async function exerciseOfficialTunnelRead(binary, socket, createJdcServer) {
   assert.ok(binary && path.isAbsolute(binary), 'verified pinned tunnel-client binary required');
   assert.match(execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }),
     /^0\.0\.19\+01d67bb4da0d8359b808b4761f8db171ab682cd7/);
-  const binding = createIssuedJdcReadFixture(socket, 7000);
   let child, childClosed, sdk, isolated;
   let http;
   try {
     isolated = await mkdtemp(path.join(tmpdir(), 'jdc-tunnel-dev-'));
     const pki = await makeFixturePki(isolated);
-    let dispatched = 0;
-    http = createPinnedFixtureServer(pki, async (req, res) => {
-      dispatched++;
-      if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
-      const server = createJdcServer({ managedRead: binding.managedRead });
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-      res.once('close', () => { void server.close().catch(() => {}); });
-      try {
-        await server.connect(transport);
-        await transport.handleRequest(req, res);
-      } catch {
-        if (!res.headersSent) res.writeHead(500);
-        res.end();
-      }
-    });
+    const endpoint = createManagedFixtureEndpoint(pki, socket, createJdcServer);
+    const { binding } = endpoint;
+    http = endpoint.server;
     http.listen(0, '127.0.0.1');
     await once(http, 'listening');
     await assert.rejects(requestFixtureEndpoint(http.address().port, pki.ca));
     assert.equal(await requestFixtureEndpoint(http.address().port, pki.ca, pki.wrong), 403);
-    assert.equal(dispatched, 0);
+    assert.equal(endpoint.dispatched, 0);
     assert.equal(binding.operations, 0);
     child = spawn(binary, ['dev', 'proxy', '--backend', 'go', '--listen', '127.0.0.1:0',
       '--mcp-server-url', 'channel=main,url=https://127.0.0.1:' + http.address().port + '/mcp,client-cert=' + pki.hostCert + ',client-key=' + pki.hostKey,

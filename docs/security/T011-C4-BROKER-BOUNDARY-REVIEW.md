@@ -1243,6 +1243,37 @@ cannot spawn subprocesses; the actual official host must be separately
 issued and authenticated, without relaxing that mitigation. No production
 HTTP listener or authority grant is introduced.
 
+## Separately issued official host acceptance (Linux, nonrelease)
+
+The next hosted gate joins the already approved native isolated-volume and
+root-issued Node proof with the actual pinned official client `run` command,
+rather than its unauthenticated development proxy ingress. The disposable
+administrator stages the verified image and generates independent TLS
+credentials. The service manager creates the distinct tunnel principal,
+loads the host key with `LoadCredential=`, and isolates its mount namespace
+and health socket. Its exact root-owned image is confined by AppArmor before
+execution. The root issuer stages the server key only in the issued Node's
+private tmpfs; Node does not launch the tunnel process.
+
+The upstream wire-compatible control-plane fixture observes an authenticated
+poll but holds commands until the live service image, principal, AppArmor
+label, private credential contents and inaccessible outside namespace have
+been checked. Independent same-SDK-UID, same-host-UID and foreign-UID
+processes must fail to read the source or loaded host key and to authenticate
+using copied configuration. A valid wrong client certificate is rejected
+before dispatch. Native direct and same-SDK-UID impostor requests must still
+deny. The real JDC dispatcher rejects outside and shell requests; the only
+native operation returns the exact retained-root sentinel through the
+official client and correlated provider response. The existing outside-byte
+checks and descriptor-delegation regression remain mandatory.
+
+The acceptance runs only on the explicitly authorized disposable Ubuntu
+runner; no service or credential is installed on the developer's machine.
+Root, the trusted test administrator and kernel compromise are outside this
+fixture's adversary model. The new gate is not yet hosted evidence, Windows
+protected-host equivalence, a general root policy or a production activation.
+The previous local same-principal TLS fixture remains a transport control.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

@@ -269,6 +269,15 @@ jobs:
           chmod 0755 "$root/tunnel-client" "$root/cloudflared"
           "$root/tunnel-client" --version | grep '^0\.0\.19'
 
+      - name: Verify official tunnel managed-read transport (nonrelease)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = if ($IsWindows) { 'tunnel-client.exe' } else { 'tunnel-client' }
+          $env:JDC_T011_OFFICIAL_TUNNEL_BIN = Join-Path (Join-Path $env:RUNNER_TEMP 'jdc-official-tunnel-client') $name
+          node --env-file=test/test.env --import=./test/setup-test-environment.js --test test/security/t011-official-tunnel-native-read.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Official tunnel managed-read transport acceptance failed' }
+
       # Builds are non-release candidates. Release Please alone controls
       # release versions/tags; no workflow here may publish or sign artifacts.
       - name: Download exact Windows operator UI overlay

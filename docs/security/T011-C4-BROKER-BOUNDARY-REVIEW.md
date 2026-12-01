@@ -1196,6 +1196,39 @@ host to an issuer-attested native client while retaining the existing
 same-principal, descriptor-custody, and outside-object negative controls.
 The native authority remains unavailable by default; #139/#148/#124 are open.
 
+## Official tunnel transport composition (nonrelease)
+
+The fixed read adapter used by the issued native SDK proof is now reusable
+with the official MCP transports. A local acceptance test exercises the
+SHA-256-verified Windows tunnel-client v0.0.19 dev proxy, the SDK Streamable
+HTTP client/server, real JDC dispatch and a disposable synthetic OS IPC
+endpoint. It asserts exact returned bytes, denial of external paths,
+unsupported pagination, shell and writes, zero IPC connections for denials
+and exactly one connection for the authorized fixture path. The proxy has
+an isolated environment and temporary working directory; no real key, live
+provider or installed service is used. The existing in-memory/native SDK
+acceptance retains the same fixed adapter and failure diagnostics.
+
+The Windows local native proof also runs the official tunnel through the
+same reusable adapter, with the existing SdkRead Rust implementation instead
+of the synthetic endpoint. The issuer launches a separate tracked process;
+the native server checks its live process and SID after an actual request,
+reads the pre-opened disposable regular file under PolicyFence, then sends
+the exact bytes. An intentionally wrong expected process is denied at the
+connector check. The original SCM fixture and its child-process restriction
+remain unchanged. The local proxy test is explicitly executed in the Windows
+native CI job, with the verified pinned archive; both distribution matrix
+targets execute the synthetic transport regression.
+
+This proves local native fixed-object transport and kernel connector checks,
+not original-host authorization, protected SCM admission of the tunnel,
+general retained-root reads or Linux native-tunnel equivalence. The loopback
+listener is only for disposable test data and is not an authentication
+boundary. Do not reuse it as a production route. The protected SCM client
+cannot spawn subprocesses; the actual official host must be separately
+issued and authenticated, without relaxing that mitigation. No production
+HTTP listener or authority grant is introduced.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

@@ -1,5 +1,9 @@
 # Lychee checks all normal README links. These narrowly scoped exclusions are
 # endpoints verified separately but known to reject or rate-limit automated clients.
+# Limit concurrent requests to avoid unnecessary load on external hosts.
+# Keep all existing link, TLS, timeout and failure checks intact.
+max_concurrency = 8
+host_concurrency = 1
 timeout = 20
 max_retries = 3
 method = "get"

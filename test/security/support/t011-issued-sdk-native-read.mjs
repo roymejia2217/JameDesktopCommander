@@ -129,11 +129,13 @@ export async function exerciseIssuedSdkRead(socketPath, timeoutMs = 3000) {
 // The hosted positive path uses the actual JDC server, not the SDK-only
 // server above. This disposable adapter binds the sole fixture object; it
 // does not establish a general-purpose policy or a shipping broker.
-export async function exerciseIssuedJdcRead(socketPath, createJdcServer, timeoutMs = 3000) {
+export function createIssuedJdcReadFixture(socketPath, timeoutMs = 3000) {
   const approved = '/managed/service.bin';
   let operations = 0;
   let failure = null;
-  const server = createJdcServer({
+  return Object.freeze({
+    get operations() { return operations; },
+    get failure() { return failure; },
     managedRead: async (request, signal) => {
       if (request.path !== approved) return { status: 'denied' };
       if (request.offset !== 0 || request.length !== 1000) return { status: 'unsupported' };
@@ -149,6 +151,12 @@ export async function exerciseIssuedJdcRead(socketPath, createJdcServer, timeout
       }
     },
   });
+}
+
+export async function exerciseIssuedJdcRead(socketPath, createJdcServer, timeoutMs = 3000) {
+  const approved = '/managed/service.bin';
+  const fixture = createIssuedJdcReadFixture(socketPath, timeoutMs);
+  const server = createJdcServer({ managedRead: fixture.managedRead });
   const sdk = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
@@ -167,11 +175,11 @@ export async function exerciseIssuedJdcRead(socketPath, createJdcServer, timeout
         _meta: { 'jdc.nativeAuthorityRequired': false } });
       if (!denial.isError) throw Error('E_REAL_JDC_EXPECTED_DENIAL');
     }
-    if (operations !== 0) throw Error('E_REAL_JDC_UNEXPECTED_NATIVE_OPERATION');
+    if (fixture.operations !== 0) throw Error('E_REAL_JDC_UNEXPECTED_NATIVE_OPERATION');
     const reply = await sdk.callTool({ name: 'read_file', arguments: { path: approved } });
     if (reply.isError || reply.content?.length !== 1 ||
-        reply.content[0]?.type !== 'text' || operations !== 1) {
-      const reason = failure ?? (operations === 1 ? 'E_NATIVE_READ_REPLY' : 'E_NATIVE_READ_DISPATCH');
+        reply.content[0]?.type !== 'text' || fixture.operations !== 1) {
+      const reason = fixture.failure ?? (fixture.operations === 1 ? 'E_NATIVE_READ_REPLY' : 'E_NATIVE_READ_DISPATCH');
       throw Error(`E_REAL_JDC_NATIVE_READ_DENIED: ${reason}`);
     }
     return Buffer.from(reply.content[0].text, 'utf8');

@@ -10,6 +10,16 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 const LIMIT = 1024 * 1024;
+
+// The root issuer releases one byte only after checking the live SDK.
+// Use the standard stream API: fd 0 may be nonblocking after Node startup.
+export async function awaitIssuerRelease(input) {
+  for await (const chunk of input) {
+    if (Buffer.isBuffer(chunk) && chunk.equals(Buffer.from('A'))) return;
+    throw Error('E_T011_SDK_STARTUP_PROTOCOL');
+  }
+  throw Error('E_T011_SDK_STARTUP_PROTOCOL');
+}
 // Fixed diagnostic labels for the disposable hosted fixture only. Never
 // propagate a native exception message, path, stack, or response bytes.
 function nativeReadFailure(error) {

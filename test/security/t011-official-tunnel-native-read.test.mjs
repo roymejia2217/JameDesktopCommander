@@ -14,6 +14,25 @@ import { request } from 'node:https';
 import { createJdcServer } from '../../dist/server.js';
 import { makeFixturePki, requestFixtureEndpoint } from './support/t011-pinned-mcp-https.mjs';
 import * as transportFixture from './support/t011-official-tunnel-read.mjs';
+import * as issuedFixture from './support/t011-issued-sdk-native-read.mjs';
+import { PassThrough } from 'node:stream';
+
+test('issuer release tolerates delayed input without accepting EOF or wrong bytes', async () => {
+  assert.equal(typeof issuedFixture.awaitIssuerRelease, 'function');
+  const input = new PassThrough();
+  let released = false;
+  const pending = issuedFixture.awaitIssuerRelease(input).then(() => { released = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(released, false);
+  input.write(Buffer.from('A'));
+  await pending;
+  assert.equal(released, true);
+  for (const bytes of ['', 'D', 'AA']) {
+    const rejected = new PassThrough();
+    rejected.end(Buffer.from(bytes));
+    await assert.rejects(issuedFixture.awaitIssuerRelease(rejected), /E_T011_SDK_STARTUP_PROTOCOL/);
+  }
+});
 
 test('pinned MCP HTTPS endpoint rejects missing and wrong certificates before dispatch', { timeout: 20000 }, async () => {
   assert.equal(typeof transportFixture.verifyPinnedMcpChannel, 'function',

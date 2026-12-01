@@ -1196,6 +1196,27 @@ host to an issuer-attested native client while retaining the existing
 same-principal, descriptor-custody, and outside-object negative controls.
 The native authority remains unavailable by default; #139/#148/#124 are open.
 
+## Official tunnel transport composition (nonrelease)
+
+The fixed read adapter used by the issued native SDK proof is now reusable
+with the official MCP transports. A local acceptance test exercises the
+SHA-256-verified Windows tunnel-client v0.0.19 dev proxy, the SDK Streamable
+HTTP client/server, real JDC dispatch and a disposable synthetic OS IPC
+endpoint. It asserts exact returned bytes, denial of external paths,
+unsupported pagination, shell and writes, zero IPC connections for denials
+and exactly one connection for the authorized fixture path. The proxy has
+an isolated environment and temporary working directory; no real key, live
+provider or installed service is used. The existing in-memory/native SDK
+acceptance retains the same fixed adapter and failure diagnostics.
+
+This test establishes transport interoperability only. Its loopback listener
+is not an authentication boundary, and its synthetic response is not native
+storage evidence. The actual official host must still be bound to the
+protected issuer and live client, and the real broker must retain its root,
+policy and lifetime before a positive access is accepted. No production HTTP
+listener or authority grant is introduced. This local proof is not a separate
+release gate or a substitute for the hosted Windows/Linux origin acceptance.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

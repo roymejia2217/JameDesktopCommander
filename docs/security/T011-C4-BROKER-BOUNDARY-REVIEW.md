@@ -1209,13 +1209,25 @@ an isolated environment and temporary working directory; no real key, live
 provider or installed service is used. The existing in-memory/native SDK
 acceptance retains the same fixed adapter and failure diagnostics.
 
-This test establishes transport interoperability only. Its loopback listener
-is not an authentication boundary, and its synthetic response is not native
-storage evidence. The actual official host must still be bound to the
-protected issuer and live client, and the real broker must retain its root,
-policy and lifetime before a positive access is accepted. No production HTTP
-listener or authority grant is introduced. This local proof is not a separate
-release gate or a substitute for the hosted Windows/Linux origin acceptance.
+The Windows local native proof also runs the official tunnel through the
+same reusable adapter, with the existing SdkRead Rust implementation instead
+of the synthetic endpoint. The issuer launches a separate tracked process;
+the native server checks its live process and SID after an actual request,
+reads the pre-opened disposable regular file under PolicyFence, then sends
+the exact bytes. An intentionally wrong expected process is denied at the
+connector check. The original SCM fixture and its child-process restriction
+remain unchanged. The local proxy test is explicitly executed in the Windows
+native CI job, with the verified pinned archive; both distribution matrix
+targets execute the synthetic transport regression.
+
+This proves local native fixed-object transport and kernel connector checks,
+not original-host authorization, protected SCM admission of the tunnel,
+general retained-root reads or Linux native-tunnel equivalence. The loopback
+listener is only for disposable test data and is not an authentication
+boundary. Do not reuse it as a production route. The protected SCM client
+cannot spawn subprocesses; the actual official host must be separately
+issued and authenticated, without relaxing that mitigation. No production
+HTTP listener or authority grant is introduced.
 
 ## Official primitive references
 

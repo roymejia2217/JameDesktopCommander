@@ -279,10 +279,28 @@ mod tests {
     #[test]
     #[ignore = "requires actual built Node/JDC SDK runtime"]
     fn real_jdc_sdk_fixed_read_and_wrong_connector_denial() {
+        fixed_read_and_wrong_connector_denial(None);
+    }
+
+    #[test]
+    #[ignore = "requires verified official tunnel binary and built Node/JDC runtime"]
+    fn real_official_tunnel_fixed_read_and_wrong_connector_denial() {
+        let tunnel = PathBuf::from(std::env::var_os("JDC_T011_OFFICIAL_TUNNEL_BIN").unwrap());
+        assert!(tunnel.is_absolute() && tunnel.is_file());
+        fixed_read_and_wrong_connector_denial(Some(&tunnel));
+    }
+
+    fn fixed_read_and_wrong_connector_denial(tunnel: Option<&std::path::Path>) {
         let node = PathBuf::from(std::env::var_os("JDC_T011_NODE_BINARY").unwrap());
         assert!(node.is_absolute() && node.is_file());
+        let script_name = if tunnel.is_some() {
+            "t011-windows-local-tunnel-client.mjs"
+        } else {
+            "t011-windows-scm-sdk-client.mjs"
+        };
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test/security/support/t011-windows-scm-sdk-client.mjs");
+            .join("../../test/security/support")
+            .join(script_name);
         assert!(script.is_file());
         let sid = observe_process_sid().unwrap();
         let mut aligned = vec![0usize; sid.len().div_ceil(std::mem::size_of::<usize>())];
@@ -311,21 +329,21 @@ mod tests {
             let server = SdkRead { pipe, file };
             let state = temp.0.to_str().unwrap();
             let command = format!("\"{}\" \"{}\" \"{name}\"", node.display(), script.display());
-            let mut child = IssuedClient::launch_suspended(
-                &node,
-                OsStr::new(&command),
-                &[
-                    ("SystemRoot", &system),
-                    ("USERPROFILE", state),
-                    ("HOME", state),
-                    ("TEMP", state),
-                    ("TMP", state),
-                    ("DESKTOP_COMMANDER_CONFIG_DIR", state),
-                    ("DESKTOP_COMMANDER_DISABLE_TELEMETRY", "1"),
-                    ("DC_FLAG_URL", "http://127.0.0.1:9/"),
-                ],
-            )
-            .unwrap();
+            let mut environment = vec![
+                ("SystemRoot", system.as_str()),
+                ("USERPROFILE", state),
+                ("HOME", state),
+                ("TEMP", state),
+                ("TMP", state),
+                ("DESKTOP_COMMANDER_CONFIG_DIR", state),
+                ("DESKTOP_COMMANDER_DISABLE_TELEMETRY", "1"),
+                ("DC_FLAG_URL", "http://127.0.0.1:9/"),
+            ];
+            if let Some(tunnel) = tunnel {
+                environment.push(("JDC_T011_OFFICIAL_TUNNEL_BIN", tunnel.to_str().unwrap()));
+            }
+            let mut child =
+                IssuedClient::launch_suspended(&node, OsStr::new(&command), &environment).unwrap();
             let other = owned(unsafe {
                 OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -359,7 +377,10 @@ mod tests {
                     "actual fixed SDK read failed after {} custody checks",
                     calls.get()
                 );
-                assert_eq!(child.exit_code().unwrap(), 19);
+                assert_eq!(
+                    child.exit_code().unwrap(),
+                    if tunnel.is_some() { 20 } else { 19 }
+                );
             }
         }
     }

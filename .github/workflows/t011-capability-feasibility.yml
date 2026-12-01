@@ -312,6 +312,29 @@ jobs:
           if ($code -ne 0) { exit $code }
           if (-not ($result -match '^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) { throw 'E_SCM_LOCAL_SDK_VERDICT_MISSING' }
 
+      # Local same-token proof with the official pinned tunnel and a real native
+      # file handle. This is not the protected original-host admission proof.
+      - name: Test official Windows tunnel through native issued read
+        id: windows_official_tunnel_native_read
+        if: matrix.target == 'win32-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'jdc-t011-official-tunnel-client'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          $archive = Join-Path $root 'tunnel-client-v0.0.19-windows-amd64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/openai/tunnel-client/releases/download/v0.0.19/tunnel-client-v0.0.19-windows-amd64.zip' -OutFile $archive
+          node scripts/verify-tunnel-client-release.mjs win32-x64 $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Official Windows tunnel archive rejected' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $env:JDC_T011_NODE_BINARY = (Get-Command node.exe -ErrorAction Stop).Source
+          $env:JDC_T011_OFFICIAL_TUNNEL_BIN = Join-Path $root 'tunnel-client.exe'
+          $result = @(cargo +1.91.1 test --locked --manifest-path native/authority-service/Cargo.toml --bin jdc-authority-scm-issued-proof observation::job_fixture::sdk_read::tests::real_official_tunnel_fixed_read_and_wrong_connector_denial -- --ignored --exact --nocapture 2>&1)
+          $code = $LASTEXITCODE
+          $result | Write-Output
+          if ($code -ne 0) { exit $code }
+          if (-not ($result -match '^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) { throw 'E_LOCAL_OFFICIAL_TUNNEL_NATIVE_VERDICT_MISSING' }
+
       # Same-token, limited-client persistent channel and real native journal.
       # This does not replace admitted-volume or cross-SCM writer acceptance.
       - name: Test Windows fresh SDK journaled mutations

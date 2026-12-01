@@ -161,14 +161,21 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 	}
 	createDir(t, readStage)
 	hostBinary := readStage + "/tunnel-client"
-	installFile(t, binary, hostBinary, "0555")
+	installFile(t, binary, hostBinary, "0510")
+	root(t, "chgrp", account, hostBinary)
+	hostGID := must(t, "id", "-g", account)
+	root(t, "-u", account, "--", "test", "!", "-r", hostBinary)
+	root(t, "-u", account, "--", "test", "-x", hostBinary)
+	if dumpPolicy := root(t, "cat", "/proc/sys/fs/suid_dumpable"); dumpPolicy != "0" && dumpPolicy != "2" {
+		t.Fatal("unsupported host dump policy")
+	}
 	t.Logf("runtime mount: %s", must(t, "findmnt", "--noheadings", "--target", "/run", "--output", "TARGET,VFS-OPTIONS"))
 	mountOptions := must(t, "findmnt", "--noheadings", "--target", hostBinary, "--output", "VFS-OPTIONS")
 	t.Logf("official image mount options: %s", mountOptions)
 	if strings.Contains(","+mountOptions+",", ",noexec,") {
 		t.Fatal("official image filesystem forbids execution")
 	}
-	if root(t, "stat", "-c", "%u:%g:%a", readStage, hostBinary) != "0:0:755\n0:0:555" {
+	if root(t, "stat", "-c", "%u:%g:%a", readStage, hostBinary) != "0:0:755\n0:"+hostGID+":510" {
 		t.Fatal("untrusted installed image custody")
 	}
 	if strings.Fields(root(t, "sha256sum", binary))[0] != strings.Fields(root(t, "sha256sum", hostBinary))[0] {
@@ -192,7 +199,32 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 		t.Fatal("cannot generate disposable control-plane credential")
 	}
 	key := "jdc-disposable-" + hex.EncodeToString(nonce[:])
-	installFile(t, fixtureFile(t, t.TempDir(), "key", key), readStage+"/api.key", "0600")
+	// The manager binds a protected source into the service's private mount
+	// namespace. Unlike a service-UID-readable host credential directory,
+	// the source has a root-only ancestor and the host destination is empty.
+	privateParent := readStage + "/private"
+	credentialSource := privateParent + "/credentials"
+	credentials := readStage + "/credentials"
+	root(t, "install", "-d", "-o", "root", "-g", "root", "-m", "0700", privateParent)
+	t.Cleanup(func() { cleanupRoot(t, "rmdir", privateParent) })
+	root(t, "install", "-d", "-o", "root", "-g", account, "-m", "0550", credentialSource)
+	t.Cleanup(func() { cleanupRoot(t, "rmdir", credentialSource) })
+	root(t, "install", "-d", "-o", "root", "-g", "root", "-m", "0700", credentials)
+	t.Cleanup(func() { cleanupRoot(t, "rmdir", credentials) })
+	for name, source := range map[string]string{
+		"host.key": pki + "/host.key",
+		"api.key":  fixtureFile(t, t.TempDir(), "key", key),
+	} {
+		destination := credentialSource + "/" + name
+		root(t, "install", "-o", "root", "-g", account, "-m", "0440", source, destination)
+		t.Cleanup(func() { cleanupRoot(t, "rm", "-f", "--", destination) })
+		if root(t, "stat", "-c", "%u:%g:%a", destination) != "0:"+hostGID+":440" {
+			t.Fatal("unexpected credential custody")
+		}
+	}
+	if root(t, "stat", "-c", "%u:%g:%a", privateParent, credentialSource, credentials) != "0:0:700\n0:"+hostGID+":550\n0:0:700" {
+		t.Fatal("unexpected private mount directory custody")
+	}
 	// Attach the profile atomically at exec of the exact root-owned image.
 	// Private mount/credential custody is independent of this ptrace denial.
 	profiles := root(t, "cat", "/sys/kernel/security/apparmor/profiles")
@@ -219,7 +251,7 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 		t.Fatal("non-distinct protected host identity")
 	}
 	for _, user := range []string{"jdc-mcp-client", "nobody"} {
-		for _, file := range []string{pki + "/server.key", pki + "/host.key", pki + "/ca.key", readStage + "/api.key"} {
+		for _, file := range []string{pki + "/server.key", pki + "/host.key", pki + "/ca.key", credentialSource + "/api.key"} {
 			root(t, "test", "-f", file)
 			root(t, "-u", user, "--", "test", "!", "-r", file)
 		}
@@ -290,7 +322,6 @@ ready:
 	plane.mu.Lock()
 	plane.paused = true
 	plane.mu.Unlock()
-	credentials := "/run/credentials/" + readUnit
 	t.Cleanup(func() {
 		if t.Failed() {
 			if log, err := command(t, "sudo", "-n", "journalctl", "-u", readUnit, "--no-pager", "-n", "80"); err == nil {
@@ -307,7 +338,7 @@ ready:
 	root(t, "systemd-run", "--unit="+readUnit, "--collect", "--service-type=exec",
 		"--property=User="+account, "--property=Group="+account, "--property=WorkingDirectory="+readStage,
 		"--setenv=HOME=/tmp", "--setenv=XDG_CONFIG_HOME=/tmp/jdc-t011-config",
-		"--property=LoadCredential=host.key:"+pki+"/host.key", "--property=LoadCredential=api.key:"+readStage+"/api.key",
+		"--property=BindReadOnlyPaths="+credentialSource+":"+credentials,
 		"--property=ProtectSystem=strict", "--property=ProtectHome=yes", "--property=PrivateTmp=yes", "--property=PrivateDevices=yes",
 		"--property=PrivateMounts=yes", "--property=NoNewPrivileges=yes", "--property=CapabilityBoundingSet=",
 		"--property=RestrictNamespaces=yes", "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
@@ -341,15 +372,27 @@ ready:
 		t.Fatal("protected official host confinement not established")
 	}
 	hostKey := proc + "/root" + credentials + "/host.key"
-	if strings.Fields(root(t, "sha256sum", hostKey))[0] != strings.Fields(root(t, "sha256sum", pki+"/host.key"))[0] {
+	if strings.Fields(root(t, "sha256sum", hostKey))[0] != strings.Fields(root(t, "sha256sum", pki+"/host.key"))[0] ||
+		strings.Fields(root(t, "sha256sum", proc+"/root"+credentials+"/api.key"))[0] != strings.Fields(root(t, "sha256sum", credentialSource+"/api.key"))[0] {
 		t.Fatal("official host credential custody mismatch")
+	}
+	mountFlags := root(t, "findmnt", "--task", pid, "--noheadings", "--mountpoint", credentials, "--output", "VFS-OPTIONS")
+	if !strings.Contains(","+mountFlags+",", ",ro,") {
+		t.Fatal("credential mount is not read-only")
+	}
+	for _, name := range []string{"host.key", "api.key"} {
+		root(t, "test", "!", "-e", credentials+"/"+name)
 	}
 	root(t, "test", "-S", proc+"/root"+readHealth)
 	root(t, "test", "!", "-e", readHealth)
 	for _, user := range []string{"jdc-mcp-client", "nobody", account} {
 		root(t, "-u", user, "--", "test", "!", "-r", pki+"/host.key")
+		root(t, "-u", user, "--", "test", "!", "-r", credentialSource+"/host.key")
+		root(t, "-u", user, "--", "test", "!", "-r", credentialSource+"/api.key")
 		root(t, "-u", user, "--", "test", "!", "-r", credentials+"/host.key")
+		root(t, "-u", user, "--", "test", "!", "-r", credentials+"/api.key")
 		root(t, "-u", user, "--", "test", "!", "-r", hostKey)
+		root(t, "-u", user, "--", "test", "!", "-r", proc+"/root"+credentials+"/api.key")
 		root(t, "-u", user, "--", "test", "!", "-w", proc+"/root"+readHealth)
 		// A copied public certificate and the real credential reference must
 		// not let an independent process authenticate, even at the host UID.

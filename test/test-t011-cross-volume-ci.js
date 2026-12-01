@@ -127,3 +127,16 @@ test('managed Windows host starts only after its issued SDK binds the HTTPS endp
   assert.ok(sdk.indexOf("await once(endpoint.server, 'listening')") >= 0);
   assert.ok(sdk.indexOf("renameSync(") > sdk.indexOf("await once(endpoint.server, 'listening')"));
 });
+
+test('managed Linux host credentials are exposed only by a private read-only mount', () => {
+  const source = fs.readFileSync(path.join(repo,
+    'test/security/managed_tunnel_native_read_test.go'), 'utf8');
+  assert.match(source, /--property=BindReadOnlyPaths=/);
+  assert.doesNotMatch(source, /--property=LoadCredential=host\.key:/);
+  assert.match(source, /root\(t, "install", "-d", "-o", "root", "-g", "root", "-m", "0700", privateParent\)/);
+  assert.match(source, /root\(t, "install", "-o", "root", "-g", account, "-m", "0440",/);
+  assert.match(source, /root\(t, "-u", user, "--", "test", "!", "-r", credentialSource/);
+  assert.match(source, /root\(t, "-u", user, "--", "test", "!", "-r", credentials\+"\/host\.key"\)/);
+  assert.match(source, /root\(t, "-u", user, "--", "test", "!", "-r", hostKey\)/);
+  assert.match(source, /copied host configuration unexpectedly authenticated/);
+});

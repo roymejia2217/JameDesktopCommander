@@ -787,6 +787,15 @@ mod proof {
         {
             return Err("E_PEER_SDK_IMAGE_CUSTODY");
         }
+        // fs/exec.c would_dump enforces the kernel's restricted dump policy
+        // when the execution principal cannot read the image. A permissive
+        // host policy is not suitable for this protected SDK fixture.
+        if !matches!(
+            io(fs::read_to_string("/proc/sys/fs/suid_dumpable"))?.trim(),
+            "0" | "2"
+        ) {
+            return Err("E_PEER_SDK_DUMP_POLICY");
+        }
         let dir = io(fs::symlink_metadata(parent))?;
         let image = io(fs::symlink_metadata(node))?;
         if !dir.is_dir()
@@ -796,7 +805,7 @@ mod proof {
             || !image.is_file()
             || image.uid() != 0
             || image.gid() != account.gid
-            || image.mode() & 0o7777 != 0o550
+            || image.mode() & 0o7777 != 0o510
             || image.nlink() != 1
         {
             return Err("E_PEER_SDK_IMAGE_CUSTODY");

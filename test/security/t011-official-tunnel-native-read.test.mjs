@@ -7,8 +7,12 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { unlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { watch } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { request } from 'node:https';
 import { createJdcServer } from '../../dist/server.js';
+import { makeFixturePki, requestFixtureEndpoint } from './support/t011-pinned-mcp-https.mjs';
 import * as transportFixture from './support/t011-official-tunnel-read.mjs';
 
 test('pinned MCP HTTPS endpoint rejects missing and wrong certificates before dispatch', { timeout: 20000 }, async () => {
@@ -51,5 +55,99 @@ test('official tunnel mTLS transport returns exact managed bytes and rejects una
     if (process.platform !== 'win32') await unlink(socket).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
+  }
+});
+
+test('issued Windows SDK publishes readiness only for a live pinned TLS listener', {
+  skip: process.platform !== 'win32', timeout: 30000,
+}, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'jdc-managed-sdk-'));
+  const state = path.join(root, 'sdk-managed-state');
+  const pkiDir = path.join(root, 'sdk-pki');
+  const socket = '\\\\.\\pipe\\JDC-T011-SCM-SDK-' + randomUUID().replaceAll('-', '');
+  const reserve = createServer();
+  let nativeConnections = 0;
+  const native = createServer(conn => {
+    nativeConnections++;
+    conn.write('C');
+    conn.once('data', value => {
+      assert.deepEqual(value, Buffer.from('R'));
+      const data = Buffer.from('SERVICE_DOMAIN_BYTES');
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(data.length);
+      conn.end(Buffer.concat([Buffer.from('A'), length, data]));
+    });
+  });
+  let child, exited, watcher, timer;
+  try {
+    await mkdir(state);
+    await mkdir(pkiDir);
+    const pki = await makeFixturePki(pkiDir);
+    reserve.listen(0, '127.0.0.1');
+    await once(reserve, 'listening');
+    const port = reserve.address().port;
+    await new Promise(resolve => reserve.close(resolve));
+    await writeFile(path.join(pkiDir, 'host-plan.txt'), (port === 1024 ? 1025 : 1024) + '\n' + port);
+    native.listen(socket);
+    await once(native, 'listening');
+    const ready = new Promise((resolve, reject) => {
+      watcher = watch(state, (_, name) => {
+        if (name === 'host-ready') resolve();
+      });
+      watcher.once('error', reject);
+      timer = setTimeout(() => reject(Error('E_LOCAL_SDK_READY_TIMEOUT')), 8000);
+    });
+    child = spawn(process.execPath, [
+      path.resolve(import.meta.dirname, 'support/t011-windows-scm-managed-client.mjs'), socket,
+    ], { windowsHide: true, stdio: 'ignore', env: {
+      ...process.env, DESKTOP_COMMANDER_CONFIG_DIR: state,
+      DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1', DC_FLAG_URL: 'http://127.0.0.1:9/',
+    } });
+    exited = once(child, 'exit');
+    await Promise.race([ready, exited.then(() => { throw Error('E_LOCAL_SDK_EXIT_BEFORE_READY'); })]);
+    clearTimeout(timer);
+    assert.equal(await readFile(path.join(state, 'host-ready'), 'utf8'), 'JDC_MANAGED_SDK_READY');
+    await assert.rejects(requestFixtureEndpoint(port, pki.ca));
+    assert.equal(await requestFixtureEndpoint(port, pki.ca, pki.wrong), 403);
+    assert.equal(nativeConnections, 0);
+    const rpc = (method, params, id) => new Promise((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+      const req = request({
+        hostname: '127.0.0.1', port, path: '/mcp', method: 'POST',
+        ca: pki.ca, ...pki.host, rejectUnauthorized: true, agent: false,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+          'Content-Length': Buffer.byteLength(body) },
+        timeout: 5000,
+      }, res => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { text += chunk; });
+        res.on('error', reject);
+        res.on('end', () => {
+          try { assert.equal(res.statusCode, 200); resolve(JSON.parse(text)); }
+          catch (error) { reject(error); }
+        });
+      });
+      req.on('error', reject);
+      req.on('timeout', () => req.destroy(Error('E_LOCAL_SDK_RPC_TIMEOUT')));
+      req.end(body);
+    });
+    const init = await rpc('initialize', { protocolVersion: '2025-11-25',
+      capabilities: {}, clientInfo: { name: 'fixture', version: '1' } }, 1);
+    assert.equal(init.id, 1);
+    assert.ok(init.result);
+    const reply = await rpc('tools/call', { name: 'read_file', arguments: { path: '/managed/service.bin' } }, 2);
+    assert.equal(reply.result?.isError ?? false, false);
+    assert.equal(reply.result?.content[0]?.text, 'SERVICE_DOMAIN_BYTES');
+    assert.equal(nativeConnections, 1);
+    assert.deepEqual(await exited, [21, null]);
+  } finally {
+    clearTimeout(timer);
+    watcher?.close();
+    if (child && child.exitCode === null && child.signalCode === null) child.kill();
+    if (exited) await exited.catch(() => {});
+    if (native.listening) await new Promise(resolve => native.close(resolve));
+    if (reserve.listening) await new Promise(resolve => reserve.close(resolve));
+    await rm(root, { recursive: true, force: true });
   }
 });

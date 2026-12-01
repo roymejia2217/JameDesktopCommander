@@ -398,7 +398,11 @@ command -v pgrep >/dev/null
 [[ "$base" =~ ^/tmp/jdc-t011-storage\.[[:alnum:]]{8}$ ]] || exit 1
 node_binary="$base/sdk-node"
 sdk_node="$node_binary"
-sudo -n install -o root -g "$client_gid" -m 0550 -- "$node_source" "$node_binary"
+# Linux exec enforces restricted dumpability for an unreadable executable.
+# Retain root provenance and actual execution, but remove group read access.
+sudo -n install -o root -g "$client_gid" -m 0510 -- "$node_source" "$node_binary"
+sudo -n -u jdc-mcp-client -- test ! -r "$node_binary"
+sudo -n -u jdc-mcp-client -- test -x "$node_binary"
 [[ "$(sha256sum "$node_source" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$node_binary" | cut -d ' ' -f1)" ]] || exit 1
 profiles="$(sudo -n cat /sys/kernel/security/apparmor/profiles)"
 if grep -Fq "$sdk_node (" <<< "$profiles"; then

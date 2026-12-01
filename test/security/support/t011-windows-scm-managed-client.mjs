@@ -1,7 +1,7 @@
 // Disposable cross-SCM issued Node endpoint. The official host is a third
 // independently managed service; this restricted child never launches a process.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import path from 'node:path';
 import { createManagedFixtureEndpoint } from './t011-official-tunnel-read.mjs';
@@ -34,6 +34,11 @@ try {
   try {
     endpoint.server.listen(port, '127.0.0.1');
     await once(endpoint.server, 'listening');
+    // Publish readiness only after the real TLS listener has bound. This
+    // marker orders service startup; it does not authenticate a request.
+    const pending = path.join(state, 'host-ready.pending');
+    writeFileSync(pending, 'JDC_MANAGED_SDK_READY', { flag: 'wx' });
+    renameSync(pending, path.join(state, 'host-ready'));
     const bytes = await Promise.race([completed, new Promise((_, reject) => {
       timer = setTimeout(() => reject(Error('E_SCM_MANAGED_READ_TIMEOUT')), 42000);
     })]);

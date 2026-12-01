@@ -185,6 +185,24 @@ function Set-DualRoleAcl([string] $target, [bool] $directory, $authoritySid, $is
     Assert-DualRoleAcl $target $authoritySid $issuerSid $issuerRights $true
 }
 
+function Wait-ManagedSdkReady([string] $state, $issuerSid, $authoritySid, [System.Security.AccessControl.FileSystemRights] $rights) {
+    $marker = Join-Path $state 'host-ready'
+    $watcher = [IO.FileSystemWatcher]::new($state, 'host-ready')
+    try {
+        $watcher.NotifyFilter = [IO.NotifyFilters]::FileName
+        $watcher.EnableRaisingEvents = $true
+        if (-not (Test-Path -LiteralPath $marker)) {
+            $null = $watcher.WaitForChanged([IO.WatcherChangeTypes]'Created, Renamed', 8000)
+        }
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'E_SCM_MANAGED_SDK_NOT_READY' }
+        $item = Get-Item -LiteralPath $marker
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $item.Length -ne 21 -or [IO.File]::ReadAllText($marker) -cne 'JDC_MANAGED_SDK_READY') { throw 'E_SCM_MANAGED_SDK_READY_FORMAT' }
+        Assert-DualRoleAcl $marker $authoritySid $issuerSid $rights $false @($issuerSid.Value)
+    } finally {
+        $watcher.Dispose()
+    }
+}
 function Set-OfficialHostAcl([string] $target, [bool] $directory, $hostSid, [System.Security.AccessControl.FileSystemRights] $rights) {
     $acl = Get-Acl -LiteralPath $target
     $acl.SetAccessRuleProtection($true, $false)
@@ -554,7 +572,10 @@ try {
         throw 'E_SCM_HANDOFF_RECORD_CUSTODY'
     }
     Assert-DualRoleAcl $record $virtualSid $issuerSid $modify $false
+    & $sc start $serviceName | Out-Null
     if ($managedHost) {
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_MANAGED_AUTHORITY_START' }
+        Wait-ManagedSdkReady $sdkManagedState $issuerSid $virtualSid $modify
         & $sc start $hostName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_START' }
         $hostController = Get-Service -Name $hostName
@@ -563,7 +584,6 @@ try {
         $hostStatus = Get-CimInstance Win32_Service -Filter "Name='$hostName'"
         if ($hostStatus.State -ne 'Running' -or $hostStatus.ProcessId -eq 0) { throw 'E_SCM_HOST_NOT_RUNNING' }
     }
-    & $sc start $serviceName | Out-Null
     $controller = Get-Service -Name $serviceName -ErrorAction Stop
     $controller.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds($(if ($managedHost) { 65 } else { 15 })))
     $observerState = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"

@@ -31,12 +31,14 @@ mod proof {
         Legacy,
         Issuer(JobProofMode),
         Observer(JobProofMode),
+        OfficialHost,
     }
     impl Mode {
         fn from_args() -> Option<Self> {
             let mut args = std::env::args_os().skip(1);
             match (args.next().as_deref(), args.next()) {
                 (None, None) => Some(Self::Legacy),
+                (Some(arg), None) if arg == "--official-host-proof" => Some(Self::OfficialHost),
                 (Some(arg), None) if arg == "--issuer-observer-proof" => {
                     Some(Self::Issuer(JobProofMode::Observe))
                 }
@@ -54,6 +56,12 @@ mod proof {
                 }
                 (Some(arg), None) if arg == "--authority-sdk-read-proof" => {
                     Some(Self::Observer(JobProofMode::SdkRead))
+                }
+                (Some(arg), None) if arg == "--issuer-managed-read-proof" => {
+                    Some(Self::Issuer(JobProofMode::ManagedRead))
+                }
+                (Some(arg), None) if arg == "--authority-managed-read-proof" => {
+                    Some(Self::Observer(JobProofMode::ManagedRead))
                 }
                 #[cfg(feature = "scm-storage-proof")]
                 (Some(arg), None) if arg == "--issuer-sdk-mutation-proof" => {
@@ -78,6 +86,7 @@ mod proof {
             match self {
                 Self::Issuer(_) => ScmFixtureRole::Issuer.service_name(),
                 Self::Legacy | Self::Observer(_) => NAME,
+                Self::OfficialHost => ScmFixtureRole::OfficialHost.service_name(),
             }
         }
     }
@@ -101,6 +110,7 @@ mod proof {
             Mode::Legacy => report_proof(),
             Mode::Issuer(mode) => report_issuer(mode),
             Mode::Observer(mode) => report_observer(mode),
+            Mode::OfficialHost => report_official_host(),
         };
         if result.is_err() {
             eprintln!("E_SCM_ISSUER_STATUS_UNAVAILABLE");
@@ -127,6 +137,41 @@ mod proof {
             return Err(IdentityDenied);
         }
         Ok(())
+    }
+
+    fn report_official_host() -> windows_service::Result<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let handler = service_control_handler::register(
+            ScmFixtureRole::OfficialHost.service_name(),
+            move |command| match command {
+                ServiceControl::Stop => {
+                    let _ = sender.try_send(());
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
+            },
+        )?;
+        let result = (|| -> Result<(), IdentityDenied> {
+            let host =
+                jdc_authority_service::windows_scm_official_host::OfficialHostFixture::start()?;
+            handler
+                .set_service_status(ServiceStatus {
+                    service_type: ServiceType::OWN_PROCESS,
+                    current_state: ServiceState::Running,
+                    controls_accepted: ServiceControlAccept::STOP,
+                    exit_code: ServiceExitCode::Win32(0),
+                    checkpoint: 0,
+                    wait_hint: Duration::ZERO,
+                    process_id: None,
+                })
+                .map_err(|_| IdentityDenied)?;
+            receiver
+                .recv_timeout(Duration::from_secs(90))
+                .map_err(|_| IdentityDenied)?;
+            host.stop()
+        })();
+        terminal(&handler, if result.is_ok() { 68 } else { 69 })
     }
 
     fn report_observer(mode: JobProofMode) -> windows_service::Result<()> {

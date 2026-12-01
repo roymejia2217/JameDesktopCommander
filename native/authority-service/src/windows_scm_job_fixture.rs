@@ -339,13 +339,17 @@ impl IssuerJobProof {
             )
         })?;
         forbidden_job_rights(&self.names)?;
-        if mode == JobProofMode::SdkRead {
+        if matches!(mode, JobProofMode::SdkRead | JobProofMode::ManagedRead) {
             sdk_read::verify_issuer_cannot_open_sentinel()?;
+        }
+        if mode == JobProofMode::ManagedRead {
+            sdk_read::verify_issuer_cannot_open_host_credentials()?;
         }
         let child = match mode {
             JobProofMode::Observe => IssuedClient::launch_scm_job_fixture(assignment)?,
             JobProofMode::Resume => IssuedClient::launch_scm_resume_fixture(assignment)?,
             JobProofMode::SdkRead => IssuedClient::launch_scm_sdk_read_fixture(assignment)?,
+            JobProofMode::ManagedRead => IssuedClient::launch_scm_managed_read_fixture(assignment)?,
             #[cfg(feature = "scm-storage-proof")]
             JobProofMode::SdkMutation | JobProofMode::SdkCancel => {
                 phase.set(ProofPhase::StorageIssuerDenied);
@@ -583,7 +587,7 @@ pub(super) fn observe(
     )?;
     let job = AuthorityJob::new(&names)?;
     let channel = handoff_pipe::HandoffPipe::create(&names, phase)?;
-    let sdk_channel = if mode == JobProofMode::SdkRead {
+    let sdk_channel = if matches!(mode, JobProofMode::SdkRead | JobProofMode::ManagedRead) {
         phase.set(ProofPhase::ObserverSdkRead);
         Some(sdk_read::SdkRead::create(&names)?)
     } else {
@@ -711,6 +715,7 @@ pub(super) fn observe(
             || exit
                 != match mode {
                     JobProofMode::SdkRead => 19,
+                    JobProofMode::ManagedRead => 21,
                     #[cfg(feature = "scm-storage-proof")]
                     JobProofMode::SdkMutation | JobProofMode::SdkCancel => 0,
                     _ => 17,

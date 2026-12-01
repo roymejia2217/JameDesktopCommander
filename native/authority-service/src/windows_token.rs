@@ -24,18 +24,21 @@ const SERVICE_NAME: &str = "NT SERVICE\\RDesktopCommanderAuthority";
 pub enum ScmFixtureRole {
     Authority,
     Issuer,
+    OfficialHost,
 }
 impl ScmFixtureRole {
     pub fn service_name(self) -> &'static str {
         match self {
             Self::Authority => "RDesktopCommanderAuthority",
             Self::Issuer => "RDesktopCommanderIssuer",
+            Self::OfficialHost => "RDesktopCommanderOfficialHost",
         }
     }
     fn account(self) -> &'static str {
         match self {
             Self::Authority => SERVICE_NAME,
             Self::Issuer => "NT SERVICE\\RDesktopCommanderIssuer",
+            Self::OfficialHost => "NT SERVICE\\RDesktopCommanderOfficialHost",
         }
     }
 }

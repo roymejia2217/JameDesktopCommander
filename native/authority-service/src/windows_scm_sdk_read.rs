@@ -57,6 +57,32 @@ pub(super) fn verify_issuer_cannot_open_sentinel() -> Result<(), IdentityDenied>
         _ => Err(IdentityDenied),
     }
 }
+pub(super) fn verify_issuer_cannot_open_host_credentials() -> Result<(), IdentityDenied> {
+    let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
+    let stage = image.parent().ok_or(IdentityDenied)?;
+    let id = stage
+        .file_name()
+        .and_then(|v| v.to_str())
+        .and_then(|v| v.strip_prefix("JDC-T011-SCM-"))
+        .ok_or(IdentityDenied)?;
+    super::fixture_prefix(
+        stage
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(IdentityDenied)?,
+    )?;
+    let host = stage
+        .parent()
+        .ok_or(IdentityDenied)?
+        .join(format!("JDC-T011-OFFICIAL-HOST-{id}"));
+    for name in ["host.key", "api.key"] {
+        match File::open(host.join(name)) {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {}
+            _ => return Err(IdentityDenied),
+        }
+    }
+    Ok(())
+}
 fn pipe_name(names: &Names) -> Result<Vec<u16>, IdentityDenied> {
     let id = names
         .prefix
@@ -77,6 +103,7 @@ fn pipe_name(names: &Names) -> Result<Vec<u16>, IdentityDenied> {
 pub(super) struct SdkRead {
     pipe: OwnedHandle,
     file: File,
+    timeout: Duration,
 }
 impl SdkRead {
     fn create_pipe(
@@ -115,7 +142,15 @@ impl SdkRead {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(sentinel_path()?)
             .map_err(|_| IdentityDenied)?;
-        Ok(Self { pipe, file })
+        Ok(Self {
+            pipe,
+            file,
+            timeout: if names.mode == super::JobProofMode::ManagedRead {
+                Duration::from_secs(45)
+            } else {
+                TIMEOUT
+            },
+        })
     }
     pub(super) fn serve(
         self,
@@ -127,7 +162,7 @@ impl SdkRead {
         if sid.is_empty() {
             return Err(IdentityDenied);
         }
-        let end = bounded_io::deadline(TIMEOUT)?;
+        let end = bounded_io::deadline(self.timeout)?;
         let pipe = self.pipe.as_handle();
         phase.set(ProofPhase::SdkConnect);
         bounded_io::connect(pipe, end)?;
@@ -331,7 +366,11 @@ mod tests {
             let name = format!(r"\\.\pipe\JDC-T011-SCM-SDK-{id:032x}");
             let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
             let pipe = SdkRead::create_pipe(&wide, &attributes(&sd)).unwrap();
-            let server = SdkRead { pipe, file };
+            let server = SdkRead {
+                pipe,
+                file,
+                timeout: Duration::from_secs(8),
+            };
             let state = temp.0.to_str().unwrap();
             let command = format!("\"{}\" \"{}\" \"{name}\"", node.display(), script.display());
             let mut environment = vec![

@@ -276,7 +276,6 @@ jobs:
           grep -Eq '^test result: ok[.] 1 passed; 0 failed; 0 ignored;' "$log"
 
       - name: Set up pinned Go for managed official host acceptance
-        if: matrix.target == 'linux-x64'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27.3'
@@ -304,7 +303,7 @@ jobs:
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 01d67bb4da0d8359b808b4761f8db171ab682cd7
           mkdir "$upstream/testsupport/jdcmanagedacceptance"
-          cp test/security/managed_tunnel_e2e_test.go test/security/managed_tunnel_native_read_test.go "$upstream/testsupport/jdcmanagedacceptance/"
+          cp test/security/managed_tunnel_plane_test.go test/security/managed_tunnel_e2e_test.go test/security/managed_tunnel_native_read_test.go "$upstream/testsupport/jdcmanagedacceptance/"
           (
             cd "$upstream"
             GOTOOLCHAIN=local go test -mod=readonly -c -o "$root/managed-read.test" ./testsupport/jdcmanagedacceptance
@@ -401,6 +400,40 @@ jobs:
         id: windows_scm_acceptance
         if: matrix.target == 'win32-x64'
         run: pwsh -NoProfile -File test/security/t011-windows-scm-acceptance.ps1
+
+      - name: Test protected Windows official host through issued native MCP
+        id: windows_scm_official_host
+        if: matrix.target == 'win32-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Location).Path
+          $root = Join-Path $env:RUNNER_TEMP 'jdc-t011-official-tunnel-client'
+          $upstream = Join-Path $root 'upstream'
+          if (Test-Path -LiteralPath $upstream) { throw 'Upstream fixture preexists' }
+          git init $upstream
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $upstream fetch --depth=1 https://github.com/openai/tunnel-client.git 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $upstream checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0 -or (git -C $upstream rev-parse HEAD) -ne '01d67bb4da0d8359b808b4761f8db171ab682cd7') { throw 'Wrong upstream source' }
+          $target = Join-Path $upstream 'testsupport/jdcmanagedacceptance'
+          New-Item -ItemType Directory -Path $target | Out-Null
+          Copy-Item test/security/managed_tunnel_plane_test.go,test/security/managed_tunnel_windows_read_test.go $target
+          $env:JDC_T011_WINDOWS_MANAGED_READ = '1'
+          $env:JDC_ACCEPTANCE_SOURCE_ROOT = $repo
+          $env:JDC_T011_HOSTED_TUNNEL_BIN = Join-Path $root 'tunnel-client.exe'
+          $env:GOTOOLCHAIN = 'local'
+          Push-Location $upstream
+          try {
+            $result = @(go test -mod=readonly -count=1 -timeout=5m -v ./testsupport/jdcmanagedacceptance 2>&1)
+            $code = $LASTEXITCODE
+            $result | Write-Output
+            if ($code -ne 0) { exit $code }
+            foreach ($marker in @('T011_WINDOWS_SCM_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE','T011_WINDOWS_SCM_OFFICIAL_HOST_EXACT_BYTES_PASS_NONRELEASE')) {
+              if ($marker -notin $result) { throw "Missing Windows hosted acceptance marker: $marker" }
+            }
+          } finally { Pop-Location }
 
       - name: Build Windows custody fixtures
         id: windows_custody_fixture

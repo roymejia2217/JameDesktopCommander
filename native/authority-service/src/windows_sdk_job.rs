@@ -123,6 +123,16 @@ impl SdkJob {
         self.verify_counts(1, 1)
     }
 
+    pub(crate) fn terminate(&self) -> Result<(), IdentityDenied> {
+        if unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0.as_raw_handle(), 1)
+        } == 0
+        {
+            return Err(IdentityDenied);
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_finished(&self) -> Result<(), IdentityDenied> {
         self.verify_limits()?;
         self.verify_counts(1, 0)

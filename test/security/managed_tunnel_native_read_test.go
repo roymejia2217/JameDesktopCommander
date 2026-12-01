@@ -23,7 +23,7 @@ import (
 )
 
 const readUnit = "jdc-t011-managed-read.service"
-const readStage = "/opt/jdc-t011-managed-read"
+const readStage = "/usr/lib/jdc-t011-managed-read"
 const readHealth = "/tmp/jdc-t011-managed-read-health.sock"
 
 type fixtureProcess struct {
@@ -152,9 +152,12 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 	// Executable images belong on an executable, administrator-owned
 	// installation filesystem, not on the volatile /run state filesystem.
 	// Do not remount or relax the runner's security policy.
-	root(t, "test", "!", "-L", "/opt")
-	if root(t, "stat", "-c", "%u:%g:%a", "/", "/opt") != "0:0:755\n0:0:755" {
-		t.Fatal("untrusted installation ancestors")
+	for _, ancestor := range []string{"/", "/usr", "/usr/lib"} {
+		root(t, "test", "!", "-L", ancestor)
+		actual := root(t, "stat", "-c", "%u:%g:%a", ancestor)
+		if actual != "0:0:755" {
+			t.Fatalf("untrusted installation ancestor %s: %s", ancestor, actual)
+		}
 	}
 	createDir(t, readStage)
 	hostBinary := readStage + "/tunnel-client"
@@ -172,7 +175,7 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 		t.Fatal("installed official image differs from verified candidate")
 	}
 	for _, user := range []string{account, "jdc-mcp-client", "nobody"} {
-		for _, path := range []string{"/opt", readStage, hostBinary} {
+		for _, path := range []string{"/", "/usr", "/usr/lib", readStage, hostBinary} {
 			root(t, "-u", user, "--", "test", "!", "-w", path)
 		}
 	}

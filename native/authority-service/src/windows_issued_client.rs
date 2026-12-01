@@ -205,7 +205,9 @@ impl ScmJobFixtureChild {
 enum FixedScmChild {
     Observe,
     Resume,
-    SdkRead,
+    SdkRead {
+        managed: bool,
+    },
     #[cfg(feature = "scm-storage-proof")]
     SdkMutation {
         cancellation: bool,
@@ -269,7 +271,13 @@ impl IssuedClient {
     pub fn launch_scm_sdk_read_fixture(
         job: OwnedHandle,
     ) -> Result<ScmJobFixtureChild, IdentityDenied> {
-        Self::launch_fixed_scm_job_child(job, FixedScmChild::SdkRead)
+        Self::launch_fixed_scm_job_child(job, FixedScmChild::SdkRead { managed: false })
+    }
+
+    pub fn launch_scm_managed_read_fixture(
+        job: OwnedHandle,
+    ) -> Result<ScmJobFixtureChild, IdentityDenied> {
+        Self::launch_fixed_scm_job_child(job, FixedScmChild::SdkRead { managed: true })
     }
 
     #[cfg(feature = "scm-storage-proof")]
@@ -326,11 +334,19 @@ impl IssuedClient {
                     resume,
                 )?
             }
-            FixedScmChild::SdkRead => {
+            FixedScmChild::SdkRead { managed } => {
                 let runtime = stage.join("sdk-read");
                 let image = runtime.join("node.exe");
-                let script = runtime.join("test/security/support/t011-windows-scm-sdk-client.mjs");
-                let state = stage.join("sdk-state");
+                let script = runtime.join(if managed {
+                    "test/security/support/t011-windows-scm-managed-client.mjs"
+                } else {
+                    "test/security/support/t011-windows-scm-sdk-client.mjs"
+                });
+                let state = stage.join(if managed {
+                    "sdk-managed-state"
+                } else {
+                    "sdk-state"
+                });
                 if !script.is_file() || !state.is_dir() {
                     return Err(IdentityDenied);
                 }
@@ -414,6 +430,27 @@ impl IssuedClient {
         })
     }
 
+    // Only the fixed third SCM role may use the non-observable atomic job path.
+    pub(crate) fn launch_scm_official_host(
+        executable: &Path,
+        command_line: &OsStr,
+        environment: &[(&str, &str)],
+        job: &crate::windows_sdk_job::SdkJob,
+    ) -> Result<Self, IdentityDenied> {
+        crate::windows_token::verify_scm_fixture_identity(
+            crate::windows_token::ScmFixtureRole::OfficialHost,
+        )
+        .map_err(|_| IdentityDenied)?;
+        Self::launch_suspended_with_observation(
+            executable,
+            command_line,
+            environment,
+            false,
+            Some(job.as_handle()),
+            false,
+        )
+    }
+
     fn launch_suspended_with_observation(
         executable: &Path,
         command_line: &OsStr,
@@ -464,7 +501,11 @@ impl IssuedClient {
                 },
             };
             let mut flags = 0;
-            if !observable
+            if (!observable
+                && crate::windows_token::verify_scm_fixture_identity(
+                    crate::windows_token::ScmFixtureRole::OfficialHost,
+                )
+                .is_err())
                 || unsafe { GetHandleInformation(job.as_raw_handle(), &mut flags) } == 0
                 || flags & HANDLE_FLAG_INHERIT != 0
             {

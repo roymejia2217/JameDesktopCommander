@@ -477,7 +477,7 @@ jobs:
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 01d67bb4da0d8359b808b4761f8db171ab682cd7
           mkdir "$upstream/testsupport/jdcmanagedacceptance"
-          cp test/security/managed_tunnel_e2e_test.go "$upstream/testsupport/jdcmanagedacceptance/"
+          cp test/security/managed_tunnel_plane_test.go test/security/managed_tunnel_e2e_test.go "$upstream/testsupport/jdcmanagedacceptance/"
           export JDC_MANAGED_TUNNEL_ACCEPTANCE=1
           export JDC_ACCEPTANCE_SOURCE_ROOT="$GITHUB_WORKSPACE"
           export GOTOOLCHAIN=local

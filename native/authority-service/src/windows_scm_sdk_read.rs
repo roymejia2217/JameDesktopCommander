@@ -37,6 +37,14 @@ use windows_sys::Win32::{
 pub(super) const CLIENT_RIGHTS: u32 = 0x0012019B;
 const SENTINEL: &[u8] = b"SERVICE_DOMAIN_BYTES";
 const TIMEOUT: Duration = Duration::from_secs(8);
+
+fn read_timeout(mode: super::JobProofMode) -> Duration {
+    if mode == super::JobProofMode::ManagedRead {
+        bounded_io::MAX_TIMEOUT
+    } else {
+        TIMEOUT
+    }
+}
 fn sentinel_path() -> Result<PathBuf, IdentityDenied> {
     let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
     if image.file_name().and_then(|v| v.to_str()) != Some("jdc-authority-scm-issued-proof.exe") {
@@ -145,11 +153,7 @@ impl SdkRead {
         Ok(Self {
             pipe,
             file,
-            timeout: if names.mode == super::JobProofMode::ManagedRead {
-                Duration::from_secs(45)
-            } else {
-                TIMEOUT
-            },
+            timeout: read_timeout(names.mode),
         })
     }
     pub(super) fn serve(
@@ -255,6 +259,16 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn managed_read_deadline_uses_the_native_bounded_io_contract() {
+        use super::super::JobProofMode;
+        for mode in [JobProofMode::SdkRead, JobProofMode::ManagedRead] {
+            assert!(bounded_io::deadline(read_timeout(mode)).is_ok());
+        }
+        assert!(bounded_io::deadline(Duration::from_secs(31)).is_err());
+        assert_eq!(read_timeout(JobProofMode::SdkRead), TIMEOUT);
+    }
+
     #[test]
     fn sdk_client_mask_denies_actual_second_server_instance() {
         let sid = observe_process_sid().unwrap();

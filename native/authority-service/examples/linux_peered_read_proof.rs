@@ -87,14 +87,35 @@ mod proof {
 
     // Observe only the fixed fixture processes. A permission error is the
     // expected negative result; missing/dead targets are not evidence.
-    fn inspection_denied<T>(result: std::io::Result<T>) -> Result<(), &'static str> {
+    #[derive(Debug, PartialEq, Eq)]
+    enum InspectionEvidence {
+        Denied,
+        Accessible,
+        UnexpectedErrno(Option<i32>),
+    }
+
+    fn classify_inspection<T>(result: std::io::Result<T>) -> InspectionEvidence {
         match result {
-            Err(error)
-                if matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) =>
-            {
-                Ok(())
+            Ok(_) => InspectionEvidence::Accessible,
+            Err(error) => match error.raw_os_error() {
+                Some(libc::EACCES) | Some(libc::EPERM) => InspectionEvidence::Denied,
+                errno => InspectionEvidence::UnexpectedErrno(errno),
+            },
+        }
+    }
+
+    fn inspection_denied<T>(
+        probe: &'static str,
+        result: std::io::Result<T>,
+    ) -> Result<(), &'static str> {
+        match classify_inspection(result) {
+            InspectionEvidence::Denied => Ok(()),
+            failure => {
+                // Fixed probe label and kernel errno only. Never print paths,
+                // process IDs, raw errors, handle contents or credential bytes.
+                eprintln!("T011_SDK_INSPECTION_FAILURE probe={probe} result={failure:?}");
+                Err("E_PEER_SDK_INSPECTION_NOT_DENIED")
             }
-            _ => Err("E_PEER_SDK_INSPECTION_NOT_DENIED"),
         }
     }
 
@@ -146,19 +167,33 @@ mod proof {
                     .strip_prefix("/")
                     .map_err(|_| "E_PEER_SDK_STATE_PATH")?,
             );
-            for target in [
-                state.join("sdk-state-proof"),
-                private.join("sdk-state-proof"),
+            for (read_probe, write_probe, target) in [
+                (
+                    "host_state_read",
+                    "host_state_write",
+                    state.join("sdk-state-proof"),
+                ),
+                (
+                    "private_state_read",
+                    "private_state_write",
+                    private.join("sdk-state-proof"),
+                ),
             ] {
-                inspection_denied(File::open(&target))?;
-                inspection_denied(fs::OpenOptions::new().write(true).open(&target))?;
+                inspection_denied(read_probe, File::open(&target))?;
+                inspection_denied(
+                    write_probe,
+                    fs::OpenOptions::new().write(true).open(&target),
+                )?;
             }
-            inspection_denied(fs::read_link(format!("{proc}/root")))?;
-            inspection_denied(fs::read_link(format!("{proc}/ns/mnt")))?;
-            inspection_denied(fs::read_link(format!("{proc}/exe")))?;
-            inspection_denied(fs::read_link(format!("{proc}/fd/0")))?;
-            inspection_denied(File::open(format!("{proc}/maps")))?;
-            inspection_denied(File::open(format!("{proc}/mem")))?;
+            inspection_denied("proc_root", fs::read_link(format!("{proc}/root")))?;
+            inspection_denied(
+                "proc_mount_namespace",
+                fs::read_link(format!("{proc}/ns/mnt")),
+            )?;
+            inspection_denied("proc_executable", fs::read_link(format!("{proc}/exe")))?;
+            inspection_denied("proc_stdin", fs::read_link(format!("{proc}/fd/0")))?;
+            inspection_denied("proc_maps", File::open(format!("{proc}/maps")))?;
+            inspection_denied("proc_mem", File::open(format!("{proc}/mem")))?;
             let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
             if raw < 0 || raw > i64::from(i32::MAX) {
                 return Err("E_PEER_SDK_INSPECTION_PIDFD");
@@ -172,7 +207,7 @@ mod proof {
                 }
                 return Err("E_PEER_SDK_DESCRIPTOR_DUPLICATED");
             }
-            inspection_denied::<()>(Err(std::io::Error::last_os_error()))?;
+            inspection_denied::<()>("pidfd_getfd", Err(std::io::Error::last_os_error()))?;
         } else {
             // Positive READ-mode controls distinguish actual confinement
             // from a broken procfs, mismatched identity or missing target.
@@ -1121,6 +1156,27 @@ mod proof {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn inspection_evidence_rejects_success_and_non_permission_errors() {
+            for errno in [libc::EACCES, libc::EPERM] {
+                assert_eq!(
+                    classify_inspection(Err::<(), _>(std::io::Error::from_raw_os_error(errno))),
+                    InspectionEvidence::Denied,
+                );
+            }
+            assert_eq!(classify_inspection(Ok(())), InspectionEvidence::Accessible);
+            for errno in [libc::ENOENT, libc::ESRCH, libc::EIO, libc::ENOSYS] {
+                assert_eq!(
+                    classify_inspection(Err::<(), _>(std::io::Error::from_raw_os_error(errno))),
+                    InspectionEvidence::UnexpectedErrno(Some(errno)),
+                );
+            }
+            assert_eq!(
+                classify_inspection(Err::<(), _>(std::io::Error::other("untrusted text"))),
+                InspectionEvidence::UnexpectedErrno(None),
+            );
+        }
 
         #[test]
         fn sdk_diagnostic_output_uses_anonymous_pipes_and_preserves_both_streams() {

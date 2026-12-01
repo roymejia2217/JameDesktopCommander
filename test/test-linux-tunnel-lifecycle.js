@@ -7,6 +7,37 @@ import {
   LINUX_TUNNEL_UNIT, buildLinuxTunnelUnit, runLinuxTunnelCommand,
 } from '../dist/platform/linux/tunnel-lifecycle.js';
 
+test('Linux preserves official unhealthy exit-2 reports without granting readiness or disclosing private output', async () => {
+  const { observeLinuxTunnelHealth } = await import('../dist/platform/linux/tunnel-lifecycle.js');
+  const secret = 'JDC_PRIVATE_HEALTH_CANARY';
+  const report = (result, poll, ready = true) => JSON.stringify({
+    result, healthz: { ok: true }, readyz: { ok: ready },
+    control_plane_poll: { ok: poll, error: secret }, locator: { url_file: secret },
+  });
+  const observe = run => observeLinuxTunnelHealth('/verified/tunnel-client', '/verified/health.url', run);
+  const failed = (stdout, details = {}) => async () => {
+    throw Object.assign(new Error(secret), { code: 2, stdout, ...details });
+  };
+  assert.deepEqual(await observe(async () => report('ok', true)), { healthy: true, controlPlanePoll: true });
+  assert.deepEqual(await observe(failed(report('fail', false))), { healthy: false, controlPlanePoll: false });
+  assert.deepEqual(await observe(failed(report('fail', true, false))), { healthy: false, controlPlanePoll: true });
+  for (const run of [
+    failed(report('ok', true)), failed(report('fail', true)), failed(secret),
+    failed(report('fail', false), { code: 1 }),
+    failed(report('fail', false), { killed: true }),
+    failed(report('fail', false), { signal: 'SIGTERM' }),
+    failed(' '.repeat(65537) + report('fail', false)),
+    failed(JSON.stringify({ result: 'fail', control_plane_poll: { ok: false } })),
+    async () => report('ok', false), async () => report('fail', false),
+  ]) {
+    await assert.rejects(observe(run), error => {
+      assert.doesNotMatch(JSON.stringify(error) + error.message, new RegExp(secret));
+      assert.equal(error.cause, undefined);
+      return true;
+    });
+  }
+});
+
 test('Linux unit generation rejects systemd expansion and invalid names', () => {
   const unit = buildLinuxTunnelUnit('/usr/bin/tunnel-client', '/home/test/secure profiles', 'jdc');
   assert.match(unit, /Restart=on-failure/);
@@ -229,11 +260,15 @@ test('Linux systemd user lifecycle and actual health are fail-closed and preserv
       return '';
     }
     if (args[0] === 'profiles') return profileListRaw ?? JSON.stringify(profileListOverride ?? [{ name: 'jdc', path: profilePath }]);
-    if (args[0] === 'health') return healthRaw ?? JSON.stringify({
-      result: healthy ? 'ok' : 'degraded',
-      healthz: { ok: true }, readyz: { ok: true },
-      control_plane_poll: { ok: healthy },
-    });
+    if (args[0] === 'health') {
+      const stdout = healthRaw ?? JSON.stringify({
+        result: healthy ? 'ok' : 'fail',
+        healthz: { ok: true }, readyz: { ok: true },
+        control_plane_poll: { ok: healthy },
+      });
+      if (!healthy) throw Object.assign(new Error('official unhealthy report'), { code: 2, stdout });
+      return stdout;
+    }
     return '';
   };
   const deps = { platform: 'linux', home, run };
@@ -433,7 +468,11 @@ test('Linux systemd user lifecycle and actual health are fail-closed and preserv
     assert.doesNotMatch(JSON.stringify(diagnosis), /PRIVATE_BEARER_NEVER_REPORT/);
     assert.equal(diagnosticRequests, 1);
     const beforeOverview = calls.length;
+    // The real official client emits JSON and exits 2 when no poll succeeded.
+    // Preserve the service observation so overview can explain the 401.
+    healthy = false;
     const overview = await runLinuxTunnelCommand(['overview'], deps);
+    healthy = true;
     assert.equal(overview.overview.kind, 'tunnel_operator_linux_overview_v1');
     assert.equal(overview.overview.verdict.reasonCode, 'CONTROL_PLANE_CREDENTIAL_REJECTED');
     assert.equal(overview.overview.remoteDelivery, 'not_observed');

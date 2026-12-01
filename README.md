@@ -1,10 +1,10 @@
-# JameDesktopCommander
+# RDesktopCommander
 
 [![standard-readme compliant](https://img.shields.io/badge/readme%20style-standard-brightgreen.svg?style=flat-square)](https://github.com/RichardLitt/standard-readme)
 
 Production-grade MCP orchestration for local desktop automation and development.
 
-JameDesktopCommander (JDC) is an independent fork of
+RDesktopCommander (JDC) is an independent fork of
 [wonderwhy-er/DesktopCommanderMCP](https://github.com/wonderwhy-er/DesktopCommanderMCP).
 The source tree temporarily retains upstream npm and MCP Registry identifiers for compatibility
 while the fork is under active development. JDC does not publish to upstream-owned namespaces.
@@ -26,13 +26,13 @@ while the fork is under active development. JDC does not publish to upstream-own
 - [Contributing](#contributing)
 - [License](#license)
 
-JameDesktopCommander brings local development, automation, process control, OpenCode orchestration,
+RDesktopCommander brings local development, automation, process control, OpenCode orchestration,
 and desktop interaction into one MCP surface. It remains compatible with the upstream Desktop
 Commander architecture while adding JDC-specific runtime, security, and governance layers.
 
 ## Background
 
-JameDesktopCommander extends Desktop Commander MCP with production-oriented Windows runtime
+RDesktopCommander extends Desktop Commander MCP with production-oriented Windows runtime
 integration, OpenCode orchestration, semantic Computer Use foundations, OpenAI Secure MCP Tunnel
 lifecycle management, and enforceable repository governance. Linux remains a planned first-class
 platform rather than a compatibility afterthought.
@@ -43,13 +43,13 @@ guarantees. Its intellectual provenance is
 [wonderwhy-er/DesktopCommanderMCP](https://github.com/wonderwhy-er/DesktopCommanderMCP), licensed
 under MIT.
 
-The intended repository identity is `JameDesktopCommander`. The inherited npm package
+The intended repository identity is `RDesktopCommander`. The inherited npm package
 `@wonderwhy-er/desktop-commander` and MCP Registry identifier are transitional metadata only;
 they belong to upstream and are not publication targets for JDC.
 
 ## Install
 
-JameDesktopCommander is not yet published to npm or the MCP Registry. For the current development
+RDesktopCommander is not yet published to npm or the MCP Registry. For the current development
 line, install dependencies and build from a checked-out JDC source tree:
 
 ```sh
@@ -480,7 +480,7 @@ node dist/index.js tunnel uninstall
 ```
 
 `tunnel install` registers both the tunnel task and a least-privilege
-`JameDesktopCommander Tunnel Restart Supervisor` task. The supervisor has no automatic trigger and
+`RDesktopCommander Tunnel Restart Supervisor` task. The supervisor has no automatic trigger and
 runs outside the tunnel process tree. `tunnel restart` starts only that supervisor; the worker
 captures the registered `tunnel-client` process tree through Windows CIM, requests Task Scheduler
 to stop the tunnel task, terminates only captured survivors with the native
@@ -497,7 +497,7 @@ this read-only status check does not restart the tunnel.
 
 ### Windows UI Bridge Lifecycle
 
-On Windows, the read-only `computer_inspect` tool uses the JameDesktopCommander UI bridge to inspect
+On Windows, the read-only `computer_inspect` tool uses the RDesktopCommander UI bridge to inspect
 the foreground application through UI Automation. The bridge must run in the owning user's interactive
 session; it does not use coordinate guessing and this lifecycle does not enable click or type actions.
 
@@ -512,7 +512,7 @@ node dist/index.js ui-bridge uninstall
 ```
 
 `ui-bridge install` registers the task but does not copy or relocate the executable. Replacing an
-existing `JameDesktopCommander UI Bridge` task is fail-closed and requires an explicit `--force`.
+existing `RDesktopCommander UI Bridge` task is fail-closed and requires an explicit `--force`.
 The task uses least privilege, an interactive-token principal, and a per-user logon trigger.
 
 ### Available Tools
@@ -765,7 +765,7 @@ Claude will then show you beginner-friendly tutorials and examples, including:
 
 ## File Preview UI & Markdown Editor
 
-JameDesktopCommander keeps ordinary data/action tools lightweight and exposes rich UI only through explicit render tools. `read_file`, `list_directory`, `get_config`, and write/edit operations do not mount an iframe by default; use `preview_file`, `render_directory`, or `render_config_editor` when an interactive view is useful.
+RDesktopCommander keeps ordinary data/action tools lightweight and exposes rich UI only through explicit render tools. `read_file`, `list_directory`, `get_config`, and write/edit operations do not mount an iframe by default; use `preview_file`, `render_directory`, or `render_config_editor` when an interactive view is useful.
 
 Render tools follow the MCP Apps result flow: the initial tool result carries the structured data needed by the view, so mounting a preview does not immediately issue a second filesystem read. Follow-up tool calls are reserved for explicit refresh, navigation, editing, or compatibility fallback behavior. UI resources use versioned URIs so incompatible view revisions do not reuse a stale host cache entry.
 
@@ -1112,14 +1112,14 @@ For complete details, see our [Privacy Policy](PRIVACY.md).
 
 ## Maintainers
 
-- [Roy Mejía](https://github.com/roymejia2217) — JameDesktopCommander maintainer.
+- [Roy Mejía](https://github.com/roymejia2217) — RDesktopCommander maintainer.
 - [Eduards Ruzga](https://github.com/wonderwhy-er) — upstream Desktop Commander author.
 
 ## Contributing
 
 Pull requests are accepted. Read [CONTRIBUTING.md](CONTRIBUTING.md) before creating commits or a
 pull request; it defines the enforced Commitlint, Husky, PR-body, CI, squash-merge, and release
-contracts. JDC-specific questions and defects belong in the JameDesktopCommander repository once
+contracts. JDC-specific questions and defects belong in the RDesktopCommander repository once
 its public remote is created. Upstream-specific issues should continue to be reported upstream.
 
 ## License

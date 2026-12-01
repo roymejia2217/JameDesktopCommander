@@ -9,9 +9,9 @@ const read = name => JSON.parse(readFileSync(join(root, name), 'utf8'));
 const pkg = read('package.json');
 const lock = read('package-lock.json');
 const server = read('server.json');
-const repository = 'https://github.com/roymejia2217/JameDesktopCommander';
-const packageName = '@roymejia2217/jame-desktop-commander';
-const mcpName = 'io.github.roymejia2217/jame-desktop-commander';
+const repository = 'https://github.com/roymejia2217/RDesktopCommander';
+const packageName = '@roymejia2217/r-desktop-commander';
+const mcpName = 'io.github.roymejia2217/r-desktop-commander';
 
 test('private JDC identity is coherent without asserting npm namespace control', () => {
   assert.equal(pkg.name, packageName);
@@ -27,7 +27,7 @@ test('MCP server no longer advertises an unowned upstream npm install', () => {
   assert.equal(server.name, mcpName);
   assert.equal(server.repository.url, repository);
   assert.equal(server.repository.source, 'github');
-  assert.equal(server.title, 'JameDesktopCommander');
+  assert.equal(server.title, 'RDesktopCommander');
   assert.equal(server.version, pkg.version);
   assert.ok(!Object.hasOwn(server, 'packages') || server.packages.length === 0,
     'Private source must not advertise an unverified npm registry package');
@@ -41,6 +41,6 @@ test('production release identity remains fail-closed for private staging', asyn
   const { verifyReleaseIdentity } = await import('../scripts/verify-release-identity.mjs');
   const manifest = read('.release-please-manifest.json');
   assert.throws(() => verifyReleaseIdentity({
-    pkg, server, manifest, expectedRepository: 'roymejia2217/JameDesktopCommander',
+    pkg, server, manifest, expectedRepository: 'roymejia2217/RDesktopCommander',
   }), /E_RELEASE_IDENTITY_REGISTRY_NOT_PUBLISHABLE/);
 });

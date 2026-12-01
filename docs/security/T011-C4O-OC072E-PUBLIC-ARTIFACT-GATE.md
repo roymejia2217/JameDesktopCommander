@@ -1,7 +1,7 @@
 # T011 C4o / OC-07.2e — Public CI artifact path governance
 
 **Status:** isolated non-release guard; acceptance requires protected PR and postmerge.
-**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 **Service:** permanently deny-only (`Stopped`, `releaseEligible: false`).
 
 ## Threat boundary

@@ -4,7 +4,7 @@ import { buildWindowsUiBridgeTaskXml } from '../dist/platform/windows/ui-bridge-
 
 const base = {
   author: 'DESKTOP-TEST\\Roy',
-  executable: 'C:\\Users\\Roy\\AppData\\Local\\JameDesktopCommander\\ui-bridge\\DesktopCommander.UiBridge.exe',
+  executable: 'C:\\Users\\Roy\\AppData\\Local\\RDesktopCommander\\ui-bridge\\DesktopCommander.UiBridge.exe',
 };
 
 const xml = buildWindowsUiBridgeTaskXml(base);
@@ -25,11 +25,11 @@ assert.match(
 );
 assert.match(
   xml,
-  /<Command>C:\\Users\\Roy\\AppData\\Local\\JameDesktopCommander\\ui-bridge\\DesktopCommander\.UiBridge\.exe<\/Command>/,
+  /<Command>C:\\Users\\Roy\\AppData\\Local\\RDesktopCommander\\ui-bridge\\DesktopCommander\.UiBridge\.exe<\/Command>/,
 );
 assert.match(
   xml,
-  /<WorkingDirectory>C:\\Users\\Roy\\AppData\\Local\\JameDesktopCommander\\ui-bridge<\/WorkingDirectory>/,
+  /<WorkingDirectory>C:\\Users\\Roy\\AppData\\Local\\RDesktopCommander\\ui-bridge<\/WorkingDirectory>/,
 );
 assert.doesNotMatch(xml, /<Arguments>/);
 assert.doesNotMatch(xml, /powershell|cmd\.exe|wscript|cscript/i);

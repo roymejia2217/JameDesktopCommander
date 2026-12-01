@@ -13,7 +13,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sha = 'b'.repeat(40);
 
 const valid = (target = 'win32-x64') => ({
-  pkg: { name: '@roymejia2217/jame-desktop-commander', version: '0.2.52', private: true },
+  pkg: { name: '@roymejia2217/r-desktop-commander', version: '0.2.52', private: true },
   manifest: { schemaVersion: 1, releaseEligible: false,
     kind: 'unpublished-portable-node-candidate', target, sourceCommit: sha,
     entrypoint: 'dist/index.js',
@@ -79,7 +79,7 @@ test('installer admits only pinned platform runtime dependency addons', () => {
 });
 
 test('Windows installer stays per-user with separate launcher and no service takeover', async () => {
-  const iss = await readFile(resolve(root,'packaging/windows/JameDesktopCommander.iss'),'utf8');
+  const iss = await readFile(resolve(root,'packaging/windows/RDesktopCommander.iss'),'utf8');
   const cmd = await readFile(resolve(root,'packaging/windows/jdc.cmd'),'utf8');
   assert.match(iss, /PrivilegesRequired=lowest/);
   assert.match(iss, /DefaultDirName=\{localappdata\}/);
@@ -201,7 +201,7 @@ test('packaged lifecycle denies residual startup, environment, firewall and owne
     'JDC process remains after uninstall',
   ]) assert.ok(lifecycle.includes(contract), `Missing native Windows residual gate: ${contract}`);
   for (const contract of [
-    'sudo dpkg --purge jame-desktop-commander',
+    'sudo dpkg --purge r-desktop-commander',
     'Pre-existing Linux systemd-user configuration modified',
     'Pre-existing Linux environment configuration modified',
     'Linux application directory remains after remove',
@@ -395,14 +395,14 @@ test('real Inno exit status is disclosed as a bounded numeric code without insta
 test('Debian package uses declarative nFPM, not custom dpkg assembly', async () => {
   const config = await readFile(resolve(root,'packaging/linux/nfpm.yaml'),'utf8');
   const launch = await readFile(resolve(root,'packaging/linux/jdc'),'utf8');
-  assert.match(config, /name: jame-desktop-commander/);
+  assert.match(config, /name: r-desktop-commander/);
   assert.match(config, /version: \$\{JDC_INSTALLER_VERSION\}/);
   assert.match(config, /type: tree\s+expand: true/,
     'nFPM requires explicit environment expansion for candidate source paths');
-  assert.match(config, /dst: \/opt\/jame-desktop-commander/);
+  assert.match(config, /dst: \/opt\/r-desktop-commander/);
   assert.match(config, /dst: \/usr\/bin\/jdc/);
   assert.doesNotMatch(config, /scripts:|postinstall:|systemctl|curl .*\| *sh/);
-  assert.match(launch, /exec \/opt\/jame-desktop-commander\/runtime\/node/);
+  assert.match(launch, /exec \/opt\/r-desktop-commander\/runtime\/node/);
   assert.match(launch, /"\$@"/);
 });
 test('existing candidate workflow builds EXE and DEB without publishing release', async () => {

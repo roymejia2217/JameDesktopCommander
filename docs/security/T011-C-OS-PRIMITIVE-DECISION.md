@@ -1,7 +1,7 @@
 # T011-C native OS primitive decision and release blockers
 
 **Source audit:** protected `main` `9ba0a9a73904fd2d7d676814d18e165d2e02b851` (2026-10-20).
-**Issue:** [#139](https://github.com/roymejia2217/JameDesktopCommander/issues/139).
+**Issue:** [#139](https://github.com/roymejia2217/RDesktopCommander/issues/139).
 **Status:** Architectural decision for a **non-shipping experimental addon**. Not a filesystem confinement or release acceptance.
 **Primary sources:** `native/capability-probe/src/secure_root.rs`,
 `native/capability-probe/src/lib.rs`,

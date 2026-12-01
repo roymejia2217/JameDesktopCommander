@@ -36,7 +36,7 @@ const (
 	profileRoot  = "/etc/jdc/managed-tunnel"
 	credential   = profileRoot + "/control-plane-api-key"
 	sentinel     = profileRoot + "/inside.txt"
-	clientBinary = "/opt/jame-desktop-commander/tools/tunnel-client/tunnel-client"
+	clientBinary = "/opt/r-desktop-commander/tools/tunnel-client/tunnel-client"
 	healthSocket = "/run/" + account + "/health.sock"
 )
 
@@ -111,7 +111,7 @@ func TestManagedOfficialTunnelDeniesWithoutBroker(t *testing.T) {
 		os.Getenv("GITHUB_ACTIONS") != "true" ||
 		os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
 		os.Getenv("RUNNER_OS") != "Linux" ||
-		os.Getenv("GITHUB_REPOSITORY") != "roymejia2217/JameDesktopCommander" ||
+		os.Getenv("GITHUB_REPOSITORY") != "roymejia2217/RDesktopCommander" ||
 		os.Geteuid() == 0 {
 		t.Fatal("requires explicitly authorized disposable hosted Linux runner")
 	}
@@ -128,8 +128,8 @@ func TestManagedOfficialTunnelDeniesWithoutBroker(t *testing.T) {
 	absentAccount(t, "passwd")
 	absentAccount(t, "group")
 	root(t, "test", "-x", clientBinary)
-	root(t, "test", "-x", "/opt/jame-desktop-commander/runtime/node")
-	root(t, "test", "-f", "/opt/jame-desktop-commander/dist/index.js")
+	root(t, "test", "-x", "/opt/r-desktop-commander/runtime/node")
+	root(t, "test", "-f", "/opt/r-desktop-commander/dist/index.js")
 	if !strings.HasPrefix(must(t, clientBinary, "--version"), "0.0.19") {
 		t.Fatal("unexpected installed tunnel version")
 	}

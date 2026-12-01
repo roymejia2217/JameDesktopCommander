@@ -23,7 +23,7 @@ import (
 )
 
 const readUnit = "jdc-t011-managed-read.service"
-const readStage = "/run/jdc-t011-managed-read"
+const readStage = "/opt/jdc-t011-managed-read"
 const readHealth = "/tmp/jdc-t011-managed-read-health.sock"
 
 type fixtureProcess struct {
@@ -120,7 +120,7 @@ func makeHostedPKI(t *testing.T, base string) string {
 func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 	if os.Getenv("JDC_T011_HOSTED_MANAGED_READ") != "1" ||
 		os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
-		os.Getenv("RUNNER_OS") != "Linux" || os.Getenv("GITHUB_REPOSITORY") != "roymejia2217/JameDesktopCommander" || os.Geteuid() == 0 {
+		os.Getenv("RUNNER_OS") != "Linux" || os.Getenv("GITHUB_REPOSITORY") != "roymejia2217/RDesktopCommander" || os.Geteuid() == 0 {
 		t.Fatal("requires explicitly authorized disposable hosted Linux runner")
 	}
 	base := os.Getenv("JDC_T011_HOSTED_BASE")
@@ -149,9 +149,38 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 			cleanupRoot(t, "groupdel", account)
 		}
 	})
+	// Executable images belong on an executable, administrator-owned
+	// installation filesystem, not on the volatile /run state filesystem.
+	// Do not remount or relax the runner's security policy.
+	root(t, "test", "!", "-L", "/opt")
+	if root(t, "stat", "-c", "%u:%g:%a", "/", "/opt") != "0:0:755\n0:0:755" {
+		t.Fatal("untrusted installation ancestors")
+	}
 	createDir(t, readStage)
 	hostBinary := readStage + "/tunnel-client"
 	installFile(t, binary, hostBinary, "0555")
+	t.Logf("runtime mount: %s", must(t, "findmnt", "--noheadings", "--target", "/run", "--output", "TARGET,VFS-OPTIONS"))
+	mountOptions := must(t, "findmnt", "--noheadings", "--target", hostBinary, "--output", "VFS-OPTIONS")
+	t.Logf("official image mount options: %s", mountOptions)
+	if strings.Contains(","+mountOptions+",", ",noexec,") {
+		t.Fatal("official image filesystem forbids execution")
+	}
+	if root(t, "stat", "-c", "%u:%g:%a", readStage, hostBinary) != "0:0:755\n0:0:555" {
+		t.Fatal("untrusted installed image custody")
+	}
+	if strings.Fields(root(t, "sha256sum", binary))[0] != strings.Fields(root(t, "sha256sum", hostBinary))[0] {
+		t.Fatal("installed official image differs from verified candidate")
+	}
+	for _, user := range []string{account, "jdc-mcp-client", "nobody"} {
+		for _, path := range []string{"/opt", readStage, hostBinary} {
+			root(t, "-u", user, "--", "test", "!", "-w", path)
+		}
+	}
+	// Validate execution as the actual service principal before staging
+	// any credential or starting the confined service.
+	if !strings.HasPrefix(root(t, "-u", account, "--", hostBinary, "--version"), "0.0.19+01d67bb4da0d8359b808b4761f8db171ab682cd7") {
+		t.Fatal("official tunnel identity mismatch")
+	}
 	for _, name := range []string{"ca.pem", "host.pem"} {
 		installFile(t, pki+"/"+name, readStage+"/"+name, "0644")
 	}
@@ -161,9 +190,6 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 	}
 	key := "jdc-disposable-" + hex.EncodeToString(nonce[:])
 	installFile(t, fixtureFile(t, t.TempDir(), "key", key), readStage+"/api.key", "0600")
-	if !strings.HasPrefix(must(t, hostBinary, "--version"), "0.0.19+01d67bb4da0d8359b808b4761f8db171ab682cd7") {
-		t.Fatal("official tunnel identity mismatch")
-	}
 	// Attach the profile atomically at exec of the exact root-owned image.
 	// Private mount/credential custody is independent of this ptrace denial.
 	profiles := root(t, "cat", "/sys/kernel/security/apparmor/profiles")

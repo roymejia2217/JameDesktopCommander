@@ -40,7 +40,7 @@ const dependencies = {
   },
   nodeExecutable: () => 'C:\\Program Files\\nodejs\\node.exe',
   restartWorkerScript: () =>
-    'E:\\JameDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
+    'E:\\RDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
   installRestartSupervisorTask: async (options) => {
     calls.push({ kind: 'install-restart-supervisor', options });
     return { stdout: '', stderr: '' };
@@ -126,7 +126,7 @@ assert.deepEqual(calls.slice(0, 3), [
         author: 'DESKTOP-TEST\\Roy',
         nodeExecutable: 'C:\\Program Files\\nodejs\\node.exe',
         workerScript:
-          'E:\\JameDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
+          'E:\\RDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
         tunnelTaskName: DEFAULT_WINDOWS_TUNNEL_TASK_NAME,
       },
     },
@@ -176,7 +176,7 @@ assert.deepEqual(calls, [
         author: 'DESKTOP-TEST\\Roy',
         nodeExecutable: 'C:\\Program Files\\nodejs\\node.exe',
         workerScript:
-          'E:\\JameDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
+          'E:\\RDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
         tunnelTaskName: DEFAULT_WINDOWS_TUNNEL_TASK_NAME,
       },
     },

@@ -91,7 +91,7 @@ test('Debian UI packaging uses pinned overlay provenance, desktop launcher and u
   assert.match(nfpm, /licenses\/operator-ui/);
   assert.match(nfpm, /\/usr\/share\/applications\/jdc-tunnel-operator\.desktop/);
   assert.match(desktop, /Type=Application/);
-  assert.match(desktop, /Exec=\/opt\/jame-desktop-commander\/jdc-tunnel-operator-ui/);
+  assert.match(desktop, /Exec=\/opt\/r-desktop-commander\/jdc-tunnel-operator-ui/);
   assert.match(desktop, /Terminal=false/);
   assert.equal(parse(native, { uniqueKeys: true }).on, 'workflow_call');
   assert.match(native, /cargo \+1\.95\.0 build --release --locked/);
@@ -101,7 +101,7 @@ test('Debian UI packaging uses pinned overlay provenance, desktop launcher and u
   assert.match(wf, /UNPUBLISHED-jdc-operator-ui-linux-x64/);
   assert.match(wf, /operator-ui-bundle\.mjs verify/);
   assert.match(wf, /--check-installation/);
-  assert.match(wf, /dpkg -r jame-desktop-commander/);
+  assert.match(wf, /dpkg -r r-desktop-commander/);
   assert.doesNotMatch(wf, /gh release upload|npm publish/);
   assert.doesNotMatch(nfpm, /scripts:|postinstall:|systemctl|curl .*\| *sh/);
 });

@@ -1,17 +1,17 @@
 {
-  "name": "@roymejia2217/jame-desktop-commander",
+  "name": "@roymejia2217/r-desktop-commander",
   "version": "0.2.52",
-  "description": "JameDesktopCommander MCP runtime for local desktop automation and development.",
-  "mcpName": "io.github.roymejia2217/jame-desktop-commander",
+  "description": "RDesktopCommander MCP runtime for local desktop automation and development.",
+  "mcpName": "io.github.roymejia2217/r-desktop-commander",
   "license": "MIT",
   "private": true,
   "author": "Eduards Ruzga",
-  "homepage": "https://github.com/roymejia2217/JameDesktopCommander",
+  "homepage": "https://github.com/roymejia2217/RDesktopCommander",
   "repository": {
     "type": "git",
-    "url": "https://github.com/roymejia2217/JameDesktopCommander.git"
+    "url": "https://github.com/roymejia2217/RDesktopCommander.git"
   },
-  "bugs": "https://github.com/roymejia2217/JameDesktopCommander/issues",
+  "bugs": "https://github.com/roymejia2217/RDesktopCommander/issues",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
@@ -63,7 +63,7 @@
     "lint:commit": "commitlint --config commitlint.config.cjs",
     "audit:runtime": "npm audit --omit=dev --audit-level=high",
     "verify:push": "npm run lint:readme && npm run audit:runtime && npm run verify",
-    "lint:readme": "remark --file-path JameDesktopCommander/README.md --frail --no-stdout < README.md",
+    "lint:readme": "remark --file-path RDesktopCommander/README.md --frail --no-stdout < README.md",
     "prepack": "npm run build",
     "verify": "npm run build && node dist/npm-scripts/verify-ripgrep.js && npm run validate:tools:built && npm run test:prepare && npm run test:unit"
   },

@@ -14,7 +14,7 @@ The new independent target `jdc-authority-scm` uses
 `windows-service 0.8.1` (maintained Rust wrapper around Windows SCM),
 pinned in the exact service Cargo.lock, to:
 
-- Register the fixed service name `JameDesktopCommanderAuthority`
+- Register the fixed service name `RDesktopCommanderAuthority`
   through `StartServiceCtrlDispatcher` and a real ServiceMain callback.
 - Register the control handler and acknowledge SCM interrogation without
   pretending to support STOP or accepting operational requests.
@@ -45,7 +45,7 @@ GitHub-hosted runner environment. These values prevent accidental
 invocation but are **not unforgeable host attestation**. It uses
 Microsoft `sc.exe` only inside the disposable runner to register a
 **demand-start, own-process** service under the managed virtual account
-`NT SERVICE\JameDesktopCommanderAuthority`. No password, LocalSystem
+`NT SERVICE\RDesktopCommanderAuthority`. No password, LocalSystem
 identity, boot registration, recovery restart policy or interactive
 service installation is requested. SCM's documented restricted service
 SID type is configured through `sc.exe sidtype`.

@@ -6,7 +6,7 @@
     "ref_name": {
       "exclude": [
         "~DEFAULT_BRANCH",
-        "refs/heads/release-please--branches--main--components--JameDesktopCommander"
+        "refs/heads/release-please--branches--main--components--RDesktopCommander"
       ],
       "include": ["~ALL"]
     }

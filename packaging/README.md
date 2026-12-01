@@ -1,4 +1,4 @@
-# JameDesktopCommander installer packaging
+# RDesktopCommander installer packaging
 
 The official source of versions and GitHub tags is **Release Please**.
 Do not version installer binaries manually. The root package.json version,

@@ -2,11 +2,11 @@
 
 **Stage:** experimental local slice, pending CI, protected PR and postmerge.
 **Release:** prohibited. `releaseEligible: false`. SCM terminal Stopped,
-never Running. Tracking: [T011 OC-07 issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+never Running. Tracking: [T011 OC-07 issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 
 ## Verified baseline and deficiency
 
-The actual ephemeral Windows SCM process in [Native probe 115678062396](https://github.com/roymejia2217/JameDesktopCommander/actions/runs/38510630394/job/115678062396)
+The actual ephemeral Windows SCM process in [Native probe 115678062396](https://github.com/roymejia2217/RDesktopCommander/actions/runs/38510630394/job/115678062396)
 reported `E_SCM_PRIVILEGE_BASELINE_UNREVIEWED` (service-specific
 terminal code 3). This means its in-process kernel token had at least one
 enabled privilege not yet approved. **That categorical result does not

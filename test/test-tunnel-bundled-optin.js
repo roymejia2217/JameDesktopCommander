@@ -5,16 +5,16 @@ import { expandBundledTunnelArguments } from '../dist/platform/tunnel-bundled.js
 const baseArgs = ['install', '--profile-dir', '/data/profiles', '--profile', 'my-tunnel'];
 
 test('bundled tunnel selection is explicit and preserves old CLI options', () => {
-  assert.deepEqual(expandBundledTunnelArguments(baseArgs, 'linux', '/opt/jame-desktop-commander'), baseArgs);
-  const linux = expandBundledTunnelArguments([...baseArgs, '--bundled'], 'linux', '/opt/jame-desktop-commander');
-  assert.deepEqual(linux, [...baseArgs, '--tunnel-client-bin', '/opt/jame-desktop-commander/tools/tunnel-client/tunnel-client']);
+  assert.deepEqual(expandBundledTunnelArguments(baseArgs, 'linux', '/opt/r-desktop-commander'), baseArgs);
+  const linux = expandBundledTunnelArguments([...baseArgs, '--bundled'], 'linux', '/opt/r-desktop-commander');
+  assert.deepEqual(linux, [...baseArgs, '--tunnel-client-bin', '/opt/r-desktop-commander/tools/tunnel-client/tunnel-client']);
   const windows = expandBundledTunnelArguments(['install', '--bundled'], 'win32', 'C:\\JDC');
   assert.deepEqual(windows, ['install', '--tunnel-client-bin', 'C:\\JDC\\tools\\tunnel-client\\tunnel-client.exe']);
 });
 
 test('bundled mode is permitted for Linux doctor only as a read-only action', () => {
-  const result = expandBundledTunnelArguments(['doctor', '--bundled'], 'linux', '/opt/jame-desktop-commander');
-  assert.deepEqual(result, ['doctor', '--tunnel-client-bin', '/opt/jame-desktop-commander/tools/tunnel-client/tunnel-client']);
+  const result = expandBundledTunnelArguments(['doctor', '--bundled'], 'linux', '/opt/r-desktop-commander');
+  assert.deepEqual(result, ['doctor', '--tunnel-client-bin', '/opt/r-desktop-commander/tools/tunnel-client/tunnel-client']);
 });
 
 test('ambiguous or implicit bundled selection fails closed', () => {
@@ -25,7 +25,7 @@ test('ambiguous or implicit bundled selection fails closed', () => {
     ['install', '--bundled', '--tunnel-client-bin', '/tmp/untrusted'],
   ];
   for (const args of invalid) {
-    assert.throws(() => expandBundledTunnelArguments(args, 'linux', '/opt/jame-desktop-commander'), /bundled|conflict/i);
+    assert.throws(() => expandBundledTunnelArguments(args, 'linux', '/opt/r-desktop-commander'), /bundled|conflict/i);
   }
   assert.throws(() => expandBundledTunnelArguments(['doctor', '--bundled'], 'win32', 'C:\\JDC'), /bundled/i);
   assert.throws(() => expandBundledTunnelArguments(['install', '--bundled'], 'darwin', '/tmp/app'), /Unsupported/i);

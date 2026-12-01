@@ -7,7 +7,7 @@ The real Windows host, installed JDC tunnel and runtime are untouched.
 ## Threat and boundary
 
 C4m established a genuine Windows service entry operating with its
-`NT SERVICE\\JameDesktopCommanderAuthority` virtual identity and an
+`NT SERVICE\\RDesktopCommanderAuthority` virtual identity and an
 SCM restricted SID. That did not yet assert the *service object's own*
 DACL. NTFS file permissions and token identity checks cannot prevent
 an ordinary client from starting, stopping, reconfiguring or deleting

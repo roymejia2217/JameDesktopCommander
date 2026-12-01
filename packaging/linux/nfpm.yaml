@@ -1,17 +1,17 @@
 # yaml-language-server: $schema=https://nfpm.goreleaser.com/schema.json
 # Release Please owns the version: CI exports JDC_INSTALLER_VERSION from package.json.
 # The candidate source must pass validate-installer-input.mjs before packaging.
-name: jame-desktop-commander
+name: r-desktop-commander
 arch: amd64
 platform: linux
 version: ${JDC_INSTALLER_VERSION}
 release: 1
 section: utils
 priority: optional
-maintainer: JameDesktopCommander maintainers <noreply@github.com>
-description: JameDesktopCommander MCP runtime, without privileged native broker
-vendor: JameDesktopCommander
-homepage: https://github.com/roymejia2217/JameDesktopCommander
+maintainer: RDesktopCommander maintainers <noreply@github.com>
+description: RDesktopCommander MCP runtime, without privileged native broker
+vendor: RDesktopCommander
+homepage: https://github.com/roymejia2217/RDesktopCommander
 license: MIT
 depends:
   - libc6 (>= 2.39)
@@ -19,7 +19,7 @@ depends:
   - libgcc-s1
 contents:
   - src: ${JDC_INSTALLER_SOURCE}/
-    dst: /opt/jame-desktop-commander
+    dst: /opt/r-desktop-commander
     type: tree
     expand: true
   - src: ./packaging/linux/jdc
@@ -27,19 +27,19 @@ contents:
     file_info:
       mode: 0755
   - src: ${JDC_TUNNEL_CLIENT_SOURCE}/
-    dst: /opt/jame-desktop-commander/tools/tunnel-client
+    dst: /opt/r-desktop-commander/tools/tunnel-client
     type: tree
     expand: true
   - src: ${JDC_OPERATOR_UI_SOURCE}/jdc-tunnel-operator-ui
-    dst: /opt/jame-desktop-commander/jdc-tunnel-operator-ui
+    dst: /opt/r-desktop-commander/jdc-tunnel-operator-ui
     expand: true
     file_info:
       mode: 0755
   - src: ${JDC_OPERATOR_UI_SOURCE}/operator-ui-manifest.json
-    dst: /opt/jame-desktop-commander/operator-ui-manifest.json
+    dst: /opt/r-desktop-commander/operator-ui-manifest.json
     expand: true
   - src: ${JDC_OPERATOR_UI_SOURCE}/licenses/operator-ui/
-    dst: /opt/jame-desktop-commander/licenses/operator-ui
+    dst: /opt/r-desktop-commander/licenses/operator-ui
     type: tree
     expand: true
   - src: ./packaging/linux/jdc-tunnel-operator.desktop

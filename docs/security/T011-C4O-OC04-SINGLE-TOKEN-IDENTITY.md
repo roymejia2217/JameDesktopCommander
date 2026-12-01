@@ -19,7 +19,7 @@ against that handle before requesting TokenType, TokenGroups,
 TokenRestrictedSids, TokenIntegrityLevel and TokenPrivileges.
 
 The expected service virtual-account SID remains independently
-resolved from the constant `NT SERVICE\\JameDesktopCommanderAuthority`.
+resolved from the constant `NT SERVICE\\RDesktopCommanderAuthority`.
 Any user SID pointer outside the bounded `GetTokenInformation` response,
 a truncated SID header/subauthority array or failed lookup is
 `TokenUnverifiable`. A structurally valid but mismatched user SID

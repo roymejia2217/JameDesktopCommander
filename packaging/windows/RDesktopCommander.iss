@@ -21,25 +21,25 @@
 [Setup]
 #ifdef JDC_PROTECTED_INSTALL
 AppId={{B3A49286-DB7B-4BD1-B84D-9DC922260810}
-AppName=JameDesktopCommander Managed Candidate
+AppName=RDesktopCommander Managed Candidate
 #else
 AppId={{C812A487-AF99-4640-9F77-31DD4A9A7F12}
-AppName=JameDesktopCommander
+AppName=RDesktopCommander
 #endif
 AppVersion={#CandidateVersion}
-AppPublisher=JameDesktopCommander
-AppPublisherURL=https://github.com/roymejia2217/JameDesktopCommander
+AppPublisher=RDesktopCommander
+AppPublisherURL=https://github.com/roymejia2217/RDesktopCommander
 #ifdef JDC_PROTECTED_INSTALL
 ; Experimental clean-room custody candidate; never migrates the per-user app.
-DefaultDirName={autopf}\JameDesktopCommander Managed Candidate
-DefaultGroupName=JameDesktopCommander Managed Candidate
+DefaultDirName={autopf}\RDesktopCommander Managed Candidate
+DefaultGroupName=RDesktopCommander Managed Candidate
 PrivilegesRequired=admin
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableDirPage=yes
 UsePreviousAppDir=no
 #else
-DefaultDirName={localappdata}\Programs\JameDesktopCommander
-DefaultGroupName=JameDesktopCommander
+DefaultDirName={localappdata}\Programs\RDesktopCommander
+DefaultGroupName=RDesktopCommander
 PrivilegesRequired=lowest
 #endif
 ArchitecturesAllowed=x64compatible
@@ -54,9 +54,9 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
 #ifdef JDC_PROTECTED_INSTALL
-UninstallDisplayName=JameDesktopCommander Managed Candidate
+UninstallDisplayName=RDesktopCommander Managed Candidate
 #else
-UninstallDisplayName=JameDesktopCommander
+UninstallDisplayName=RDesktopCommander
 #endif
 LicenseFile={#InputDir}\LICENSE
 
@@ -70,10 +70,10 @@ Source: "{#OperatorUiDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignorev
 
 [Icons]
 #ifdef JDC_PROTECTED_INSTALL
-Name: "{commonprograms}\JameDesktopCommander Managed Candidate - Tunnel Operator"; Filename: "{app}\jdc-tunnel-operator-ui.exe"; WorkingDir: "{app}"
+Name: "{commonprograms}\RDesktopCommander Managed Candidate - Tunnel Operator"; Filename: "{app}\jdc-tunnel-operator-ui.exe"; WorkingDir: "{app}"
 #else
-Name: "{userprograms}\JameDesktopCommander (MCP console)"; Filename: "{app}\jdc.cmd"; WorkingDir: "{app}"
-Name: "{userprograms}\JameDesktopCommander - Tunnel Operator"; Filename: "{app}\jdc-tunnel-operator-ui.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\RDesktopCommander (MCP console)"; Filename: "{app}\jdc.cmd"; WorkingDir: "{app}"
+Name: "{userprograms}\RDesktopCommander - Tunnel Operator"; Filename: "{app}\jdc-tunnel-operator-ui.exe"; WorkingDir: "{app}"
 #endif
 
 #ifdef JDC_PROTECTED_INSTALL
@@ -89,7 +89,7 @@ begin
   Result := 'E_PROTECTED_INSTALL_TARGET_UNVERIFIED';
   if not IsAdminInstallMode then exit;
   if CompareText(ExpandConstant('{app}'),
-    ExpandConstant('{autopf}\JameDesktopCommander Managed Candidate')) <> 0 then exit;
+    ExpandConstant('{autopf}\RDesktopCommander Managed Candidate')) <> 0 then exit;
   ParentAttributes := GetFileAttributesW(ExpandConstant('{autopf}'));
   if (ParentAttributes = $FFFFFFFF) or
      ((ParentAttributes and $10) = 0) or

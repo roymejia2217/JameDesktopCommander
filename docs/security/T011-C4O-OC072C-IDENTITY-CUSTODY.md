@@ -2,7 +2,7 @@
 
 **Stage:** experimental, pending protected PR/CI and postmerge.
 **Release:** `releaseEligible: false`, SCM terminal `Stopped`, no authorization.
-**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 
 ## Defect and scope
 
@@ -18,7 +18,7 @@ identity authority or SCM exit policy:
 - `token_user_matches_service` queries `TokenUser` using the already
   opened process-token handle and checks the full SID is within the native
   query allocation before `EqualSid` compares it against the resolved
-  `NT SERVICE\\JameDesktopCommanderAuthority` SID.
+  `NT SERVICE\\RDesktopCommanderAuthority` SID.
 - Only when the kernel-provided SID **matches** does the function copy its
   validated bytes into a private, owned `Vec<u8>`. An identity mismatch
   remains `TokenFinding::IdentityMismatch` (SCM code 2); missing or

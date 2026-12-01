@@ -1,7 +1,7 @@
 # T011 C4o / OC-07.2g — Confidential SCM receipt protocol: design gate
 
 **Decision:** PROPOSED, NOT APPROVED. Design-only; no executable collector.
-**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 **Boundary:** Windows SCM remains terminal `Stopped`, deny-only, `releaseEligible: false`.
 
 ## Purpose and authority
@@ -21,7 +21,7 @@ it does **not** authorize any exporter or evidence release.
 ## Trust boundaries and residual threats
 
 1. **Origin:** an ephemeral, genuine SCM-launched
-   `JameDesktopCommanderAuthority` instance executing a reviewed binary
+   `RDesktopCommanderAuthority` instance executing a reviewed binary
    under its actual Windows virtual service SID. The runner user token,
    supplied SID string, environment variable or CLI invocation does
    not establish the SCM identity.

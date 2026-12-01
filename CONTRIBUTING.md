@@ -1,6 +1,6 @@
 # Contributing
 
-JameDesktopCommander treats commit, pull-request, and release metadata as part of the
+RDesktopCommander treats commit, pull-request, and release metadata as part of the
 engineering record. Repository policy is enforced by standard upstream tooling and GitHub
 rulesets, not by informal text instructions.
 

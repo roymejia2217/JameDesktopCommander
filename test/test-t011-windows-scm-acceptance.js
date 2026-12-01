@@ -29,7 +29,7 @@ test('SCM acceptance guards ephemeral host and verifies service-specific denial 
   const script=fs.readFileSync(path.join(repo,'test/security/t011-windows-scm-acceptance.ps1'),'utf8');
   for(const marker of [
     'GITHUB_ACTIONS','RUNNER_ENVIRONMENT','RUNNER_OS','sc.exe','NT SERVICE',
-    'JameDesktopCommanderAuthority','sidtype','ServiceControllerStatus]::Stopped',
+    'RDesktopCommanderAuthority','sidtype','ServiceControllerStatus]::Stopped',
     'ServiceSpecificExitCode','Get-CimInstance','try {','finally {','Get-FileHash',
     'E_SCM_WRONG_DENIAL_REASON','Remove-Item',
   ]) assert.ok(script.includes(marker),`Missing real SCM acceptance guard ${marker}`);

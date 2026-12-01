@@ -12,7 +12,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
-    $env:GITHUB_REPOSITORY -cne 'roymejia2217/JameDesktopCommander') {
+    $env:GITHUB_REPOSITORY -cne 'roymejia2217/RDesktopCommander') {
   throw 'E_INSTALLER_EPHEMERAL_WINDOWS_RUNNER_REQUIRED'
 }
 if ($SourceCommit -notmatch '^[0-9a-f]{40}$' -or $Version -notmatch '^\d+\.\d+\.\d+$' -or
@@ -206,10 +206,10 @@ try {
   # Separate clean-room administrative candidate, never a migration or a
   # privileged launch of the per-user installation. Reuse the isolated user.
   $protectedRoot = Join-Path ([Environment]::GetFolderPath(
-    [Environment+SpecialFolder]::ProgramFiles)) 'JameDesktopCommander Managed Candidate'
+    [Environment+SpecialFolder]::ProgramFiles)) 'RDesktopCommander Managed Candidate'
   $protectedKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B3A49286-DB7B-4BD1-B84D-9DC922260810}_is1'
   $protectedShortcut = Join-Path ([Environment]::GetFolderPath(
-    [Environment+SpecialFolder]::CommonPrograms)) 'JameDesktopCommander Managed Candidate - Tunnel Operator.lnk'
+    [Environment+SpecialFolder]::CommonPrograms)) 'RDesktopCommander Managed Candidate - Tunnel Operator.lnk'
   foreach ($path in @($protectedRoot, $protectedKey, $protectedShortcut)) {
     if (Test-Path -LiteralPath $path) { throw 'E_PROTECTED_INSTALL_PREEXISTING_RESOURCE' }
   }
@@ -248,7 +248,7 @@ try {
       throw 'E_PROTECTED_INSTALL_REGISTRATION_MISSING'
     }
     $registration = Get-ItemProperty -LiteralPath $protectedKey
-    if ($registration.DisplayName -cne 'JameDesktopCommander Managed Candidate' -or
+    if ($registration.DisplayName -cne 'RDesktopCommander Managed Candidate' -or
         $registration.DisplayVersion -cne $Version -or
         [IO.Path]::GetFullPath($registration.InstallLocation).TrimEnd('\') -ine $protectedRoot) {
       throw 'E_PROTECTED_INSTALL_REGISTRATION_MISMATCH'

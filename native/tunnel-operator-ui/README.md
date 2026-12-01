@@ -91,7 +91,7 @@ UI Automation evidence, with test process/task cleanup and no driver changes.
 After explicitly selecting Direct3D 12 and using the Windows GUI subsystem,
 the development binary started in the real interactive console session 2.
 Windows UI Automation confirmed a foreground window titled
-`JameDesktopCommander - Tunnel Operator` and the actual app controls:
+`RDesktopCommander - Tunnel Operator` and the actual app controls:
 Overview, Diagnostics, enabled Refresh, and **disabled** Credentials
 and Service. The application rendered the backend's real
 `UNVERIFIED / MCP_TOOLS_LIST_UNVERIFIED` verdict and distinct local/MCP/
@@ -149,7 +149,7 @@ accessibility acceptance remain separate release blockers.
 A separate pinned Rust 1.95 CI build stages the Linux ELF64 AMD64 operator
 interface with the same fixed license notices and a closed, SHA-256-inventoried
 `linux-x64` source overlay. The nFPM .deb includes the binary at
-`/opt/jame-desktop-commander/jdc-tunnel-operator-ui`, a system-menu desktop
+`/opt/r-desktop-commander/jdc-tunnel-operator-ui`, a system-menu desktop
 entry, and the exact inventory and font/hash licenses. The native GUI reuses
 the already installed, version-pinned Node backend and reads `tunnel overview`
 without executing local service changes. The .deb install/remove acceptance

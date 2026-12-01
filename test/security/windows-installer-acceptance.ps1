@@ -107,7 +107,7 @@ if ($ProtectedInstallRoot) {
   # has already been bound to a real, separate non-administrator token.
   $script:AcceptancePhase = 'E_INSTALLER_ACCEPTANCE_PHASE_INSTALLED_ASSERTIONS'
   $expectedRoot = Join-Path ([Environment]::GetFolderPath(
-    [Environment+SpecialFolder]::ProgramFiles)) 'JameDesktopCommander Managed Candidate'
+    [Environment+SpecialFolder]::ProgramFiles)) 'RDesktopCommander Managed Candidate'
   if ($ProtectedInstallRoot -ine $expectedRoot -or
       !(Test-Path -LiteralPath $expectedRoot -PathType Container)) {
     throw 'E_PROTECTED_INSTALL_ROOT_INVALID'
@@ -399,8 +399,8 @@ public static class JdcInstallerAccessProbe {
 $setup = $InstallerPath
 $target = Join-Path $env:LOCALAPPDATA 'JDC-isolated-installer-acceptance'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{C812A487-AF99-4640-9F77-31DD4A9A7F12}_is1'
-$launcher = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\JameDesktopCommander (MCP console).lnk'
-$operatorShortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\JameDesktopCommander - Tunnel Operator.lnk'
+$launcher = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\RDesktopCommander (MCP console).lnk'
+$operatorShortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\RDesktopCommander - Tunnel Operator.lnk'
 # Installation must not add autoruns, environment entries or firewall exceptions.
 # Observe complete native registry/firewall state, but never print their values.
 $script:AcceptancePhase = 'E_INSTALLER_ACCEPTANCE_PHASE_BASELINE'
@@ -476,10 +476,10 @@ function Assert-HostPackageBoundary {
   }
 }
 $script:AcceptancePhase = 'E_INSTALLER_ACCEPTANCE_PHASE_BASELINE_TASKS'
-$taskNamesBefore = @(Get-ScheduledTask | Where-Object { $_.TaskName -match 'JameDesktop|Desktop Commander' } |
+$taskNamesBefore = @(Get-ScheduledTask | Where-Object { $_.TaskName -match 'RDesktop|Desktop Commander' } |
   Sort-Object TaskName | ForEach-Object { $_.TaskName + '|' + $_.Actions[0].Execute })
 $script:AcceptancePhase = 'E_INSTALLER_ACCEPTANCE_PHASE_BASELINE_SERVICES'
-$servicesBefore = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'JameDesktop|DesktopCommander|JDC' } |
+$servicesBefore = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'RDesktop|DesktopCommander|JDC' } |
   Sort-Object Name | ForEach-Object { $_.Name + '|' + $_.PathName })
 $script:AcceptancePhase = 'E_INSTALLER_ACCEPTANCE_PHASE_BASELINE_SENTINEL'
 $profileSentinel = Join-Path $env:LOCALAPPDATA 'OpenAI\tunnel-client\profiles\jdc-ci-uninstall-sentinel.txt'
@@ -503,7 +503,7 @@ Assert-InnoInstallerExitCode -ExitCode $result.ExitCode
 $script:AcceptancePhase = 'E_INSTALLER_ACCEPTANCE_PHASE_INSTALLED_ASSERTIONS'
 if (!(Test-Path $uninstallKey)) { throw 'Installed JDC uninstall registration missing' }
 $registered = Get-ItemProperty $uninstallKey
-if ($registered.DisplayName -ne 'JameDesktopCommander' -or $registered.DisplayVersion -ne $version) {
+if ($registered.DisplayName -ne 'RDesktopCommander' -or $registered.DisplayVersion -ne $version) {
   throw 'Windows uninstall registration identity/version mismatch'
 }
 if ([IO.Path]::GetFullPath($registered.InstallLocation).TrimEnd('\') -ine [IO.Path]::GetFullPath($target).TrimEnd('\')) {
@@ -512,12 +512,12 @@ if ([IO.Path]::GetFullPath($registered.InstallLocation).TrimEnd('\') -ine [IO.Pa
 if (!(Test-Path $launcher) -or !(Test-Path $operatorShortcut)) {
   throw 'Installed Windows launcher shortcuts missing'
 }
-$tasksAfterInstall = @(Get-ScheduledTask | Where-Object { $_.TaskName -match 'JameDesktop|Desktop Commander' } |
+$tasksAfterInstall = @(Get-ScheduledTask | Where-Object { $_.TaskName -match 'RDesktop|Desktop Commander' } |
   Sort-Object TaskName | ForEach-Object { $_.TaskName + '|' + $_.Actions[0].Execute })
 if (($tasksAfterInstall -join '|') -ne ($taskNamesBefore -join '|')) {
   throw 'Unexpected JDC Scheduled Task added by installer'
 }
-$servicesAfterInstall = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'JameDesktop|DesktopCommander|JDC' } |
+$servicesAfterInstall = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'RDesktop|DesktopCommander|JDC' } |
   Sort-Object Name | ForEach-Object { $_.Name + '|' + $_.PathName })
 if (($servicesAfterInstall -join '|') -ne ($servicesBefore -join '|')) {
   throw 'Unexpected JDC service added by per-user installer'
@@ -556,12 +556,12 @@ if (Test-Path $runtime) { throw 'Installed Node runtime remains after uninstall'
 if (Test-Path $tunnel) { throw 'Bundled tunnel client remains after uninstall' }
 if (Test-Path (Join-Path $target 'dist/index.js')) { throw 'MCP entrypoint remains after uninstall' }
 if (Test-Path -LiteralPath $target) { throw 'Installer directory remains after uninstall' }
-$tasksAfterUninstall = @(Get-ScheduledTask | Where-Object { $_.TaskName -match 'JameDesktop|Desktop Commander' } |
+$tasksAfterUninstall = @(Get-ScheduledTask | Where-Object { $_.TaskName -match 'RDesktop|Desktop Commander' } |
   Sort-Object TaskName | ForEach-Object { $_.TaskName + '|' + $_.Actions[0].Execute })
 if (($tasksAfterUninstall -join '|') -ne ($taskNamesBefore -join '|')) {
   throw 'Pre-existing JDC Scheduled Task modified by uninstaller'
 }
-$servicesAfterUninstall = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'JameDesktop|DesktopCommander|JDC' } |
+$servicesAfterUninstall = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'RDesktop|DesktopCommander|JDC' } |
   Sort-Object Name | ForEach-Object { $_.Name + '|' + $_.PathName })
 if (($servicesAfterUninstall -join '|') -ne ($servicesBefore -join '|')) {
   throw 'Pre-existing JDC Windows service modified by uninstaller'

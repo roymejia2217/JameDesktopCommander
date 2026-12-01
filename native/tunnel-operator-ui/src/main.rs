@@ -330,7 +330,7 @@ fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_title("JameDesktopCommander - Tunnel Operator")
+            .with_title("RDesktopCommander - Tunnel Operator")
             .with_inner_size([930.0, 640.0])
             .with_min_inner_size([650.0, 460.0]),
         ..Default::default()

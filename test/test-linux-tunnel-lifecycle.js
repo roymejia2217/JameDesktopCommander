@@ -313,7 +313,7 @@ test('Linux systemd user lifecycle and actual health are fail-closed and preserv
       '--profile-dir', profiles, '--profile', 'jdc',
     ], deps);
     const saved = await readFile(file, 'utf8');
-    assert.match(saved, /Managed by JameDesktopCommander/);
+    assert.match(saved, /Managed by RDesktopCommander/);
     assert.equal((await stat(file)).mode & 0o077, 0, 'Unit must not be group/world readable');
     await assert.rejects(runLinuxTunnelCommand([
       'install', '--tunnel-client-bin', client,

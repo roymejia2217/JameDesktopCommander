@@ -45,7 +45,7 @@ fixtures on the disposable runner.
 ## Explicit production blockers
 
 - These are ordinary Windows local user SIDs, NOT the actual Windows
-  SCM virtual service account NT SERVICE\\JameDesktopCommanderAuthority.
+  SCM virtual service account NT SERVICE\\RDesktopCommanderAuthority.
   The fixture is provisioned by the runner administrator. A production
   service identity and protected ACL-managed installation remain missing.
 - Administrators and SYSTEM retain full control. No root/administrator,

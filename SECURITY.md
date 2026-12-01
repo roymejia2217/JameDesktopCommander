@@ -62,7 +62,7 @@ Desktop Commander is free, open-source software released under the MIT License. 
 
 ## Reporting a Vulnerability
 
-JameDesktopCommander accepts coordinated disclosure of suspected security
+RDesktopCommander accepts coordinated disclosure of suspected security
 vulnerabilities. **Do not publish exploit instructions, proof-of-concept code,
 credentials, tokens, private host details, or sensitive files in a public issue,
 pull request, discussion, CI log, or artifact.**
@@ -72,12 +72,12 @@ pull request, discussion, CI log, or artifact.**
    Repository settings control whether this option is available; this document
    does not claim that it is currently enabled.
 2. If that private reporting option is unavailable, open a
-   [JDC issue](https://github.com/roymejia2217/JameDesktopCommander/issues/new) containing
+   [JDC issue](https://github.com/roymejia2217/RDesktopCommander/issues/new) containing
    **only a non-sensitive request** to establish a private disclosure channel.
    Do not attach the exploit or include enough technical detail to reproduce it.
    Share sensitive details only after an appropriate private channel is agreed.
 3. For ordinary, non-security defects, use the
-   [JDC issue tracker](https://github.com/roymejia2217/JameDesktopCommander/issues) with sanitized
+   [JDC issue tracker](https://github.com/roymejia2217/RDesktopCommander/issues) with sanitized
    reproduction steps and diagnostic information.
 
 Maintainers should assess the report, coordinate a mitigation and appropriate
@@ -91,7 +91,7 @@ security-disclosure channels for this JDC fork.
 
 ## Contact
 
-- **JDC public issue tracker (non-sensitive reports only):** https://github.com/roymejia2217/JameDesktopCommander/issues
+- **JDC public issue tracker (non-sensitive reports only):** https://github.com/roymejia2217/RDesktopCommander/issues
 - **Private reporting (when enabled):** JDC repository → Security → Advisories → Report a vulnerability
 
 ---

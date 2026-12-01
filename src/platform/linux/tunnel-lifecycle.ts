@@ -17,8 +17,8 @@ import {
   projectLinuxOperatorOverview, type LinuxTunnelOperatorOverviewV1,
 } from './tunnel-operator-overview.js';
 
-export const LINUX_TUNNEL_UNIT = 'jame-desktop-commander-tunnel.service';
-const marker = '# Managed by JameDesktopCommander Linux tunnel lifecycle v1';
+export const LINUX_TUNNEL_UNIT = 'r-desktop-commander-tunnel.service';
+const marker = '# Managed by RDesktopCommander Linux tunnel lifecycle v1';
 const namePattern = /^[A-Za-z0-9._-]+$/;
 const unitExec = /^ExecStart="([^"]+)" run --profile-dir "([^"]+)" --profile "([A-Za-z0-9._-]+)"$/m;
 
@@ -134,7 +134,7 @@ export function buildLinuxTunnelUnit(executable: string, profileDir: string, pro
   const directory = safePath(profileDir);
   if (!namePattern.test(profile)) throw new Error('Invalid Linux tunnel profile name.');
   return [
-    marker, '[Unit]', 'Description=JameDesktopCommander authenticated user tunnel',
+    marker, '[Unit]', 'Description=RDesktopCommander authenticated user tunnel',
     'After=network-online.target', 'Wants=network-online.target', '',
     '[Service]', 'Type=exec',
     'ExecStart="' + bin + '" run --profile-dir "' + directory + '" --profile "' + profile + '"',

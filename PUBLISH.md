@@ -1,6 +1,6 @@
 # Release Guide
 
-JameDesktopCommander uses Release Please for version proposals, tags, and GitHub Releases.
+RDesktopCommander uses Release Please for version proposals, tags, and GitHub Releases.
 Manual version bumps, direct pushes to `main`, and hand-created release tags are not supported.
 
 ## Release flow
@@ -12,7 +12,7 @@ Manual version bumps, direct pushes to `main`, and hand-created release tags are
    other change.
 4. Merge the release pull request with squash merge.
 5. Release Please creates the immutable `vX.Y.Z` tag and GitHub Release.
-6. Package, MCP Registry, and MCPB publication remain disabled until JameDesktopCommander owns
+6. Package, MCP Registry, and MCPB publication remain disabled until RDesktopCommander owns
    dedicated publication namespaces and the bundle metadata is rebranded away from upstream.
    Legacy MCPB packaging scripts are intentionally absent while publication is disabled; restore a
    maintained packaging path only after namespace ownership and supply-chain review are complete.
@@ -42,7 +42,7 @@ Contents write, Pull requests write, and Issues write.
 
 ## Publication namespaces
 
-The fork currently inherits upstream package and MCP bundle metadata. Until JameDesktopCommander
+The fork currently inherits upstream package and MCP bundle metadata. Until RDesktopCommander
 owns its final npm, MCP Registry, and MCPB identities, the automated release pipeline creates only
 the governed GitHub tag and GitHub Release. `package.json` is deliberately marked `private` as an
 additional publication guard.

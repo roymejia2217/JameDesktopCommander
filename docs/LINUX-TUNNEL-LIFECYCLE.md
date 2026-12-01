@@ -15,7 +15,7 @@ creating a JDC unit. Install invokes
 filesystem mutation. No profile secrets or tokens are copied into the unit.
 
 The service unit is stored at
-`~/.config/systemd/user/jame-desktop-commander-tunnel.service` and created
+`~/.config/systemd/user/r-desktop-commander-tunnel.service` and created
 exclusively with mode 0600. Existing units are never overwritten; no
 `--force` or auto-repair mode exists in this first slice. Its parent
 configuration directories must be ordinary directories owned by the

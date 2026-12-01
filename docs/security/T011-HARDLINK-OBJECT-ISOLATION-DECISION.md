@@ -6,14 +6,14 @@ routing, SCM privileges, restricted-mode writes, or a public distribution.
 
 **Evidence anchor:** protected `main` `9ba0a9a73904fd2d7d676814d18e165d2e02b851`;
 nonshipping native experiment in draft PR
-[#147](https://github.com/roymejia2217/JameDesktopCommander/pull/147), HEAD
+[#147](https://github.com/roymejia2217/RDesktopCommander/pull/147), HEAD
 `52a872d63ac3185fcf516cf8a6f5a51cd4bc9c0c`.
-Issue [#148](https://github.com/roymejia2217/JameDesktopCommander/issues/148);
-prerequisites [#124](https://github.com/roymejia2217/JameDesktopCommander/issues/124),
-[#139](https://github.com/roymejia2217/JameDesktopCommander/issues/139), and
-[#80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+Issue [#148](https://github.com/roymejia2217/RDesktopCommander/issues/148);
+prerequisites [#124](https://github.com/roymejia2217/RDesktopCommander/issues/124),
+[#139](https://github.com/roymejia2217/RDesktopCommander/issues/139), and
+[#80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 Complementary callgraph in
-[T011-C handler decision (draft #153)](https://github.com/roymejia2217/JameDesktopCommander/pull/153)
+[T011-C handler decision (draft #153)](https://github.com/roymejia2217/RDesktopCommander/pull/153)
 (the referenced document is not yet on protected `main`).
 
 ## 1. Required security claim: decide what is authorized
@@ -73,10 +73,10 @@ outside sentinel bytes even when the main operation fails.
 
 Recorded evidence in issue #148:
 - Native T011 workflow
-  [39543479981](https://github.com/roymejia2217/JameDesktopCommander/actions/runs/39543479981):
+  [39543479981](https://github.com/roymejia2217/RDesktopCommander/actions/runs/39543479981):
   Windows x64 **FAIL**, Linux x64 **FAIL**.
 - Unpublished portable workflow
-  [39543479984](https://github.com/roymejia2217/JameDesktopCommander/actions/runs/39543479984):
+  [39543479984](https://github.com/roymejia2217/RDesktopCommander/actions/runs/39543479984):
   Windows x64 **FAIL**, Linux x64 **FAIL**.
 - In the nine-test native suite, five passed and the four hard-link cases
   failed. Outside bytes were actually modified on rewrite, append, and

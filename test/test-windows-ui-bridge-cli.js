@@ -7,7 +7,7 @@ import {
 } from '../dist/npm-scripts/ui-bridge.js';
 
 const bridgeExe =
-  'C:\\Users\\Roy\\AppData\\Local\\JameDesktopCommander\\ui-bridge\\DesktopCommander.UiBridge.exe';
+  'C:\\Users\\Roy\\AppData\\Local\\RDesktopCommander\\ui-bridge\\DesktopCommander.UiBridge.exe';
 
 const calls = [];
 const dependencies = {

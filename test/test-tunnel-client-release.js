@@ -43,7 +43,7 @@ test('official tunnel verifier fails closed on unsupported target or wrong relea
 test('Windows and Debian installer candidates include the verified official client', async () => {
   const { readFile } = await import('node:fs/promises');
   const root = new URL('../', import.meta.url);
-  const windows = await readFile(new URL('packaging/windows/JameDesktopCommander.iss', root), 'utf8');
+  const windows = await readFile(new URL('packaging/windows/RDesktopCommander.iss', root), 'utf8');
   const linux = await readFile(new URL('packaging/linux/nfpm.yaml', root), 'utf8');
   const workflow = await readFile(new URL('.github/workflows/distribution-candidate.yml', root), 'utf8');
   assert.match(windows, /JDC_TUNNEL_CLIENT_SOURCE/);

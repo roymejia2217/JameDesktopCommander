@@ -46,9 +46,9 @@ test('MCP draft-07 clients reject invalid security-relevant constraints', () => 
   assert.equal(probe({ challenge: 'a'.repeat(32), override: true }), false);
 
   const task = ajv.compile(toMcpInputSchema(toolArgSchemas.opencode_task));
-  assert.equal(task({ action: 'run', project: 'jamefirewall', prompt: 'Inspect' }), true);
-  assert.equal(task({ action: 'run', project: 'jamefirewall', prompt: 'Inspect', extra: true }), false);
-  assert.equal(task({ action: 'run', project: 'jamefirewall', prompt: 'Inspect', timeout_ms: 1800001 }), false);
+  assert.equal(task({ action: 'run', project: 'example-firewall', prompt: 'Inspect' }), true);
+  assert.equal(task({ action: 'run', project: 'example-firewall', prompt: 'Inspect', extra: true }), false);
+  assert.equal(task({ action: 'run', project: 'example-firewall', prompt: 'Inspect', timeout_ms: 1800001 }), false);
 });
 
 test('UI telemetry values remain the original scalar-only union in strict Ajv', () => {

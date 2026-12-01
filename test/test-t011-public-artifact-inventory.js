@@ -321,5 +321,5 @@ mustReject('reject Linux GUI downloaded under unapproved artifact name', docs =>
 });
 mustReject('reject Linux candidate that skips installed hash verification', docs => {
   acceptance(docs).steps.find(s => s.name === 'Verify Debian install and remove')
-    .run = 'sudo dpkg -i candidate.deb && sudo dpkg -r jame-desktop-commander';
+    .run = 'sudo dpkg -i candidate.deb && sudo dpkg -r r-desktop-commander';
 });

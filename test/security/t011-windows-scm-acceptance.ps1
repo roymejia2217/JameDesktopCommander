@@ -31,7 +31,7 @@ function Assert-ScmStorageVolume {
     }
 }
 if ($storageOnly) { Assert-ScmStorageVolume }
-$serviceName = 'JameDesktopCommanderAuthority'
+$serviceName = 'RDesktopCommanderAuthority'
 $virtualAccount = "NT SERVICE\$serviceName"
 $sc = (Get-Command sc.exe -ErrorAction Stop).Source
 $stage = Join-Path $env:ProgramData ('JDC-T011-SCM-' + [guid]::NewGuid().ToString('N'))
@@ -42,7 +42,7 @@ $clientBuilt = Join-Path (Get-Location).Path 'native/authority-service/target/de
 $proofBinary = Join-Path $stage 'jdc-authority-scm-issued-proof.exe'
 $clientBinary = Join-Path $stage 'jdc-authority-scm-issued-client.exe'
 $created = $false
-$issuerName = 'JameDesktopCommanderIssuer'
+$issuerName = 'RDesktopCommanderIssuer'
 $issuerAccount = "NT SERVICE\$issuerName"
 $issuerCreated = $false
 if (Get-Service -Name $issuerName -ErrorAction SilentlyContinue) {

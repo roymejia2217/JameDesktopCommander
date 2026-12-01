@@ -118,7 +118,7 @@ try {
   const response = await handleOpenCodeTask(
     {
       action: 'run',
-      project: 'jamefirewall',
+      project: 'example-firewall',
       prompt: 'implement safely',
       timeout_ms: 5000,
     },
@@ -142,7 +142,7 @@ try {
   const pending = handleOpenCodeTask(
     {
       action: 'run',
-      project: 'jamefirewall',
+      project: 'example-firewall',
       prompt: 'cancel safely',
       timeout_ms: 5000,
     },

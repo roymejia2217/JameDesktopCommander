@@ -13,7 +13,7 @@ mod scm {
         service_dispatcher,
     };
 
-    const NAME: &str = "JameDesktopCommanderAuthority";
+    const NAME: &str = "RDesktopCommanderAuthority";
     // Explicit independent failure codes; no state ever reaches RUNNING.
     // Status codes are assigned solely by the reviewed deny-only policy.
     // No SCM state ever transitions to RUNNING.

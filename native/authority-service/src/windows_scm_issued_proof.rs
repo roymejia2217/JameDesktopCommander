@@ -25,7 +25,7 @@ mod proof {
         service_dispatcher,
     };
 
-    const NAME: &str = "JameDesktopCommanderAuthority";
+    const NAME: &str = "RDesktopCommanderAuthority";
     #[derive(Clone, Copy)]
     enum Mode {
         Legacy,

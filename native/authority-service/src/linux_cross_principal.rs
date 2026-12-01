@@ -56,7 +56,7 @@ fn distinct_os_user_socket_credentials_match_kernel_not_payload() {
     );
     assert_eq!(
         env::var("GITHUB_REPOSITORY").as_deref(),
-        Ok("roymejia2217/JameDesktopCommander")
+        Ok("roymejia2217/RDesktopCommander")
     );
 
     let service_uid = unsafe { libc::geteuid() };

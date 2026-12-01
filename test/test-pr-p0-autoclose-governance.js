@@ -14,7 +14,7 @@ const step = workflow.jobs.governance.steps.find(
 
 function issue({ number = 139, state = 'OPEN', labels = ['priority:P0'] } = {}) {
   return {
-    number, state, url: `https://github.com/roymejia2217/JameDesktopCommander/issues/${number}`,
+    number, state, url: `https://github.com/roymejia2217/RDesktopCommander/issues/${number}`,
     labels: { nodes: labels.map((name) => ({ name })), pageInfo: { hasNextPage: false } },
   };
 }
@@ -26,13 +26,13 @@ async function exercise(issues, { truncated = false, labelTruncated = false } = 
   assert.equal(workflow.permissions?.['pull-requests'], 'read');
   const failures = [];
   const context = {
-    repo: { owner: 'roymejia2217', repo: 'JameDesktopCommander' },
+    repo: { owner: 'roymejia2217', repo: 'RDesktopCommander' },
     payload: { pull_request: { number: 333 } },
   };
   const github = {
     graphql: async (query, variables) => {
       assert.match(query, /closingIssuesReferences\s*\(/);
-      assert.deepEqual({ ...variables }, { owner: 'roymejia2217', name: 'JameDesktopCommander', number: 333 });
+      assert.deepEqual({ ...variables }, { owner: 'roymejia2217', name: 'RDesktopCommander', number: 333 });
       return { repository: { pullRequest: { closingIssuesReferences: {
         nodes: issues.map((entry) => ({
           ...entry,

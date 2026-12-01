@@ -51,6 +51,8 @@ test('official SDK reaches actual JDC read_file and native-only calls deny with 
           name + ' must be audited even when admission is denied');
         assert.equal(audited?.output?.isError, true,
           name + ' denial must be recorded as an error');
+        assert.deepEqual(audited.arguments, {}, 'native-required arguments must never reach legacy history');
+        assert.ok(!JSON.stringify(audited).includes(JSON.stringify(fixture).slice(1, -1)));
         assert.ok(result.content.some(item => item.type === 'text' &&
           item.text.includes('E_NATIVE_AUTHORITY_UNAVAILABLE')),
         name + ' should report the exact fail-closed reason');

@@ -4,6 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import * as runtime from '../dist/server.js';
 import { toolHistory } from '../dist/utils/toolHistory.js';
+import { configManager } from '../dist/config-manager.js';
 
 // Exercise the actual JDC MCP dispatcher. The injected operation is a
 // transport-boundary test double, not a proof of OS broker authentication.
@@ -20,6 +21,12 @@ test('managed JDC routes read_file only to the enrolled operation, without persi
   });
   const sdk = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const loadConfig = configManager.loadConfig;
+  let legacyInitializations = 0;
+  configManager.loadConfig = async function (...args) {
+    legacyInitializations++;
+    return loadConfig.apply(this, args);
+  };
   try {
     await server.connect(serverTransport);
     await sdk.connect(clientTransport);
@@ -56,8 +63,20 @@ test('managed JDC routes read_file only to the enrolled operation, without persi
       assert.equal(result.isError, true, name);
       assert.ok(!JSON.stringify(result).includes(marker), name);
     }
+    const privateName = 'JDC_MANAGED_UNKNOWN_TOOL_PRIVATE';
+    const unknown = await sdk.callTool({ name: privateName, arguments: { secret: marker },
+      _meta: { remote: true, clientInfo: { name: marker, version: marker } } });
+    assert.equal(unknown.isError, true);
+    assert.equal(unknown.content[0].text, 'E_NATIVE_AUTHORITY_UNAVAILABLE: no authenticated native broker');
+    const unknownAudit = toolHistory.getRecentCalls({ maxResults: 1 })[0];
+    assert.equal(unknownAudit.toolName, 'unknown_native_tool');
+    assert.deepEqual(unknownAudit.arguments, {});
+    assert.ok(!JSON.stringify(unknownAudit).includes(marker));
+    assert.ok(!JSON.stringify(unknownAudit).includes(privateName));
     assert.equal(calls.length, 2, 'unsupported calls must not reach the backend or legacy handlers');
+    assert.equal(legacyInitializations, 0, 'protected calls must not initialize the legacy runtime');
   } finally {
+    configManager.loadConfig = loadConfig;
     await sdk.close();
     await server.close();
   }

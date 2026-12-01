@@ -1176,6 +1176,26 @@ passed with and without the SCM feature. Linux and exact-head hosted evidence
 remain pending. No production broker authorization or general request decoder
 is introduced by this change.
 
+## Native-required MCP request boundary
+
+The native-required routing decision is taken before operational runtime
+initialization, UI-origin handling, remote metadata attribution, argument logs
+and telemetry. This includes startup-enrolled managed operations, the restrictive
+`--require-native-authority` startup switch and the presence of the caller's
+`jdc.nativeAuthorityRequired` metadata key (its value never grants access).
+The managed handlers retain their existing bounded result/cancellation contracts;
+unsupported operations deny without reaching a legacy handler. Only sanitized
+operation names and outcomes enter history; unknown names use a fixed label.
+No protected request arguments, contents or arbitrary metadata are recorded by
+the legacy tool-call path. Ordinary user-owned MCP behavior is unchanged.
+
+This is a request-dispatch boundary, not a separate OS process, a proof of
+startup/import-time isolation, or authorization to connect the official tunnel
+to a broker. The next origin proof must connect the already packaged official
+host to an issuer-attested native client while retaining the existing
+same-principal, descriptor-custody, and outside-object negative controls.
+The native authority remains unavailable by default; #139/#148/#124 are open.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

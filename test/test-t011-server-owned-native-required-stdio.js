@@ -2,7 +2,7 @@
 // unavailable native authority, regardless of untrusted request _meta.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -46,7 +46,10 @@ test('real JDC stdio process denies all tools when native authority is required 
       const catalog = await strict.listTools();
       assert.ok(catalog.tools.some(tool => tool.name === 'read_file'));
       assert.ok(catalog.tools.some(tool => tool.name === 'start_process'));
+      const privatePath = join(isolated, 'JDC_PRIVATE_DENIED_PATH');
+      const privateContent = 'JDC_PRIVATE_DENIED_CONTENT';
       const attempted = [
+        ['write_file', { path: privatePath, content: privateContent }],
         ['read_file', { path: join(isolated, 'inside.txt') }],
         ['read_multiple_files', { paths: [join(isolated, 'inside.txt')] }],
         ['start_process', { command: 'echo JDC_DENIAL_ONLY', timeout_ms: 1000 }],
@@ -59,6 +62,17 @@ test('real JDC stdio process denies all tools when native authority is required 
           assert.match(reportedText(result), /E_NATIVE_AUTHORITY_UNAVAILABLE/,
             name + ' must not invoke a legacy handler');
         }
+      }
+      await strict.close();
+      strict = undefined;
+      for (const log of [join(isolated, 'config', 'claude_tool_call.log'),
+        join(isolated, '.claude-server-commander', 'tool-history.jsonl')]) {
+        const text = await readFile(log, 'utf8').catch(error => {
+          if (error.code === 'ENOENT') return '';
+          throw error;
+        });
+        assert.ok(!text.includes('JDC_PRIVATE_DENIED_PATH'), 'denied path persisted in legacy log');
+        assert.ok(!text.includes(privateContent), 'denied content persisted in legacy log');
       }
       const readable = join(isolated, 'inside.txt');
       const original = 'JDC_LEGACY_ALLOWED_EXACT\n';

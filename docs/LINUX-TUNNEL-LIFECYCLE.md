@@ -43,7 +43,16 @@ directory custody checks. Only then does it read the selected
 profile's `health.url_file` reference and invoke
 `health --json --url-file ... --require-control-plane-poll`.
 A running unit without liveness, readiness and control-plane poll is
-**not** a healthy tunnel; the CLI exits nonzero. This path-selection
+**not** a healthy tunnel; the CLI exits nonzero. The official client emits
+a complete JSON health report with exit code 2 when probes fail. JDC
+preserves that observed degraded state instead of treating the service as
+unregistered. It accepts only the documented, consistent exit/result pair
+(0/ok or 2/fail), with all three Boolean probe results and bounded stdout.
+Malformed, contradictory, incomplete or terminated subprocess results
+remain errors. The status output contains no raw diagnostic text. Overview
+can therefore continue to the independent component-health observation and
+report a verified 401 as credential rejection, not inferred expiry or
+remote connectivity. This path-selection
 guard does **not** provide race-free OS-object custody: hard links,
 mounts and same-principal concurrent modification remain outside its
 proof and subject to independent T011 security review. The status checks do

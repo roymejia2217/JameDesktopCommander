@@ -54,7 +54,19 @@ const defaultRun = (executable: string, args: readonly string[]): Promise<string
   new Promise((resolve, reject) => {
     execFile(executable, [...args], {
       shell: false, encoding: 'utf8', timeout: 10000, maxBuffer: 65536,
-    }, (error, stdout) => error ? reject(error) : resolve(stdout));
+    }, (error, stdout) => {
+      // The pinned official health CLI exits 2 after emitting a complete
+      // unhealthy report. Retain only its bounded stdout for the health
+      // observer; no other command gets a recoverable nonzero result.
+      if (error && args[0] === 'health' && error.code === 2 &&
+          !error.killed && !error.signal) {
+        reject({ code: 2, stdout });
+      } else if (error) {
+        reject(error);
+      } else {
+        resolve(stdout);
+      }
+    });
   });
 
 /** Preserve a finite set of machine-readable reasons, never child output or paths. */
@@ -476,7 +488,10 @@ function parseClientJson(value: string, label: string): unknown {
   }
 }
 
-function healthFromJson(value: string): { healthy: boolean; controlPlanePoll: boolean } {
+function healthFromJson(value: string, exitCode: 0 | 2): { healthy: boolean; controlPlanePoll: boolean } {
+  if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > 65536) {
+    throw new Error('Invalid tunnel health response.');
+  }
   const parsed = parseClientJson(value, 'health');
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Invalid tunnel health response.');
   const obj = parsed as Record<string, unknown>;
@@ -486,9 +501,46 @@ function healthFromJson(value: string): { healthy: boolean; controlPlanePoll: bo
         typeof (entry as Record<string, unknown>).ok !== 'boolean') throw new Error('Invalid health field ' + key);
     return (entry as { ok: boolean }).ok;
   }
-  if (typeof obj.result !== 'string') throw new Error('Invalid tunnel result.');
+  const live = checked('healthz');
+  const ready = checked('readyz');
   const poll = checked('control_plane_poll');
-  return { healthy: obj.result === 'ok' && checked('healthz') && checked('readyz') && poll, controlPlanePoll: poll };
+  const healthy = live && ready && poll;
+  if (obj.result !== (exitCode === 0 ? 'ok' : 'fail') || healthy !== (exitCode === 0)) {
+    throw new Error('Invalid tunnel result.');
+  }
+  return { healthy, controlPlanePoll: poll };
+}
+
+/** Read the registered client's documented health exit/report pair, not raw errors. */
+export async function observeLinuxTunnelHealth(
+  executable: string,
+  urlFile: string,
+  run: NonNullable<LinuxTunnelDependencies['run']> = defaultRun,
+): Promise<{ healthy: boolean; controlPlanePoll: boolean }> {
+  let stdout: string;
+  let exitCode: 0 | 2 = 0;
+  try {
+    stdout = await run(executable, ['health', '--json', '--url-file', urlFile, '--require-control-plane-poll']);
+  } catch (error) {
+    // Exit 2 with a complete report means observed unhealthy, not missing
+    // service registration. All other subprocess failures remain errors.
+    let report: string | undefined;
+    try {
+      if (error !== null && typeof error === 'object' &&
+          'code' in error && error.code === 2 &&
+          (!('killed' in error) || error.killed === false) &&
+          (!('signal' in error) || error.signal === null || error.signal === undefined) &&
+          'stdout' in error && typeof error.stdout === 'string') {
+        report = error.stdout;
+      }
+    } catch {
+      // Accessors must not leak an exception.
+    }
+    if (report === undefined) throw sanitizedCommandFailure(executable, error);
+    stdout = report;
+    exitCode = 2;
+  }
+  return healthFromJson(stdout, exitCode);
 }
 
 // Resolve only the registered, custody-checked official-client profile.
@@ -756,8 +808,7 @@ export async function runLinuxTunnelCommand(
         if (!registration) throw new Error('Linux tunnel registration unavailable.');
         const observed = await selectedRegisteredHealthUrlFile(registration, run);
         credentialSource = observed.credentialSource;
-        health = healthFromJson(await run(registration.executable,
-          ['health', '--json', '--url-file', observed.urlFile, '--require-control-plane-poll']));
+        health = await observeLinuxTunnelHealth(registration.executable, observed.urlFile, externalRun);
       }
       return { action, unit, status: {
         unit, active, enabled, ...health, credentialSource,

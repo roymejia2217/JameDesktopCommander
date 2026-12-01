@@ -311,6 +311,11 @@ mod tests {
         let sd = descriptor_for_sids("S-1-0-0", Some((&sid_text, CLIENT_RIGHTS)), FILE_ALL_ACCESS)
             .unwrap();
         let system = std::env::var("SystemRoot").unwrap();
+        let openssl = tunnel.map(|_| {
+            let binary = PathBuf::from(std::env::var_os("JDC_T011_OPENSSL_BIN").unwrap());
+            assert!(binary.is_absolute() && binary.is_file());
+            binary
+        });
         for wrong in [false, true] {
             let id = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -341,6 +346,10 @@ mod tests {
             ];
             if let Some(tunnel) = tunnel {
                 environment.push(("JDC_T011_OFFICIAL_TUNNEL_BIN", tunnel.to_str().unwrap()));
+                environment.push((
+                    "JDC_T011_OPENSSL_BIN",
+                    openssl.as_ref().unwrap().to_str().unwrap(),
+                ));
             }
             let mut child =
                 IssuedClient::launch_suspended(&node, OsStr::new(&command), &environment).unwrap();

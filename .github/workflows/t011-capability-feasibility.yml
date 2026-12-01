@@ -329,6 +329,8 @@ jobs:
           Expand-Archive -LiteralPath $archive -DestinationPath $root
           $env:JDC_T011_NODE_BINARY = (Get-Command node.exe -ErrorAction Stop).Source
           $env:JDC_T011_OFFICIAL_TUNNEL_BIN = Join-Path $root 'tunnel-client.exe'
+          $env:JDC_T011_OPENSSL_BIN = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+          if (-not (Test-Path -LiteralPath $env:JDC_T011_OPENSSL_BIN -PathType Leaf)) { throw 'OpenSSL executable unavailable' }
           $result = @(cargo +1.91.1 test --locked --manifest-path native/authority-service/Cargo.toml --bin jdc-authority-scm-issued-proof observation::job_fixture::sdk_read::tests::real_official_tunnel_fixed_read_and_wrong_connector_denial -- --ignored --exact --nocapture 2>&1)
           $code = $LASTEXITCODE
           $result | Write-Output

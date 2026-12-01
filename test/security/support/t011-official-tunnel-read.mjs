@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { makeFixturePki, createPinnedFixtureServer, requestFixtureEndpoint } from './t011-pinned-mcp-https.mjs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -44,35 +44,69 @@ async function proxyURL(child) {
   });
 }
 
+export async function verifyPinnedMcpChannel() {
+  const dir = await mkdtemp(path.join(tmpdir(), 'jdc-mtls-'));
+  let server;
+  try {
+    const pki = await makeFixturePki(dir);
+    let dispatched = 0;
+    server = createPinnedFixtureServer(pki, (_req, res) => { dispatched++; res.writeHead(200).end(); });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = server.address().port;
+    await assert.rejects(requestFixtureEndpoint(port, pki.ca));
+    assert.equal(await requestFixtureEndpoint(port, pki.ca, pki.wrong), 403);
+    assert.equal(dispatched, 0);
+    assert.equal(await requestFixtureEndpoint(port, pki.ca, pki.host), 200);
+    assert.equal(dispatched, 1);
+  } finally {
+    if (server?.listening) {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 export async function exerciseOfficialTunnelRead(binary, socket, createJdcServer) {
   assert.ok(binary && path.isAbsolute(binary), 'verified pinned tunnel-client binary required');
   assert.match(execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }),
     /^0\.0\.19\+01d67bb4da0d8359b808b4761f8db171ab682cd7/);
   const binding = createIssuedJdcReadFixture(socket, 7000);
   let child, childClosed, sdk, isolated;
-  const http = createServer(async (req, res) => {
-    if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
-    const server = createJdcServer({ managedRead: binding.managedRead });
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    res.once('close', () => { void server.close().catch(() => {}); });
-    try {
-      await server.connect(transport);
-      await transport.handleRequest(req, res);
-    } catch {
-      if (!res.headersSent) res.writeHead(500);
-      res.end();
-    }
-  });
+  let http;
   try {
     isolated = await mkdtemp(path.join(tmpdir(), 'jdc-tunnel-dev-'));
+    const pki = await makeFixturePki(isolated);
+    let dispatched = 0;
+    http = createPinnedFixtureServer(pki, async (req, res) => {
+      dispatched++;
+      if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
+      const server = createJdcServer({ managedRead: binding.managedRead });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      res.once('close', () => { void server.close().catch(() => {}); });
+      try {
+        await server.connect(transport);
+        await transport.handleRequest(req, res);
+      } catch {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      }
+    });
     http.listen(0, '127.0.0.1');
     await once(http, 'listening');
+    await assert.rejects(requestFixtureEndpoint(http.address().port, pki.ca));
+    assert.equal(await requestFixtureEndpoint(http.address().port, pki.ca, pki.wrong), 403);
+    assert.equal(dispatched, 0);
+    assert.equal(binding.operations, 0);
     child = spawn(binary, ['dev', 'proxy', '--backend', 'go', '--listen', '127.0.0.1:0',
-      '--mcp-server-url', 'channel=main,url=http://127.0.0.1:' + http.address().port + '/mcp',
+      '--mcp-server-url', 'channel=main,url=https://127.0.0.1:' + http.address().port + '/mcp,client-cert=' + pki.hostCert + ',client-key=' + pki.hostKey,
       '--print-json', '--duration', '45s', '--readiness-timeout', '15s', '--response-timeout', '10s'],
       { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, cwd: isolated,
         env: { ...getDefaultEnvironment(), HOME: isolated, USERPROFILE: isolated,
-          APPDATA: isolated, LOCALAPPDATA: isolated, XDG_CONFIG_HOME: isolated } });
+          APPDATA: isolated, LOCALAPPDATA: isolated, XDG_CONFIG_HOME: isolated, CA_BUNDLE: pki.caFile } });
     childClosed = new Promise(resolve => child.once('close', resolve));
     const url = await proxyURL(child);
     sdk = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
@@ -98,7 +132,7 @@ export async function exerciseOfficialTunnelRead(binary, socket, createJdcServer
     finally {
       if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
       await childClosed;
-      if (http.listening) {
+      if (http?.listening) {
         const closed = once(http, 'close');
         http.close();
         http.closeAllConnections();

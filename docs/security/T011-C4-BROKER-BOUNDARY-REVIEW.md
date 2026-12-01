@@ -1220,11 +1220,25 @@ remain unchanged. The local proxy test is explicitly executed in the Windows
 native CI job, with the verified pinned archive; both distribution matrix
 targets execute the synthetic transport regression.
 
-This proves local native fixed-object transport and kernel connector checks,
-not original-host authorization, protected SCM admission of the tunnel,
-general retained-root reads or Linux native-tunnel equivalence. The loopback
-listener is only for disposable test data and is not an authentication
-boundary. Do not reuse it as a production route. The protected SCM client
+The local backend now uses the standard HTTPS mutual TLS transport instead
+of plaintext HTTP. The pinned official client uses its documented CA_BUNDLE
+and channel-qualified client-cert/client-key options. Node TLS validates the
+chain and client authentication, then requires the exact fixture certificate
+fingerprint before constructing the MCP server. Disposable OpenSSL-generated
+certificates cover a missing client certificate, a different certificate
+signed by the same CA, and the expected certificate. Both rejection cases
+must occur before JDC dispatch or native IPC, and the existing authorized
+fixed-object read and wrong-connector rejection still run through real Rust.
+No TLS checks are disabled. All credentials are temporary test material.
+
+This proves local native fixed-object transport, certificate authentication
+at the HTTPS backend, and kernel connector checks, not original-host
+authorization, protected SCM admission of the tunnel, general retained-root
+reads or Linux native-tunnel equivalence. The dev proxy ingress is still
+unprotected loopback; the local fixture generates and controls both keys
+under the same test principal. A holder of the expected private key can
+authenticate, so the mTLS result alone is not an OS origin or custody proof.
+Do not reuse this fixture as a production route. The protected SCM client
 cannot spawn subprocesses; the actual official host must be separately
 issued and authenticated, without relaxing that mitigation. No production
 HTTP listener or authority grant is introduced.

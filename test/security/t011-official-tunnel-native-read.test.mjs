@@ -9,9 +9,16 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { unlink } from 'node:fs/promises';
 import { createJdcServer } from '../../dist/server.js';
-import { exerciseOfficialTunnelRead } from './support/t011-official-tunnel-read.mjs';
+import * as transportFixture from './support/t011-official-tunnel-read.mjs';
 
-test('official tunnel HTTP transport returns exact managed bytes and rejects unauthorized paths', { timeout: 60000 }, async () => {
+test('pinned MCP HTTPS endpoint rejects missing and wrong certificates before dispatch', { timeout: 20000 }, async () => {
+  assert.equal(typeof transportFixture.verifyPinnedMcpChannel, 'function',
+    'authenticated channel must be exercised before native read');
+  await transportFixture.verifyPinnedMcpChannel();
+});
+
+
+test('official tunnel mTLS transport returns exact managed bytes and rejects unauthorized paths', { timeout: 60000 }, async () => {
   const binary = process.env.JDC_T011_OFFICIAL_TUNNEL_BIN;
   const socket = process.platform === 'win32'
     ? '\\\\.\\pipe\\jdc-tunnel-read-' + randomUUID()
@@ -31,7 +38,7 @@ test('official tunnel HTTP transport returns exact managed bytes and rejects una
   try {
     native.listen(socket);
     await once(native, 'listening');
-    assert.deepEqual(await exerciseOfficialTunnelRead(binary, socket, createJdcServer), bytes);
+    assert.deepEqual(await transportFixture.exerciseOfficialTunnelRead(binary, socket, createJdcServer), bytes);
     assert.equal(connections, 1);
   } finally {
     if (native.listening) {

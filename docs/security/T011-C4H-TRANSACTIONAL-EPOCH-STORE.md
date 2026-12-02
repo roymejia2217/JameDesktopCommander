@@ -5,6 +5,34 @@ storage, service installation, policy trust root, authenticated IPC,
 production filesystem handler migration or release acceptance.
 Baseline protected main: `841b6e4451fe62ad9be0a5cc64e141a94d3b2482`.
 
+## Managed read integration (nonrelease)
+
+The later protected-host acceptance now consumes the exact policy bytes
+instead of constructing a constant epoch. The v2 SQLite format stores
+the canonical policy document, SHA-256 and unsigned epoch atomically.
+The broker compares an immutable in-memory image with a separately
+administrator-protected witness, then checks the policy against a retained
+native directory identity and the requested operation. The manifest
+version is 2; there is no implicit migration or unrestricted default.
+Linux retains a shared kernel flock on a fixed administrator-owned
+lock inode; a cooperating publisher must take the exclusive lock and
+never replace that inode. Windows SCM acceptance retains read-only
+handles with no write or delete sharing, validates exact protected
+ACLs, and binds the fixed root to the policy. Both hosted scenarios
+require stale-image denial followed by an actual protected MCP read.
+These are disposable acceptance paths, not installation or activation
+of a production broker.
+
+The witness does not defeat a privileged offline rollback of both
+the database and witness. A production publisher, crash-consistent
+publication, root re-enrollment when native identities change, and
+operation-time revocation across all filesystem handlers remain release
+requirements. No issue closure or release approval follows from this
+increment alone.
+
+The remainder of this document records the original v1 isolated-store
+baseline.
+
 ## Engineering decision: maintained SQLite, not a custom journal
 
 The new `native/authority-store` crate uses the maintained `rusqlite`

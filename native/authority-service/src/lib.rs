@@ -3,6 +3,7 @@
 //! grant filesystem operations, or start a service.
 
 pub mod confined_read;
+pub mod managed_policy;
 pub mod policy_epoch;
 pub mod token_policy;
 
@@ -32,6 +33,10 @@ mod confined_read_contract_tests {
 #[cfg(any(target_os = "linux", test))]
 pub mod peer_policy;
 
+#[cfg(any(windows, target_os = "linux"))]
+pub mod epoch_anchor_wire;
+#[cfg(target_os = "linux")]
+pub mod linux_epoch_anchor;
 #[cfg(target_os = "linux")]
 pub mod linux_message_origin;
 #[cfg(target_os = "linux")]

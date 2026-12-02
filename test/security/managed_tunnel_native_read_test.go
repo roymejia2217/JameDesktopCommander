@@ -117,6 +117,47 @@ func makeHostedPKI(t *testing.T, base string) string {
 	return dir
 }
 
+// Reuse the production-format SQLite decoder with independent administrator
+// custody. The root-only fixture publisher is not a production installer.
+func stageManagedPolicy(t *testing.T, repo, privateParent, rootPath string) (string, string) {
+	t.Helper()
+	policyDir := "/etc/jdc-authority"
+	root(t, "test", "!", "-e", policyDir)
+	root(t, "test", "!", "-L", policyDir)
+	root(t, "install", "-d", "-o", "root", "-g", "jdc-authority", "-m", "0750", policyDir)
+	t.Cleanup(func() { cleanupRoot(t, "rmdir", policyDir) })
+	fixture := filepath.Join(repo, "native/authority-service/target/debug/examples/managed_policy_fixture")
+	root(t, "test", "-x", fixture)
+	for _, epoch := range []string{"6", "7"} {
+		stage := privateParent + "/policy-" + epoch
+		createDir(t, stage)
+		for _, name := range []string{"policy.sqlite3", "policy-anchor"} {
+			path := stage + "/" + name
+			t.Cleanup(func() { cleanupRoot(t, "rm", "-f", "--", path) })
+		}
+		root(t, "env", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
+			"GITHUB_REPOSITORY=roymejia2217/RDesktopCommander", fixture, epoch, stage, rootPath)
+	}
+	installFile(t, privateParent+"/policy-6/policy.sqlite3", policyDir+"/policy.sqlite3", "0640")
+	installFile(t, privateParent+"/policy-7/policy-anchor", policyDir+"/policy-anchor", "0640")
+	installFile(t, "/dev/null", policyDir+"/policy.lock", "0640")
+	for _, name := range []string{"policy.sqlite3", "policy-anchor", "policy.lock"} {
+		path := policyDir + "/" + name
+		root(t, "chgrp", "jdc-authority", path)
+		root(t, "-u", "jdc-authority", "--", "test", "-r", path)
+		root(t, "-u", "jdc-authority", "--", "test", "!", "-w", path)
+		for _, principal := range []string{"jdc-mcp-client", "nobody", account} {
+			root(t, "-u", principal, "--", "test", "!", "-r", path)
+			root(t, "-u", principal, "--", "test", "!", "-w", path)
+		}
+	}
+	for _, principal := range []string{"jdc-authority", "jdc-mcp-client", "nobody", account} {
+		root(t, "-u", principal, "--", "test", "!", "-w", policyDir)
+	}
+	root(t, "flock", "-n", "-x", policyDir+"/policy.lock", "true")
+	return policyDir, privateParent + "/policy-7/policy.sqlite3"
+}
+
 func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 	if os.Getenv("JDC_T011_HOSTED_MANAGED_READ") != "1" ||
 		os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
@@ -259,9 +300,25 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 	peer := base + "/peered-read-proof"
 	socket := base + "/peer-socket/managed.sock"
 	issuer := base + "/peer-socket/managed-issuer.sock"
-	broker := startFixtureProcess(t, "unshare", "--mount", "--propagation", "private", "--",
-		"setpriv", "--reuid="+serviceUID, "--regid="+serviceGID, "--clear-groups", "--",
-		peer, "serve-hosted-tunnel", base+"/service-volume", socket, issuer)
+	policyDir, currentDB := stageManagedPolicy(t, repo, privateParent, base+"/service-volume")
+	// A valid old database and the independently retained current witness
+	// must not even open the native broker listener after a restart.
+	brokerArgs := []string{"unshare", "--mount", "--propagation", "private", "--",
+		"setpriv", "--reuid=" + serviceUID, "--regid=" + serviceGID, "--clear-groups", "--",
+		peer, "serve-hosted-tunnel", base + "/service-volume", socket, issuer}
+	_, rollbackErr := command(t, "sudo", append([]string{"-n", "--"}, brokerArgs...)...)
+	var rollbackExit *exec.ExitError
+	if !errors.As(rollbackErr, &rollbackExit) || rollbackExit.ExitCode() != 1 ||
+		strings.TrimSpace(string(rollbackExit.Stderr)) != "E_PEER_PROOF_POLICY" {
+		t.Fatal("old policy image did not yield the exact native startup denial")
+	}
+	for _, path := range []string{socket, issuer} {
+		root(t, "test", "!", "-e", path)
+		root(t, "test", "!", "-L", path)
+	}
+	fmt.Println("T011_LINUX_MANAGED_POLICY_ROLLBACK_DENIED_NONRELEASE")
+	root(t, "install", "-o", "root", "-g", "jdc-authority", "-m", "0640", currentDB, policyDir+"/policy.sqlite3")
+	broker := startFixtureProcess(t, brokerArgs...)
 	readyDeadline := time.NewTimer(3 * time.Second)
 	defer readyDeadline.Stop()
 	tick := time.NewTicker(20 * time.Millisecond)
@@ -280,6 +337,11 @@ ready:
 			t.Fatal("native broker readiness timeout")
 		case <-tick.C:
 		}
+	}
+	_, lockErr := command(t, "sudo", "-n", "flock", "-n", "-E", "73", "-x", policyDir+"/policy.lock", "true")
+	var lockExit *exec.ExitError
+	if !errors.As(lockErr, &lockExit) || lockExit.ExitCode() != 73 {
+		t.Fatal("independent publisher acquired exclusive policy lock while broker was live")
 	}
 	sdk := startFixtureProcess(t, "env", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted", peer,
 		"issue-sdk", issuer, socket, base+"/sdk-node", base+"/t011-hosted-managed-tunnel-read.mjs")
@@ -438,5 +500,7 @@ ready:
 	}
 	sdk.wait(t)
 	broker.wait(t)
+	root(t, "flock", "-n", "-x", policyDir+"/policy.lock", "true")
+	fmt.Println("T011_LINUX_MANAGED_POLICY_LEASE_RELEASED_NONRELEASE")
 	fmt.Println("T011_LINUX_SYSTEMD_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE")
 }

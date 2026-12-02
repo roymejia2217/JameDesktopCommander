@@ -985,6 +985,33 @@ mod proof {
         {
             return Err("E_PEER_PROOF_ROOT_CUSTODY");
         }
+        // For the existing real managed tunnel, admit only an independently
+        // provisioned, exact policy bound to this retained kernel root.
+        let lease = if hosted_tunnel {
+            use jdc_authority_service::managed_policy::{ManagedPolicy, Operation};
+            let lease = jdc_authority_service::linux_epoch_anchor::acquire_admin_policy()
+                .map_err(|_| "E_PEER_PROOF_POLICY")?;
+            let policy = ManagedPolicy::decode(lease.snapshot().bytes())
+                .map_err(|_| "E_PEER_PROOF_POLICY")?;
+            if policy.roots().len() != 1
+                || Some(policy.roots()[0].absolute_path()) != root.to_str()
+                || !policy
+                    .permits(
+                        policy.roots()[0].root_ref(),
+                        &root_fd,
+                        Operation::ReadRegular,
+                    )
+                    .map_err(|_| "E_PEER_PROOF_POLICY")?
+            {
+                return Err("E_PEER_PROOF_POLICY");
+            }
+            eprintln!("T011_LINUX_MANAGED_POLICY_ROOT_BOUND_NONRELEASE");
+            Some(lease)
+        } else {
+            None
+        };
+        let revision = lease.as_ref().map_or(1, |value| value.snapshot().epoch());
+        let policy = PolicyFence::new(revision).map_err(|_| "E_PEER_PROOF_POLICY")?;
         let approved_client = fixture_client()?;
         if approved_client.uid == service_uid || approved_client.gid == service_gid {
             return Err("E_PEER_PROOF_IDENTITIES_NOT_DISTINCT");
@@ -1005,8 +1032,6 @@ mod proof {
             fs::Permissions::from_mode(0o600),
         ))?;
         let (approved_pid, pinned) = receive_attestation(&issuer_listener)?;
-        // Fixed disposable policy, not a durable installed-policy source.
-        let policy = PolicyFence::new(1).map_err(|_| "E_PEER_PROOF_POLICY")?;
         let deadline = Instant::now() + Duration::from_secs(if hosted_tunnel { 60 } else { 12 });
         let mut foreign_denied = false;
         let mut same_uid_denied = false;

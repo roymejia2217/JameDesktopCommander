@@ -55,11 +55,24 @@ mod acl_snapshot;
 mod bounded_io;
 #[path = "windows_scm_handoff_pipe.rs"]
 mod handoff_pipe;
+#[path = "windows_scm_policy_source.rs"]
+mod policy_source;
 #[path = "windows_scm_sdk_read.rs"]
 mod sdk_read;
 #[cfg(feature = "scm-storage-proof")]
 #[path = "windows_scm_storage_pipe.rs"]
 mod storage_pipe;
+
+pub(super) fn check_managed_policy() -> Result<(), IdentityDenied> {
+    let sentinel = sdk_read::sentinel_path()?;
+    let lease =
+        policy_source::ManagedPolicyLease::acquire(sentinel.parent().ok_or(IdentityDenied)?)?;
+    let _sentinel = policy_source::open_protected(&sentinel, false, false)?;
+    if lease.epoch() == 0 {
+        return Err(IdentityDenied);
+    }
+    Ok(())
+}
 
 const LIMITS: u32 = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 const WAIT_MS: u32 = 5000;
@@ -420,13 +433,19 @@ fn dacl(sd: &Local) -> Result<*mut ACL, IdentityDenied> {
 fn object_security(
     handle: BorrowedHandle<'_>,
 ) -> Result<(String, Vec<Vec<u8>>, bool), IdentityDenied> {
+    object_security_for(handle, SE_KERNEL_OBJECT)
+}
+fn object_security_for(
+    handle: BorrowedHandle<'_>,
+    object_type: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE,
+) -> Result<(String, Vec<Vec<u8>>, bool), IdentityDenied> {
     let mut owner = ptr::null_mut();
     let mut acl = ptr::null_mut();
     let mut raw = ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(
             handle.as_raw_handle(),
-            SE_KERNEL_OBJECT,
+            object_type,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             ptr::null_mut(),

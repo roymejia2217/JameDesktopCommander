@@ -71,7 +71,7 @@ fn send_fd(transport: &UnixStream, delegated: RawFd) {
         assert!(!header.is_null());
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
+        (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize;
         std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<RawFd>(), delegated);
         assert_eq!(
             libc::sendmsg(transport.as_raw_fd(), &message, libc::MSG_NOSIGNAL),
@@ -111,7 +111,7 @@ fn receive_fd(transport: &UnixStream) -> UnixStream {
         assert_eq!((*header).cmsg_type, libc::SCM_RIGHTS);
         assert_eq!(
             (*header).cmsg_len,
-            libc::CMSG_LEN(size_of::<RawFd>() as u32) as _
+            libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize
         );
         assert!(libc::CMSG_NXTHDR(&message, header).is_null());
         let fd = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<RawFd>());

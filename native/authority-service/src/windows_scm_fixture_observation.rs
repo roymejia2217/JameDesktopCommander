@@ -167,6 +167,10 @@ impl ProofPhase {
 #[path = "windows_scm_job_fixture.rs"]
 mod job_fixture;
 
+pub fn check_managed_policy() -> Result<(), IdentityDenied> {
+    job_fixture::check_managed_policy()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
     pid: u32,

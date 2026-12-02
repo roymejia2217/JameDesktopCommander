@@ -184,6 +184,9 @@ impl OfficialHostFixture {
         }
         self.job.terminate()?;
         self.child.wait_for_exit(Duration::from_secs(5))?;
+        // Release the terminated process and primary thread before reading
+        // job accounting; this does not replace the actual exit witness.
+        drop(self.child);
         self.job.verify_finished()
     }
 }

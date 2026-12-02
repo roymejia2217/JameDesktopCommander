@@ -1165,6 +1165,9 @@ mod tests {
         child.resume().unwrap();
         child.wait_for_exit(Duration::from_secs(5)).unwrap();
         assert_eq!(child.exit_code(), Ok(0));
+        // Process termination and release of process/thread references are
+        // distinct from job accounting. Preserve both terminal checks.
+        drop(child);
         job.verify_finished().unwrap();
     }
 
@@ -1319,6 +1322,9 @@ mod tests {
             unsafe { WaitForSingleObject(pin.as_raw_handle(), 5000) },
             WAIT_OBJECT_0
         );
+        // The denied handoff already dropped its creation handles. Release
+        // our last process reference before requiring exact job accounting.
+        drop(pin);
         job.verify_finished().unwrap();
     }
 

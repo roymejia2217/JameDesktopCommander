@@ -216,15 +216,22 @@ run_admission_probe() {
 # This is independent of the subsequent read-only tunnel acceptance.
 policy_image="$base/mutation-policy-image"
 sudo -n install -d -o root -g root -m 0700 -- "$policy_image"
-policy_publisher="$(realpath -e native/authority-service/target/debug/examples/managed_policy_fixture)"
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" 1 "$policy_image" "$isolated"
 policy_dir=/etc/jdc-authority
 enrollment_dir=/etc/jdc-authority-enrollment
 admin_source="$(realpath -e native/authority-service/target/debug/jdc-authority-service)"
 admin_binary="$base/authority-admin"
 sudo -n install -o root -g root -m 0555 -- "$admin_source" "$admin_binary"
 [[ "$(sha256sum "$admin_source" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$admin_binary" | cut -d ' ' -f1)" ]]
+# Build the exact canonical manifest from the administrator-observed root.
+# The compiler itself does not grant permission or access an ambient path.
+root_device="$(sudo -n stat -c '%d' -- "$isolated")"
+root_inode="$(sudo -n stat -c '%i' -- "$isolated")"
+[[ "$isolated" =~ ^/tmp/jdc-t011-storage\.[[:alnum:]]+/service-volume$ ]]
+[[ "$root_device" =~ ^[1-9][0-9]*$ && "$root_inode" =~ ^[1-9][0-9]*$ ]]
+printf '{"version":2,"mode":"restricted","roots":[{"rootRef":"0123456789abcdef0123456789abcdef","absolutePath":"%s","objectIdentity":{"platform":"linux","device":%s,"inode":%s},"operations":["read_regular","create","append","rewrite","rename"]}]}' "$isolated" "$root_device" "$root_inode" |
+  sudo -n "$admin_binary" policy-compile 1 | sudo -n tee "$policy_image/policy.sqlite3" >/dev/null
+sudo -n cat "$policy_image/policy.sqlite3" | sudo -n "$admin_binary" policy-witness |
+  sudo -n tee "$policy_image/policy-anchor" >/dev/null
 for directory in "$policy_dir" "$enrollment_dir"; do
   sudo -n test ! -e "$directory"
   sudo -n test ! -L "$directory"
@@ -797,8 +804,10 @@ run_admission_probe journaled_mutations::tests::hosted_admitted_mount_recovers_p
 # without changing the journal or committed bytes.
 revoked_image="$base/mutation-revoked-image"
 sudo -n install -d -o root -g root -m 0700 -- "$revoked_image"
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" 8 "$revoked_image" "$isolated"
+printf '%s' '{"version":2,"mode":"revoked","roots":[]}' |
+  sudo -n "$admin_binary" policy-compile 8 | sudo -n tee "$revoked_image/policy.sqlite3" >/dev/null
+sudo -n cat "$revoked_image/policy.sqlite3" | sudo -n "$admin_binary" policy-witness |
+  sudo -n tee "$revoked_image/policy-anchor" >/dev/null
 # Exercise the same administrator executable used for enrollment.
 admin_import="$policy_dir/policy-import.sqlite3"
 initial_admin_policy="$(sudo -n sha256sum "$policy_dir/policy.sqlite3" "$policy_dir/policy-anchor")"

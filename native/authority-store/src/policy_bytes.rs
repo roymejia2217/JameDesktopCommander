@@ -113,6 +113,41 @@ impl PolicyBytesStore {
         Sha256::digest(bytes).into()
     }
 
+    /// Compile an offline image using the same schema and exact-byte digest
+    /// as the reader. This creates data only, not an authenticated policy
+    /// or a witness of administrative approval.
+    pub fn compile_serialized(epoch: u64, bytes: &[u8]) -> Result<Vec<u8>, StoreDenied> {
+        if epoch == 0 || bytes.is_empty() || bytes.len() > MAX_POLICY_BYTES {
+            return Err(StoreDenied);
+        }
+        let mut connection = Connection::open_in_memory().map_err(|_| StoreDenied)?;
+        connection
+            .execute_batch("PRAGMA application_id=0x4A444332; PRAGMA user_version=2;")
+            .map_err(|_| StoreDenied)?;
+        connection
+            .execute_batch(SCHEMA_V2)
+            .map_err(|_| StoreDenied)?;
+        connection
+            .execute(
+                "INSERT INTO protected_policy(slot,epoch,digest,policy_bytes) VALUES(1,?1,?2,?3)",
+                params![
+                    epoch.to_be_bytes().as_slice(),
+                    Self::digest_exact(bytes).as_slice(),
+                    bytes
+                ],
+            )
+            .map_err(|_| StoreDenied)?;
+        let image = connection
+            .serialize(MAIN_DB)
+            .map_err(|_| StoreDenied)?
+            .to_vec();
+        let verified = Self::read_matching_serialized(&image, epoch, &Self::digest_exact(bytes))?;
+        if verified.bytes() != bytes {
+            return Err(StoreDenied);
+        }
+        Ok(image)
+    }
+
     /// Parse a bounded *already-read immutable* SQLite file image without
     /// reopening any caller pathname, host database or SQLite journal sidecar.
     /// Only returns data whose exact policy bytes match their stored SHA-256;

@@ -63,6 +63,19 @@ inspection. The administrator must not edit staging entries concurrently
 with enrollment. No generic reset or service activation is provided.
 These commands are not yet distributed by the installer.
 
+Offline preparation is available without service or root privileges.
+`policy-compile EPOCH` accepts the exact canonical v2 JSON policy on
+standard input and emits a bounded SQLite image on standard output.
+`policy-witness` reads that image and emits its 40-byte epoch/digest
+record. Both reject malformed input and extra arguments. They create
+data only, not administrative approval; the administrator must review
+the root identities and operations before staging the artifacts with
+the ownership and modes specified above. A failed command must not be
+used as an artifact; shell redirection can create an empty output file.
+Never redirect directly to an installed policy or witness. The compiler
+and hosted fixture share the same in-memory SQLite schema writer, with
+read-back through the immutable verification API.
+
 The witness does not defeat a privileged offline rollback of both
 the database and witness. Production publication and recovery lifecycle,
 root re-enrollment when native identities change, and operation-time

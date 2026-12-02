@@ -74,27 +74,37 @@ fn main() -> ExitCode {
         if let Some(action) = args.next() {
             // Exact administrative commands, never delegated by the MCP
             // runtime. Every publisher checks actual kernel root identity.
-            let outcome = match (action.to_str(), args.next()) {
-                (Some("policy-enroll"), None) => publisher::enroll_fixed_policy(),
-                (Some("policy-publish"), None) => publisher::publish_fixed_import(),
-                (Some("policy-recover-before-rename"), None) => {
-                    publisher::recover_before_policy_rename()
-                }
-                (Some("policy-recover-after-policy"), None) => {
-                    publisher::recover_after_policy_rename()
-                }
-                (Some("policy-recover-after-witness"), None) => {
-                    publisher::recover_after_witness_rename()
-                }
-                _ => Err(jdc_authority_service::IdentityDenied),
-            };
-            return match outcome {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(_) => {
-                    eprintln!("E_POLICY_ADMIN_DENIED");
-                    ExitCode::FAILURE
-                }
-            };
+            let command: Option<fn() -> Result<(), jdc_authority_service::IdentityDenied>> =
+                match action.to_str() {
+                    Some("policy-enroll") => Some(publisher::enroll_fixed_policy),
+                    Some("policy-publish") => Some(publisher::publish_fixed_import),
+                    Some("policy-recover-before-rename") => {
+                        Some(publisher::recover_before_policy_rename)
+                    }
+                    Some("policy-recover-after-policy") => {
+                        Some(publisher::recover_after_policy_rename)
+                    }
+                    Some("policy-recover-after-witness") => {
+                        Some(publisher::recover_after_witness_rename)
+                    }
+                    _ => None,
+                };
+            if let Some(command) = command {
+                let outcome = if args.next().is_none() {
+                    command()
+                } else {
+                    Err(jdc_authority_service::IdentityDenied)
+                };
+                return match outcome {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => {
+                        eprintln!("E_POLICY_ADMIN_DENIED");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            // Unknown flags are not administrative commands. Preserve the
+            // service identity gate (including its original denial code).
         }
     }
     if jdc_authority_service::verify_service_identity().is_err() {

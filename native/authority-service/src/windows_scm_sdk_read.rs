@@ -45,7 +45,7 @@ fn read_timeout(mode: super::JobProofMode) -> Duration {
         TIMEOUT
     }
 }
-fn sentinel_path() -> Result<PathBuf, IdentityDenied> {
+pub(super) fn sentinel_path() -> Result<PathBuf, IdentityDenied> {
     let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
     if image.file_name().and_then(|v| v.to_str()) != Some("jdc-authority-scm-issued-proof.exe") {
         return Err(IdentityDenied);
@@ -112,6 +112,7 @@ pub(super) struct SdkRead {
     pipe: OwnedHandle,
     file: File,
     timeout: Duration,
+    policy_lease: Option<super::policy_source::ManagedPolicyLease>,
 }
 impl SdkRead {
     fn create_pipe(
@@ -136,6 +137,14 @@ impl SdkRead {
         owned(raw)
     }
     pub(super) fn create(names: &Names) -> Result<Self, IdentityDenied> {
+        let sentinel = sentinel_path()?;
+        let policy_lease = if names.mode == super::JobProofMode::ManagedRead {
+            Some(super::policy_source::ManagedPolicyLease::acquire(
+                sentinel.parent().ok_or(IdentityDenied)?,
+            )?)
+        } else {
+            None
+        };
         let sd = descriptor(
             ScmFixtureRole::Authority,
             Some((ScmFixtureRole::Issuer, CLIENT_RIGHTS)),
@@ -144,16 +153,21 @@ impl SdkRead {
         let pipe = Self::create_pipe(&pipe_name(names)?, &attributes(&sd))?;
         verify_security(pipe.as_handle(), &role_sid(ScmFixtureRole::Authority)?, &sd)?;
         // Fixed administrator-staged object; never reopen a client-supplied path.
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(sentinel_path()?)
-            .map_err(|_| IdentityDenied)?;
+        let file = if policy_lease.is_some() {
+            super::policy_source::open_protected(&sentinel, false, false)?
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&sentinel)
+                .map_err(|_| IdentityDenied)?
+        };
         Ok(Self {
             pipe,
             file,
             timeout: read_timeout(names.mode),
+            policy_lease,
         })
     }
     pub(super) fn serve(
@@ -212,7 +226,8 @@ impl SdkRead {
         {
             return Err(IdentityDenied);
         }
-        let policy = PolicyFence::new(1).map_err(|_| IdentityDenied)?;
+        let epoch = self.policy_lease.as_ref().map_or(1, |lease| lease.epoch());
+        let policy = PolicyFence::new(epoch).map_err(|_| IdentityDenied)?;
         let ticket = policy.issue_read().map_err(|_| IdentityDenied)?;
         policy
             .execute_once(&ticket, || {
@@ -384,6 +399,7 @@ mod tests {
                 pipe,
                 file,
                 timeout: Duration::from_secs(8),
+                policy_lease: None,
             };
             let state = temp.0.to_str().unwrap();
             let command = format!("\"{}\" \"{}\" \"{name}\"", node.display(), script.display());

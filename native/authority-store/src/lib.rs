@@ -6,6 +6,7 @@
 //! broker MUST obtain and protect an OS-anchored storage handle and policy owner.
 
 pub mod mutation_journal;
+pub mod policy_bytes;
 
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use std::{path::Path, time::Duration};

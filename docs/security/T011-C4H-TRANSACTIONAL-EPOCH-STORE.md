@@ -5,6 +5,48 @@ storage, service installation, policy trust root, authenticated IPC,
 production filesystem handler migration or release acceptance.
 Baseline protected main: `841b6e4451fe62ad9be0a5cc64e141a94d3b2482`.
 
+## Managed read integration (nonrelease)
+
+The later protected-host acceptance now consumes the exact policy bytes
+instead of constructing a constant epoch. The v2 SQLite format stores
+the canonical policy document, SHA-256 and unsigned epoch atomically.
+The broker compares an immutable in-memory image with a separately
+administrator-protected witness, then checks the policy against a retained
+native directory identity and the requested operation. The manifest
+version is 2; there is no implicit migration or unrestricted default.
+Linux retains a shared kernel flock on a fixed administrator-owned
+lock inode; a cooperating publisher must take the exclusive lock and
+never replace that inode. Windows SCM acceptance retains read-only
+handles with no write or delete sharing, validates exact protected
+ACLs, and binds the fixed root to the policy. Both hosted scenarios
+require stale-image denial followed by an actual protected MCP read.
+These are disposable acceptance paths, not installation or activation
+of a production broker.
+
+The managed policy format distinguishes an explicit revoked generation
+from an empty unrestricted configuration. On Linux the administrator
+publisher holds the same kernel lock exclusively, persists the transition
+intent before publishing the database and witness, and supports three
+precise forward recovery states. On Windows an existing protected
+transition file is held with read-only sharing by the consumer and no
+sharing by the elevated administrator. Publication flushes the exact
+forward transition, writes and flushes both protected objects, validates
+their bytes, then clears and flushes the transition. Recovery requires
+the recorded next generation and recognizable old/new objects; ambiguous
+or torn records remain denied. The hosted acceptance requires denial
+of publication during an active read and denial after a revoked broker
+restart. These paths are not production installers or automatic
+privileged rollback defenses.
+
+The witness does not defeat a privileged offline rollback of both
+the database and witness. Production publication and recovery lifecycle,
+root re-enrollment when native identities change, and operation-time
+revocation across all filesystem handlers remain release requirements. No issue closure or release approval follows from this
+increment alone.
+
+The remainder of this document records the original v1 isolated-store
+baseline.
+
 ## Engineering decision: maintained SQLite, not a custom journal
 
 The new `native/authority-store` crate uses the maintained `rusqlite`

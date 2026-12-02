@@ -32,6 +32,7 @@ mod proof {
         Issuer(JobProofMode),
         Observer(JobProofMode),
         OfficialHost,
+        PolicyAdmission,
     }
     impl Mode {
         fn from_args() -> Option<Self> {
@@ -39,6 +40,9 @@ mod proof {
             match (args.next().as_deref(), args.next()) {
                 (None, None) => Some(Self::Legacy),
                 (Some(arg), None) if arg == "--official-host-proof" => Some(Self::OfficialHost),
+                (Some(arg), None) if arg == "--authority-policy-admission-proof" => {
+                    Some(Self::PolicyAdmission)
+                }
                 (Some(arg), None) if arg == "--issuer-observer-proof" => {
                     Some(Self::Issuer(JobProofMode::Observe))
                 }
@@ -85,7 +89,7 @@ mod proof {
         fn name(self) -> &'static str {
             match self {
                 Self::Issuer(_) => ScmFixtureRole::Issuer.service_name(),
-                Self::Legacy | Self::Observer(_) => NAME,
+                Self::Legacy | Self::Observer(_) | Self::PolicyAdmission => NAME,
                 Self::OfficialHost => ScmFixtureRole::OfficialHost.service_name(),
             }
         }
@@ -93,6 +97,21 @@ mod proof {
     define_windows_service!(ffi_service_main, service_main);
 
     pub fn run() -> ExitCode {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.len() == 1
+            && (args[0] == "--publish-managed-revocation"
+                || args[0] == "--recover-managed-revocation")
+        {
+            return match super::observation::publish_managed_revocation(
+                args[0] == "--recover-managed-revocation",
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    eprintln!("E_SCM_POLICY_PUBLICATION_DENIED");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let Some(mode) = Mode::from_args() else {
             return ExitCode::FAILURE;
         };
@@ -111,6 +130,7 @@ mod proof {
             Mode::Issuer(mode) => report_issuer(mode),
             Mode::Observer(mode) => report_observer(mode),
             Mode::OfficialHost => report_official_host(),
+            Mode::PolicyAdmission => report_policy_admission(),
         };
         if result.is_err() {
             eprintln!("E_SCM_ISSUER_STATUS_UNAVAILABLE");
@@ -172,6 +192,19 @@ mod proof {
             host.stop()
         })();
         terminal(&handler, if result.is_ok() { 68 } else { 69 })
+    }
+
+    fn report_policy_admission() -> windows_service::Result<()> {
+        let handler = service_control_handler::register(NAME, |command| match command {
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        })?;
+        let reason = if super::observation::check_managed_policy().is_ok() {
+            72
+        } else {
+            73
+        };
+        terminal(&handler, reason)
     }
 
     fn report_observer(mode: JobProofMode) -> windows_service::Result<()> {

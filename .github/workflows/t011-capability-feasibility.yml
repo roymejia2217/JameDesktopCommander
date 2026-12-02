@@ -407,6 +407,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          cargo +1.91.1 build --locked --manifest-path native/authority-service/Cargo.toml --example managed_policy_fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $repo = (Get-Location).Path
           $root = Join-Path $env:RUNNER_TEMP 'jdc-t011-official-tunnel-client'
           $upstream = Join-Path $root 'upstream'
@@ -430,7 +432,7 @@ jobs:
             $code = $LASTEXITCODE
             $result | Write-Output
             if ($code -ne 0) { exit $code }
-            foreach ($marker in @('T011_WINDOWS_SCM_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE','T011_WINDOWS_SCM_OFFICIAL_HOST_EXACT_BYTES_PASS_NONRELEASE')) {
+            foreach ($marker in @('T011_WINDOWS_SCM_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE','T011_WINDOWS_SCM_OFFICIAL_HOST_EXACT_BYTES_PASS_NONRELEASE','T011_WINDOWS_MANAGED_POLICY_ROLLBACK_DENIED_NONRELEASE','T011_WINDOWS_MANAGED_POLICY_ROOT_BOUND_NONRELEASE','T011_WINDOWS_MANAGED_POLICY_LEASE_PASS_NONRELEASE','T011_WINDOWS_ADMIN_PUBLICATION_REVOKES_RESTARTED_BROKER_NONRELEASE')) {
               if ($marker -notin $result) { throw "Missing Windows hosted acceptance marker: $marker" }
             }
           } finally { Pop-Location }

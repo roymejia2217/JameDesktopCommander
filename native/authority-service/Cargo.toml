@@ -39,11 +39,12 @@ path = "src/linux_systemd_issued_client.rs"
 
 # Opt-in, CI-only SCM storage proof. Default builds remain deny-only.
 [features]
-scm-storage-proof = ["dep:jdc-authority-store", "dep:sha2", "dep:rusqlite", "windows-sys/Wdk_Foundation", "windows-sys/Wdk_Storage_FileSystem"]
+scm-storage-proof = ["dep:sha2", "dep:rusqlite", "windows-sys/Wdk_Foundation", "windows-sys/Wdk_Storage_FileSystem"]
 
-[target.'cfg(windows)'.dependencies.jdc-authority-store]
-path = "../authority-store"
-optional = true
+[dependencies]
+jdc-authority-store = { path = "../authority-store" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
 
 [target.'cfg(windows)'.dependencies.sha2]
 version = "=0.11.0"
@@ -57,7 +58,7 @@ features = ["bundled"]
 optional = true
 
 [dev-dependencies]
-jdc-authority-store = { path = "../authority-store" }
+tempfile = "=3.23.0"
 sha2 = { version = "=0.11.0", default-features = false }
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 

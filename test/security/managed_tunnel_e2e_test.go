@@ -194,11 +194,46 @@ func TestManagedOfficialTunnelDeniesWithoutBroker(t *testing.T) {
 		t.Fatal("actual tunnel process does not have the dedicated UID")
 	}
 
-	// End delivery before freezing the complete response evidence.
+	// Stop the actual service before making another batch available. The
+	// same installed binary, profile, credential and endpoint must reconnect.
 	root(t, "systemctl", "stop", unit)
+	if root(t, "systemctl", "show", "--property=MainPID", "--value", unit) != "0" {
+		t.Fatal("first service process did not stop")
+	}
+	if len(plane.terminalResponses(t)) != 4 {
+		t.Fatal("missing first session evidence")
+	}
+	if err := plane.enqueueAfterIdle([]json.RawMessage{
+		rpcCommand("jdc-reinit", `{"jsonrpc":"2.0","id":"reinit","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"jdc-reconnect-acceptance","version":"1"}}}`),
+		rpcCommand("jdc-reack", `{"jsonrpc":"2.0","method":"notifications/initialized"}`),
+		rpcCommand("jdc-relist", `{"jsonrpc":"2.0","id":"relist","method":"tools/list"}`),
+		rpcCommand("jdc-redeny", fmt.Sprintf(`{"jsonrpc":"2.0","id":"redeny","method":"tools/call","params":{"name":"read_file","arguments":{"path":%q}}}`, sentinel)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root(t, "systemctl", "start", unit)
+	reconnectCtx, reconnectCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer reconnectCancel()
+	if err := plane.WaitUntilIdle(reconnectCtx); err != nil {
+		t.Fatalf("official tunnel failed to reconnect: %v", err)
+	}
+	nextPID, err := strconv.Atoi(root(t, "systemctl", "show", "--property=MainPID", "--value", unit))
+	if err != nil || nextPID <= 1 || nextPID == pid {
+		t.Fatal("restart did not create a fresh official client")
+	}
+	nextProc := fmt.Sprintf("/proc/%d", nextPID)
+	if root(t, "readlink", "-f", nextProc+"/exe") != clientBinary ||
+		!strings.Contains(root(t, "cat", nextProc+"/status"), "Uid:\t"+fields[2]+"\t"+fields[2]+"\t"+fields[2]+"\t"+fields[2]+"\n") {
+		t.Fatal("reconnected client lost installed executable or dedicated identity")
+	}
+	root(t, "systemctl", "stop", unit)
+	if root(t, "systemctl", "show", "--property=MainPID", "--value", unit) != "0" {
+		t.Fatal("reconnected client did not stop")
+	}
 	seen := map[string]bool{}
 	for _, response := range plane.terminalResponses(t) {
-		if response.RequestID != "jdc-list" && response.RequestID != "jdc-deny" {
+		if response.RequestID != "jdc-list" && response.RequestID != "jdc-deny" &&
+			response.RequestID != "jdc-relist" && response.RequestID != "jdc-redeny" {
 			continue
 		}
 		if seen[response.RequestID] || response.ResponseCode != http.StatusOK ||
@@ -219,16 +254,16 @@ func TestManagedOfficialTunnelDeniesWithoutBroker(t *testing.T) {
 		if err := json.Unmarshal(response.JSONResponse, &envelope); err != nil {
 			t.Fatal("invalid MCP response envelope")
 		}
-		if response.RequestID == "jdc-list" {
+		if response.RequestID == "jdc-list" || response.RequestID == "jdc-relist" {
 			found := false
 			for _, tool := range envelope.Result.Tools {
 				found = found || tool.Name == "read_file"
 			}
-			if envelope.ID != "list" || !found || envelope.Result.IsError {
+			if envelope.ID != strings.TrimPrefix(response.RequestID, "jdc-") || !found || envelope.Result.IsError {
 				t.Fatal("real JDC did not advertise read_file")
 			}
 		} else {
-			if envelope.ID != "deny" || !envelope.Result.IsError ||
+			if envelope.ID != strings.TrimPrefix(response.RequestID, "jdc-") || !envelope.Result.IsError ||
 				len(envelope.Result.Content) != 1 ||
 				envelope.Result.Content[0].Type != "text" ||
 				!strings.Contains(envelope.Result.Content[0].Text, "E_NATIVE_AUTHORITY_UNAVAILABLE") ||
@@ -237,7 +272,8 @@ func TestManagedOfficialTunnelDeniesWithoutBroker(t *testing.T) {
 			}
 		}
 	}
-	if !seen["jdc-list"] || !seen["jdc-deny"] {
-		t.Fatal("missing tool catalog or native denial")
+	if !seen["jdc-list"] || !seen["jdc-deny"] || !seen["jdc-relist"] || !seen["jdc-redeny"] {
+		t.Fatal("missing tool catalog or native denial in either session")
 	}
+	t.Log("T011_LINUX_INSTALLED_OFFICIAL_TUNNEL_RECONNECT_PASS_NONRELEASE")
 }

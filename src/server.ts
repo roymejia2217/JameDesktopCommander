@@ -1913,25 +1913,55 @@ async function handleCallToolRequest(
     }
 }
 
-/**
- * Compose the same JDC MCP server with startup-owned managed operations.
- * No caller-supplied metadata, CLI switch or environment value can install it.
- * Until a protected launcher and broker enroll this dependency, the default
- * runtime retains its existing native-required fail-closed behavior.
- * JDC's operational state remains process-scoped: use one connected server
- * instance per process.
- */
-export function createJdcServer(options: ManagedOperations = {}): Server {
+// Mutation serialization and uncertain-outcome recovery are scoped to the
+// startup-owned broker operation, not an individual MCP connection. Weak
+// keys avoid keeping retired authorities alive solely through this registry.
+// The caller must retain the same operation for the entire authority life;
+// creating a new wrapper must never be used as a recovery mechanism.
+const authorityMutationDispatchers = new WeakMap<
+    ManagedMutationOperation, ReturnType<typeof createManagedMutationDispatcher>
+>();
+
+function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispatchers {
+    const operation = operations.managedMutation;
+    let mutation = operation && authorityMutationDispatchers.get(operation);
+    if (operation && !mutation) {
+        mutation = createManagedMutationDispatcher(operation);
+        authorityMutationDispatchers.set(operation, mutation);
+    }
+    return Object.freeze({ managedRead: operations.managedRead, managedMutation: mutation });
+}
+
+function createServerWithDispatchers(operations: ManagedDispatchers): Server {
     const target = makeServer();
     registerResourceHandlers(target);
     registerInitializeHandler(target);
     registerListToolsHandler(target);
-    registerCallToolHandler(target, Object.freeze({
-        managedRead: options.managedRead,
-        managedMutation: options.managedMutation ? createManagedMutationDispatcher(options.managedMutation) : undefined,
-    }));
+    registerCallToolHandler(target, operations);
     target.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));
     return target;
+}
+
+/**
+ * Compose a process-owned managed authority once; create a fresh MCP server
+ * for each transport connection without resetting its mutation gate.
+ * Only startup composition supplies the already authenticated operations.
+ * Empty composition must never select the legacy runtime.
+ */
+export function createManagedJdcServerFactory(options: ManagedOperations): () => Server {
+    const operations = resolveManagedDispatchers(options);
+    if (!operations.managedRead && !operations.managedMutation) {
+        throw new Error('E_NATIVE_AUTHORITY_UNAVAILABLE');
+    }
+    return () => createServerWithDispatchers(operations);
+}
+
+/** Legacy/default composition remains unchanged. A supplied broker operation
+ * shares its mutation gate even with callers of this single-server API.
+ * No metadata, environment variable or CLI switch can install an operation.
+ */
+export function createJdcServer(options: ManagedOperations = {}): Server {
+    return createServerWithDispatchers(resolveManagedDispatchers(options));
 }
 
 export const server = createJdcServer();

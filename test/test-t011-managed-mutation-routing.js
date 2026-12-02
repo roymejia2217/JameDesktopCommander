@@ -132,3 +132,40 @@ test('managed dispatcher serializes submissions and latches an unknown outcome',
   assert.equal(blocked.content[0].text, 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN');
   assert.equal(invocations, 1);
 });
+
+test('one managed authority retains the mutation recovery latch across SDK connections', { timeout: 5000 }, async () => {
+  const { createManagedJdcServerFactory } = await import('../dist/server.js');
+  let calls = 0;
+  const operation = async () => {
+    calls++;
+    return { status: 'recovery-required' };
+  };
+  const createServer = createManagedJdcServerFactory({ managedMutation: operation });
+  assert.throws(() => createManagedJdcServerFactory({}), /E_NATIVE_AUTHORITY_UNAVAILABLE/);
+  async function invoke(factory) {
+    const server = factory();
+    const client = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      return await client.callTool({ name: 'write_file', arguments: {
+        path: '/managed/report.txt', content: 'new',
+      } });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+  for (const factory of [
+    createServer,
+    createServer,
+    () => createJdcServer({ managedMutation: operation }),
+    createManagedJdcServerFactory({ managedMutation: operation }),
+  ]) {
+    const reply = await invoke(factory);
+    assert.equal(reply.isError, true);
+    assert.equal(reply.content[0].text, 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN');
+  }
+  assert.equal(calls, 1, 'new MCP connection must never reset an uncertain mutation');
+});

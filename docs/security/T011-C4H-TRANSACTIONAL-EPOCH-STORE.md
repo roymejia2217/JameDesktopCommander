@@ -38,6 +38,20 @@ of publication during an active read and denial after a revoked broker
 restart. These paths are not production installers or automatic
 privileged rollback defenses.
 
+The Linux authority executable accepts an administrator-only
+`policy-publish` command without path arguments. The already provisioned
+`/etc/jdc-authority/policy-import.sqlite3` must be root-owned, in the
+authority group, mode 0640, single-linked, and a bounded canonical SQLite
+policy image. The command holds the existing exclusive lock through
+preflight, durable intent, both renames and final sync. An invalid,
+unchanged or stale import is rejected before intent creation. The
+administrator explicitly removes the import after success. Recovery
+commands are `policy-recover-before-rename`,
+`policy-recover-after-policy` and `policy-recover-after-witness`;
+each preserves the original strict state validation. No generic reset,
+initial enrollment or service activation is provided. This command is
+not yet distributed by the installer.
+
 The witness does not defeat a privileged offline rollback of both
 the database and witness. Production publication and recovery lifecycle,
 root re-enrollment when native identities change, and operation-time

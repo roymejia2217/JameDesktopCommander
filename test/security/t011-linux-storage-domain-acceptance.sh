@@ -69,7 +69,7 @@ remove_mutation_policy() {
   [[ -n "$mutation_policy_owned" ]] || return 0
   [[ "$mutation_policy_owned" == /etc/jdc-authority ]] || return 1
   sudo -n flock -n -x "$mutation_policy_owned/policy.lock" true || return 1
-  sudo -n rm -f -- "$mutation_policy_owned/policy.sqlite3" "$mutation_policy_owned/policy-anchor" "$mutation_policy_owned/policy.lock" || return 1
+  sudo -n rm -f -- "$mutation_policy_owned/policy.sqlite3" "$mutation_policy_owned/policy-anchor" "$mutation_policy_owned/policy.lock" "$mutation_policy_owned/policy-import.sqlite3" || return 1
   sudo -n rmdir -- "$mutation_policy_owned" || return 1
   mutation_policy_owned=''
 }
@@ -749,10 +749,45 @@ revoked_image="$base/mutation-revoked-image"
 sudo -n install -d -o root -g root -m 0700 -- "$revoked_image"
 sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
   "$policy_publisher" 8 "$revoked_image" "$isolated"
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" begin
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" commit "$revoked_image/policy.sqlite3"
+# Exercise the actual administrative command, not the fixture's two-phase
+# publication helper. The binary is already built by the hosted workflow.
+admin_source="$(realpath -e native/authority-service/target/debug/jdc-authority-service)"
+admin_binary="$base/authority-admin"
+sudo -n install -o root -g root -m 0555 -- "$admin_source" "$admin_binary"
+[[ "$(sha256sum "$admin_source" | cut -d ' ' -f1)" == "$(sha256sum "$admin_binary" | cut -d ' ' -f1)" ]]
+admin_import="$policy_dir/policy-import.sqlite3"
+initial_admin_policy="$(sudo -n sha256sum "$policy_dir/policy.sqlite3" "$policy_dir/policy-anchor")"
+expect_admin_denied() {
+  local output rc
+  if output="$(sudo -n "$@" 2>&1)"; then
+    echo 'E_ADMIN_UNEXPECTED_SUCCESS' >&2; return 1
+  else
+    rc=$?
+  fi
+  [[ "$rc" == 1 && "$output" == E_POLICY_ADMIN_DENIED ]]
+  sudo -n test ! -e "$policy_dir/.policy-publish-inflight"
+  sudo -n test ! -e "$policy_dir/.policy-next.sqlite3"
+  sudo -n test ! -e "$policy_dir/.policy-next-anchor"
+}
+# Empty and unchanged imports cannot create an admission-blocking intent.
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$admin_import"
+expect_admin_denied "$admin_binary" policy-publish
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_dir/policy.sqlite3" "$admin_import"
+expect_admin_denied "$admin_binary" policy-publish
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$revoked_image/policy.sqlite3" "$admin_import"
+expect_admin_denied -u jdc-authority -- "$admin_binary" policy-publish
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$admin_import-wal"
+expect_admin_denied "$admin_binary" policy-publish
+sudo -n rm -- "$admin_import-wal"
+expect_admin_denied "$admin_binary" policy-publish extra
+expect_admin_denied flock -n -x "$policy_dir/policy.lock" "$admin_binary" policy-publish
+[[ "$(sudo -n sha256sum "$policy_dir/policy.sqlite3" "$policy_dir/policy-anchor")" == "$initial_admin_policy" ]]
+sudo -n "$admin_binary" policy-publish
+expect_admin_denied "$admin_binary" policy-publish
+[[ "$(sudo -n sha256sum "$policy_dir/policy.sqlite3" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$revoked_image/policy.sqlite3" | cut -d ' ' -f1)" ]]
+[[ "$(sudo -n sha256sum "$policy_dir/policy-anchor" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$revoked_image/policy-anchor" | cut -d ' ' -f1)" ]]
+sudo -n rm -- "$admin_import"
+echo 'T011_LINUX_ADMIN_SINGLE_COMMAND_PUBLICATION_PASS_NONRELEASE'
 run_admission_probe journaled_mutations::tests::hosted_revoked_policy_denies_mutation_admission T011_LINUX_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE
 # End this disposable mutation scenario before the independent tunnel
 # read/revocation scenario. No production policy is removed or recreated.

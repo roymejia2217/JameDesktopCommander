@@ -153,7 +153,7 @@ function validateLinuxOperatorUiArtifactPolicy(nativeUi, portable) {
       !install?.run?.includes('operator-ui-bundle.mjs verify-installed') ||
       !install?.run?.includes('linux-x64') ||
       !install?.run?.includes('--check-installation') ||
-      !install?.run?.includes('dpkg -r jame-desktop-commander')) {
+      !install?.run?.includes('dpkg -r r-desktop-commander')) {
     reject('Linux overlay must be same-run, installed, checked and uninstalled');
   }
 }

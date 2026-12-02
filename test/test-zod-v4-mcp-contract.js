@@ -91,13 +91,13 @@ test('recursive JSON options remain bounded by intended JSON value types', () =>
 
 test('strict OpenCode task constraints and conditional requirements remain enforced', () => {
   assert.equal(OpenCodeTaskArgsSchema.safeParse({
-    action: 'start', project: 'jamefirewall', extra: 'forbidden', prompt: 'Inspect',
+    action: 'start', project: 'example-firewall', extra: 'forbidden', prompt: 'Inspect',
   }).success, false);
   assert.equal(OpenCodeTaskArgsSchema.safeParse({
-    action: 'continue', project: 'jamefirewall', prompt: 'Inspect',
+    action: 'continue', project: 'example-firewall', prompt: 'Inspect',
   }).success, false);
   assert.equal(OpenCodeTaskArgsSchema.safeParse({
-    action: 'run', project: 'jamefirewall', prompt: 'Inspect', timeout_ms: 1800001,
+    action: 'run', project: 'example-firewall', prompt: 'Inspect', timeout_ms: 1800001,
   }).success, false);
 });
 

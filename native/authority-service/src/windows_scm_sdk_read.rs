@@ -37,6 +37,14 @@ use windows_sys::Win32::{
 pub(super) const CLIENT_RIGHTS: u32 = 0x0012019B;
 const SENTINEL: &[u8] = b"SERVICE_DOMAIN_BYTES";
 const TIMEOUT: Duration = Duration::from_secs(8);
+
+fn read_timeout(mode: super::JobProofMode) -> Duration {
+    if mode == super::JobProofMode::ManagedRead {
+        bounded_io::MAX_TIMEOUT
+    } else {
+        TIMEOUT
+    }
+}
 fn sentinel_path() -> Result<PathBuf, IdentityDenied> {
     let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
     if image.file_name().and_then(|v| v.to_str()) != Some("jdc-authority-scm-issued-proof.exe") {
@@ -56,6 +64,32 @@ pub(super) fn verify_issuer_cannot_open_sentinel() -> Result<(), IdentityDenied>
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => Ok(()),
         _ => Err(IdentityDenied),
     }
+}
+pub(super) fn verify_issuer_cannot_open_host_credentials() -> Result<(), IdentityDenied> {
+    let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
+    let stage = image.parent().ok_or(IdentityDenied)?;
+    let id = stage
+        .file_name()
+        .and_then(|v| v.to_str())
+        .and_then(|v| v.strip_prefix("JDC-T011-SCM-"))
+        .ok_or(IdentityDenied)?;
+    super::fixture_prefix(
+        stage
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or(IdentityDenied)?,
+    )?;
+    let host = stage
+        .parent()
+        .ok_or(IdentityDenied)?
+        .join(format!("JDC-T011-OFFICIAL-HOST-{id}"));
+    for name in ["host.key", "api.key"] {
+        match File::open(host.join(name)) {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {}
+            _ => return Err(IdentityDenied),
+        }
+    }
+    Ok(())
 }
 fn pipe_name(names: &Names) -> Result<Vec<u16>, IdentityDenied> {
     let id = names
@@ -77,6 +111,7 @@ fn pipe_name(names: &Names) -> Result<Vec<u16>, IdentityDenied> {
 pub(super) struct SdkRead {
     pipe: OwnedHandle,
     file: File,
+    timeout: Duration,
 }
 impl SdkRead {
     fn create_pipe(
@@ -115,7 +150,11 @@ impl SdkRead {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(sentinel_path()?)
             .map_err(|_| IdentityDenied)?;
-        Ok(Self { pipe, file })
+        Ok(Self {
+            pipe,
+            file,
+            timeout: read_timeout(names.mode),
+        })
     }
     pub(super) fn serve(
         self,
@@ -127,7 +166,7 @@ impl SdkRead {
         if sid.is_empty() {
             return Err(IdentityDenied);
         }
-        let end = bounded_io::deadline(TIMEOUT)?;
+        let end = bounded_io::deadline(self.timeout)?;
         let pipe = self.pipe.as_handle();
         phase.set(ProofPhase::SdkConnect);
         bounded_io::connect(pipe, end)?;
@@ -221,6 +260,16 @@ mod tests {
         }
     }
     #[test]
+    fn managed_read_deadline_uses_the_native_bounded_io_contract() {
+        use super::super::JobProofMode;
+        for mode in [JobProofMode::SdkRead, JobProofMode::ManagedRead] {
+            assert!(bounded_io::deadline(read_timeout(mode)).is_ok());
+        }
+        assert!(bounded_io::deadline(Duration::from_secs(31)).is_err());
+        assert_eq!(read_timeout(JobProofMode::SdkRead), TIMEOUT);
+    }
+
+    #[test]
     fn sdk_client_mask_denies_actual_second_server_instance() {
         let sid = observe_process_sid().unwrap();
         let mut aligned = vec![0usize; sid.len().div_ceil(std::mem::size_of::<usize>())];
@@ -311,6 +360,11 @@ mod tests {
         let sd = descriptor_for_sids("S-1-0-0", Some((&sid_text, CLIENT_RIGHTS)), FILE_ALL_ACCESS)
             .unwrap();
         let system = std::env::var("SystemRoot").unwrap();
+        let openssl = tunnel.map(|_| {
+            let binary = PathBuf::from(std::env::var_os("JDC_T011_OPENSSL_BIN").unwrap());
+            assert!(binary.is_absolute() && binary.is_file());
+            binary
+        });
         for wrong in [false, true] {
             let id = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -326,7 +380,11 @@ mod tests {
             let name = format!(r"\\.\pipe\JDC-T011-SCM-SDK-{id:032x}");
             let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
             let pipe = SdkRead::create_pipe(&wide, &attributes(&sd)).unwrap();
-            let server = SdkRead { pipe, file };
+            let server = SdkRead {
+                pipe,
+                file,
+                timeout: Duration::from_secs(8),
+            };
             let state = temp.0.to_str().unwrap();
             let command = format!("\"{}\" \"{}\" \"{name}\"", node.display(), script.display());
             let mut environment = vec![
@@ -341,6 +399,10 @@ mod tests {
             ];
             if let Some(tunnel) = tunnel {
                 environment.push(("JDC_T011_OFFICIAL_TUNNEL_BIN", tunnel.to_str().unwrap()));
+                environment.push((
+                    "JDC_T011_OPENSSL_BIN",
+                    openssl.as_ref().unwrap().to_str().unwrap(),
+                ));
             }
             let mut child =
                 IssuedClient::launch_suspended(&node, OsStr::new(&command), &environment).unwrap();

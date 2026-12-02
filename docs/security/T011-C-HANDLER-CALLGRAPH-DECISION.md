@@ -5,10 +5,10 @@ remediation, an accepted native backend, or permission to enable T011.
 **Source anchor:** protected `main` at
 `9ba0a9a73904fd2d7d676814d18e165d2e02b851` (2026-10-21).
 **Existing contract:** [T011 filesystem capability boundary](T011-FILESYSTEM-CAPABILITY-BOUNDARY.md);
-tracking [#139](https://github.com/roymejia2217/JameDesktopCommander/issues/139),
-[#124](https://github.com/roymejia2217/JameDesktopCommander/issues/124),
-[#148](https://github.com/roymejia2217/JameDesktopCommander/issues/148),
-[#80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+tracking [#139](https://github.com/roymejia2217/RDesktopCommander/issues/139),
+[#124](https://github.com/roymejia2217/RDesktopCommander/issues/124),
+[#148](https://github.com/roymejia2217/RDesktopCommander/issues/148),
+[#80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 
 ## Grounded callgraph: external path authority is not retained
 

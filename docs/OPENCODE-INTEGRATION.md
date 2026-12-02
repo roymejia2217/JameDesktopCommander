@@ -1,8 +1,8 @@
-# JameDesktopCommander–OpenCode integration contract
+# RDesktopCommander–OpenCode integration contract
 
 ## Ownership and trust boundaries
 
-JameDesktopCommander (JDC) is the public source of the ChatGPT-facing MCP tools and its OpenCode **client**. [chatgpt-opencode-mcp](https://github.com/roymejia2217/chatgpt-opencode-mcp) is a **private**, independently released gateway, owning authentication, project aliases, Git/worktree admission and OpenCode sessions. OpenCode itself is a separate runtime. A Git worktree is not an independent source repository.
+RDesktopCommander (JDC) is the public source of the ChatGPT-facing MCP tools and its OpenCode **client**. [chatgpt-opencode-mcp](https://github.com/roymejia2217/chatgpt-opencode-mcp) is a **private**, independently released gateway, owning authentication, project aliases, Git/worktree admission and OpenCode sessions. OpenCode itself is a separate runtime. A Git worktree is not an independent source repository.
 
 Only project aliases are model-visible: neither user prompts nor JDC tools may select arbitrary directories. The gateway validates worktree identity; the OpenCode Windows service identity has its own administrator-controlled Git trust configuration.
 

@@ -7,19 +7,19 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyReleaseIdentity } from '../scripts/verify-release-identity.mjs';
 
-const expectedRepository = 'roymejia2217/JameDesktopCommander';
+const expectedRepository = 'roymejia2217/RDesktopCommander';
 const version = '0.2.52';
 const base = () => ({
   pkg: {
-    name: '@roymejia2217/jame-desktop-commander', version, private: false,
-    mcpName: 'io.github.roymejia2217/jame-desktop-commander',
-    repository: { url: 'https://github.com/roymejia2217/JameDesktopCommander.git' },
+    name: '@roymejia2217/r-desktop-commander', version, private: false,
+    mcpName: 'io.github.roymejia2217/r-desktop-commander',
+    repository: { url: 'https://github.com/roymejia2217/RDesktopCommander.git' },
   },
   server: {
-    name: 'io.github.roymejia2217/jame-desktop-commander',
-    repository: { url: 'https://github.com/roymejia2217/JameDesktopCommander' },
+    name: 'io.github.roymejia2217/r-desktop-commander',
+    repository: { url: 'https://github.com/roymejia2217/RDesktopCommander' },
     version,
-    packages: [{ registryType: 'npm', identifier: '@roymejia2217/jame-desktop-commander', version }],
+    packages: [{ registryType: 'npm', identifier: '@roymejia2217/r-desktop-commander', version }],
   },
   manifest: { '.': version },
 });

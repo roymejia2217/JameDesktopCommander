@@ -191,10 +191,24 @@ jobs:
 
       - name: Check README links
         run: |
+          # Lychee 0.24.2 can fail HTTP/2 on these two live endpoints.
+          # Check them explicitly with HTTP/1.1; no link is waived.
+          for url in \
+            'https://youtube.com/live/TlbjFDbl5Us' \
+            'https://cursor.com/deeplink/mcp-install-dark.svg'; do
+            status="$(curl --http1.1 --fail --location --silent --show-error \
+              --proto '=https' --proto-redir '=https' --max-redirs 10 \
+              --max-time 20 --retry 3 --retry-all-errors \
+              --output /dev/null --write-out '%{http_code}' "$url")"
+            printf '%s %s\n' "$status" "$url"
+            [[ "$status" == 2[0-9][0-9] ]]
+          done
           docker run --rm \
             --volume "$PWD:/workspace:ro" \
             --workdir /workspace \
             lycheeverse/lychee:0.24.2@sha256:e2d19e57cf6ab037026f20b8e449a1f30d9d7f81eef4194763aab2eab20bd28d \
+            --exclude '^https://youtube\.com/live/TlbjFDbl5Us$' \
+            --exclude '^https://cursor\.com/deeplink/mcp-install-dark\.svg$' \
             --no-progress --root-dir . README.md
 
       - name: Audit runtime dependencies

@@ -21,7 +21,7 @@ const profileDir = 'C:\\Users\\Roy\\AppData\\Local\\OpenAI\\tunnel-client\\profi
 const supervisorXml = buildWindowsTunnelRestartSupervisorTaskXml({
   author: 'DESKTOP-TEST\\Roy',
   nodeExecutable: 'C:\\Program Files\\nodejs\\node.exe',
-  workerScript: 'E:\\JameDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
+  workerScript: 'E:\\RDesktopCommander\\dist\\npm-scripts\\tunnel-restart-worker.js',
   tunnelTaskName: taskName,
 });
 assert.match(supervisorXml, /<LogonType>S4U<\/LogonType>/);
@@ -59,7 +59,7 @@ const child = {
   processId: 200,
   parentProcessId: 100,
   executablePath: 'C:\\Program Files\\nodejs\\node.exe',
-  commandLine: '"C:\\Program Files\\nodejs\\node.exe" "E:\\JameDesktopCommander\\dist\\index.js"',
+  commandLine: '"C:\\Program Files\\nodejs\\node.exe" "E:\\RDesktopCommander\\dist\\index.js"',
   creationDate: '2026-10-05T10:00:01.000Z',
 };
 const grandchild = {

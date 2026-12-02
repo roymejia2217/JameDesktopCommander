@@ -3,12 +3,12 @@ import { OpenCodeReadArgsSchema, OpenCodeTaskArgsSchema } from '../dist/tools/sc
 import { handleOpenCodeRead } from '../dist/tools/opencode.js';
 
 assert.equal(OpenCodeReadArgsSchema.safeParse({ action: 'health' }).success, true);
-assert.equal(OpenCodeReadArgsSchema.safeParse({ action: 'status', project: 'jamefirewall' }).success, false);
-assert.equal(OpenCodeTaskArgsSchema.safeParse({ action: 'run', project: 'jamefirewall' }).success, false);
+assert.equal(OpenCodeReadArgsSchema.safeParse({ action: 'status', project: 'example-firewall' }).success, false);
+assert.equal(OpenCodeTaskArgsSchema.safeParse({ action: 'run', project: 'example-firewall' }).success, false);
 assert.equal(
     OpenCodeTaskArgsSchema.safeParse({
         action: 'continue',
-        project: 'jamefirewall',
+        project: 'example-firewall',
         sessionId: 'ses_test',
         prompt: 'continue safely',
     }).success,

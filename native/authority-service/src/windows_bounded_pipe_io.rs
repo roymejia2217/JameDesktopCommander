@@ -33,8 +33,10 @@ pub(super) fn event() -> Result<OwnedHandle, IdentityDenied> {
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
+pub(super) const MAX_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) fn deadline(timeout: Duration) -> Result<Instant, IdentityDenied> {
-    if timeout < Duration::from_millis(1) || timeout > Duration::from_secs(30) {
+    if timeout < Duration::from_millis(1) || timeout > MAX_TIMEOUT {
         return Err(IdentityDenied);
     }
     Instant::now().checked_add(timeout).ok_or(IdentityDenied)

@@ -17,7 +17,7 @@ length accounting, and Win32 error handling.
 The Windows-only C4g wrapper now calls
 `windows_token::verify_current_process_identity()`. It opens its
 own **read-only TOKEN_QUERY handle**, resolves the fixed independently
-provisioned `NT SERVICE\\JameDesktopCommanderAuthority` SID and
+provisioned `NT SERVICE\\RDesktopCommanderAuthority` SID and
 uses the same `token_user_matches_service` query and bounded SID decoder
 as C4o. This helper validates the complete `TokenUser` response including
 pointers and subauthority lengths before calling `EqualSid`.

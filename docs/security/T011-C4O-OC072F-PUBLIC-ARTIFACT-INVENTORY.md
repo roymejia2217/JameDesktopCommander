@@ -2,7 +2,7 @@
 
 **Scope:** isolated test-only, non-release security-hardening increment.
 **Acceptance:** protected PR plus successful required CI and postmerge.
-**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 **SCM:** terminal `Stopped`, `releaseEligible: false`, no I/O grant.
 
 ## Existing, reviewed GitHub artifact surfaces

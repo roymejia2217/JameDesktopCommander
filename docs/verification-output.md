@@ -1,6 +1,6 @@
 # Verification output: compact console, complete local test logs
 
-**Scope:** incremental work on [issue #34](https://github.com/roymejia2217/JameDesktopCommander/issues/34).
+**Scope:** incremental work on [issue #34](https://github.com/roymejia2217/RDesktopCommander/issues/34).
 This change affects the display of the existing Node unit-test suite only.
 All test files, test selection, concurrency, quality gates, build stages,
 Husky checks and exit-code behavior remain unchanged.
@@ -37,7 +37,7 @@ build and other repository checks; it is **not** a measured MCP delay.
 Runs have different test counts and runner conditions; they do not
 establish a speedup. MCP transport, model-side read and UI rendering
 timings remain separately unmeasured. Each run is publicly inspectable
-at `https://github.com/roymejia2217/JameDesktopCommander/actions/runs/<id>`.
+at `https://github.com/roymejia2217/RDesktopCommander/actions/runs/<id>`.
 
 ## Standard Node.js reporter composition
 

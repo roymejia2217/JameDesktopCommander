@@ -4,7 +4,7 @@ import { projectLinuxOperatorOverview } from '../dist/platform/linux/tunnel-oper
 import { runLinuxTunnelCommand } from '../dist/platform/linux/tunnel-lifecycle.js';
 
 const status = {
-  unit: 'jame-desktop-commander-tunnel.service',
+  unit: 'r-desktop-commander-tunnel.service',
   active: true, enabled: true, healthy: true, controlPlanePoll: true,
   credentialSource: 'file_reference',
 };

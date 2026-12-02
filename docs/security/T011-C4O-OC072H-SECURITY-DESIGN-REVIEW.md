@@ -2,7 +2,7 @@
 
 **Status:** REVIEW FINDINGS; NOT APPROVED FOR IMPLEMENTATION.
 **Parent design:** [OC-07.2g](T011-C4O-OC072G-CONFIDENTIAL-RECEIPT-PROTOCOL.md).
-**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 **Baseline:** protected `main` at `136f93718cbc46e0400c8c157ca0706edb0f11cc`.
 **Authority:** no independent security sign-off or operational authorization.
 

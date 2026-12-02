@@ -1,6 +1,6 @@
 # T011-C PDF byte operations: non-shipping integration seam
 
-**Issue:** [#139](https://github.com/roymejia2217/JameDesktopCommander/issues/139).
+**Issue:** [#139](https://github.com/roymejia2217/RDesktopCommander/issues/139).
 **Base:** `9ba0a9a73904fd2d7d676814d18e165d2e02b851`.
 **Status:** Byte-oriented PDF processing seam only; **not a production security fix**.
 

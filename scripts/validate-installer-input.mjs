@@ -12,7 +12,7 @@ export function validateInstallerInput({ pkg, manifest, target, expectedCommit }
   assert.ok(VALID_TARGETS.has(target), 'Unexpected installer target');
   assert.match(expectedCommit, SHA, 'Invalid source commit');
   assert.equal(pkg?.private, true, 'Installer must never enable npm registry publishing');
-  assert.equal(pkg?.name, '@roymejia2217/jame-desktop-commander');
+  assert.equal(pkg?.name, '@roymejia2217/r-desktop-commander');
   assert.match(pkg?.version, /^\d+\.\d+\.\d+$/, 'Invalid installer version');
   assert.equal(manifest?.schemaVersion, 1);
   assert.equal(manifest?.releaseEligible, false, 'Unreviewed installer cannot be release-eligible');

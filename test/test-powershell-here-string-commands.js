@@ -10,7 +10,7 @@ function hasBlockedCommand(source) {
 
 test('read-only regex alternatives in PowerShell here-strings are not commands', () => {
   const wrapped = String.raw`$payload=@'
-& git -C 'E:\Proyectos\JameFirewall' grep -n -E 'New-NetFirewallRule|Remove-NetFirewallRule|netsh|Stopwatch' -- src | Select-Object -First 3
+& git -C 'E:\Proyectos\ExampleFirewall' grep -n -E 'New-NetFirewallRule|Remove-NetFirewallRule|netsh|Stopwatch' -- src | Select-Object -First 3
 '@
 Invoke-Expression $payload`;
   assert.equal(hasBlockedCommand(wrapped), false);

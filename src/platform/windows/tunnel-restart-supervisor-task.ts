@@ -7,7 +7,7 @@ import {
 } from './scheduled-task.js';
 
 export const DEFAULT_WINDOWS_TUNNEL_RESTART_SUPERVISOR_TASK_NAME =
-    'JameDesktopCommander Tunnel Restart Supervisor';
+    'RDesktopCommander Tunnel Restart Supervisor';
 
 export interface WindowsTunnelRestartSupervisorTaskOptions {
     author: string;
@@ -41,7 +41,7 @@ export function buildWindowsTunnelRestartSupervisorTaskXml(
         '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
         '  <RegistrationInfo>',
         `    <Author>${escapeWindowsTaskXml(author)}</Author>`,
-        '    <Description>Runs the JameDesktopCommander Secure MCP Tunnel restart supervisor outside the tunnel process tree.</Description>',
+        '    <Description>Runs the RDesktopCommander Secure MCP Tunnel restart supervisor outside the tunnel process tree.</Description>',
         '  </RegistrationInfo>',
         '  <Triggers />',
         '  <Principals>',

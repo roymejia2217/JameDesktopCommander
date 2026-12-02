@@ -3,7 +3,7 @@
 **Date:** 2026-10-13
 **Affected change:** T011-C4n / pull request #71
 **Protected main commit:** `a7f15d7ba3d1c8ddf3f8ccdc95f9fd2e72e5524a`
-**CI evidence:** https://github.com/roymejia2217/JameDesktopCommander/actions/runs/38447118743
+**CI evidence:** https://github.com/roymejia2217/RDesktopCommander/actions/runs/38447118743
 
 ## Observed outcome
 

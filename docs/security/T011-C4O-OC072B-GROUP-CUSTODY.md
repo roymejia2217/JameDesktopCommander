@@ -2,7 +2,7 @@
 
 **State:** experimental pre-export security slice, pending protected PR and CI.
 **Authorization:** permanently deny-only, `releaseEligible: false`.
-**Tracking:** [issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+**Tracking:** [issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 
 ## Defect / risk
 

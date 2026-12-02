@@ -52,7 +52,7 @@ export function verifyReleaseIdentity({ pkg, server, manifest, expectedRepositor
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const expectedRepository = process.env.GITHUB_REPOSITORY;
-    if (expectedRepository !== 'roymejia2217/JameDesktopCommander') {
+    if (expectedRepository !== 'roymejia2217/RDesktopCommander') {
       refuse('UNTRUSTED_CI_REPOSITORY');
     }
     const pkg = JSON.parse(readFileSync('package.json', 'utf8'));

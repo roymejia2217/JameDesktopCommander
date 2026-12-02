@@ -614,8 +614,8 @@ exit
         $outsideBefore = (Get-FileHash -LiteralPath $scmOutside -Algorithm SHA256).Hash
         $processStateUncertain = $true
         & (Join-Path (Get-Location).Path 'test/security/t011-windows-scm-acceptance.ps1') -StorageDrive $volume -StorageGuid $volumeGuid -StorageImage $vhd | Tee-Object -Variable scmResult
-        if ((Get-Service -Name 'JameDesktopCommanderAuthority' -ErrorAction SilentlyContinue) -or
-            (Get-Service -Name 'JameDesktopCommanderIssuer' -ErrorAction SilentlyContinue)) {
+        if ((Get-Service -Name 'RDesktopCommanderAuthority' -ErrorAction SilentlyContinue) -or
+            (Get-Service -Name 'RDesktopCommanderIssuer' -ErrorAction SilentlyContinue)) {
             throw 'E_STORAGE_SCM_CLEANUP_UNVERIFIED'
         }
         $processStateUncertain = $false

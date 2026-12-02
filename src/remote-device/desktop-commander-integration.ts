@@ -80,7 +80,7 @@ export class DesktopCommanderIntegration {
 
         if (!config) {
             console.debug('[DEBUG] No MCP config found');
-            throw new Error('E_LOCAL_MCP_RUNTIME_UNAVAILABLE: repair or rebuild the installed JameDesktopCommander runtime.');
+            throw new Error('E_LOCAL_MCP_RUNTIME_UNAVAILABLE: repair or rebuild the installed RDesktopCommander runtime.');
         }
 
         console.log(` - ⏳ Connecting to Local Desktop Commander MCP using: ${config.command} ${config.args.join(' ')}`);

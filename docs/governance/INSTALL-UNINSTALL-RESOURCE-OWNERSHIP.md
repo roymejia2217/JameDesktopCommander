@@ -42,11 +42,11 @@ flowchart TD
 
 | Resource | Windows source / removal | Linux source / removal | Current status |
 | --- | --- | --- | --- |
-| Application runtime, MCP, official client, read-only operator UI, notices | Inno Files under app root; Inno uninstaller | nFPM payload under /opt/jame-desktop-commander; dpkg remove and purge | Package-only E2E proven. |
+| Application runtime, MCP, official client, read-only operator UI, notices | Inno Files under app root; Inno uninstaller | nFPM payload under /opt/r-desktop-commander; dpkg remove and purge | Package-only E2E proven. |
 | Launchers / registration | HKCU ARP key + two per-user Start-menu shortcuts | /usr/bin/jdc, desktop launcher, dpkg registration | Created and removed in CI. |
-| Managed autostart | Desktop Commander Windows Tunnel Task Scheduler task from explicit jdc tunnel install | User systemd unit jame-desktop-commander-tunnel.service and enabled symlinks | Independently installed by CLI, **not package-owned**. |
-| Recovery | Optional JameDesktopCommander Tunnel Restart Supervisor task | systemd-user Restart policy | Windows CLI uninstall attempts supervisor deletion; still separate from EXE uninstall. |
-| Other live-host resources | JameDesktopCommander UI Bridge, older ChatGPT Desktop Commander Remote / OpenCode tasks | Independent bridges/processes possible | **Origin unproven**: never delete by fuzzy name or process-family pattern. |
+| Managed autostart | Desktop Commander Windows Tunnel Task Scheduler task from explicit jdc tunnel install | User systemd unit r-desktop-commander-tunnel.service and enabled symlinks | Independently installed by CLI, **not package-owned**. |
+| Recovery | Optional RDesktopCommander Tunnel Restart Supervisor task | systemd-user Restart policy | Windows CLI uninstall attempts supervisor deletion; still separate from EXE uninstall. |
+| Other live-host resources | RDesktopCommander UI Bridge, older ChatGPT Desktop Commander Remote / OpenCode tasks | Independent bridges/processes possible | **Origin unproven**: never delete by fuzzy name or process-family pattern. |
 | Provider profile / credential | Official client profile and separately protected credential file | Official client per-user profile, credential source and systemd user environment | External/operator created; no package ownership. Provider-side key revocation is not implemented. |
 | Startup, environment, firewall, ports | Package must not change Run/RunOnce, Startup folder, machine/user environment, persistent firewall, or leave app-root processes | Package must not change user-systemd or environment files and must remove its app files | Package-only regression checks; full tunnel removal unproven. |
 | Logs, caches, rollback / settings | Independent operator/bridge/runtime directories may exist outside app root | User data and systemd journal outside /opt | No complete inventory/retention contract; never delete foreign data. |

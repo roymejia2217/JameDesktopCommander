@@ -1,5 +1,5 @@
 # C4m: CI-only SCM acceptance. Not a production installer.
-param([string] $StorageDrive, [string] $StorageGuid, [string] $StorageImage)
+param([string] $StorageDrive, [string] $StorageGuid, [string] $StorageImage, [string] $ManagedHostInput, [string] $OfficialTunnelBinary)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
@@ -7,6 +7,17 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'E_SCM_EPHEMERAL_WINDOWS_RUNNER_REQUIRED'
 }
 $storageOnly = [bool]$StorageDrive
+$managedHost = [bool]$ManagedHostInput
+if ($managedHost -ne [bool]$OfficialTunnelBinary -or ($managedHost -and $storageOnly)) { throw 'E_SCM_MANAGED_INPUT' }
+if ($managedHost) {
+    if ($env:GITHUB_REPOSITORY -ne 'roymejia2217/RDesktopCommander' -or -not $env:RUNNER_TEMP) { throw 'E_SCM_MANAGED_RUNNER' }
+    $inputItem = Get-Item -LiteralPath $ManagedHostInput
+    $expectedBinary = Join-Path $env:RUNNER_TEMP 'jdc-t011-official-tunnel-client/tunnel-client.exe'
+    if (-not $inputItem.PSIsContainer -or ($inputItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $inputItem.Parent.FullName -ne [IO.Path]::GetFullPath($env:RUNNER_TEMP) -or
+        $inputItem.Name -notmatch '^jdc-t011-win-host-[0-9]+$' -or
+        [IO.Path]::GetFullPath($OfficialTunnelBinary) -ne [IO.Path]::GetFullPath($expectedBinary)) { throw 'E_SCM_MANAGED_PATH' }
+}
 if ($storageOnly -ne [bool]$StorageGuid -or $storageOnly -ne [bool]$StorageImage) {
     throw 'E_SCM_STORAGE_INPUT_INCOMPLETE'
 }
@@ -31,7 +42,7 @@ function Assert-ScmStorageVolume {
     }
 }
 if ($storageOnly) { Assert-ScmStorageVolume }
-$serviceName = 'JameDesktopCommanderAuthority'
+$serviceName = 'RDesktopCommanderAuthority'
 $virtualAccount = "NT SERVICE\$serviceName"
 $sc = (Get-Command sc.exe -ErrorAction Stop).Source
 $stage = Join-Path $env:ProgramData ('JDC-T011-SCM-' + [guid]::NewGuid().ToString('N'))
@@ -42,9 +53,15 @@ $clientBuilt = Join-Path (Get-Location).Path 'native/authority-service/target/de
 $proofBinary = Join-Path $stage 'jdc-authority-scm-issued-proof.exe'
 $clientBinary = Join-Path $stage 'jdc-authority-scm-issued-client.exe'
 $created = $false
-$issuerName = 'JameDesktopCommanderIssuer'
+$issuerName = 'RDesktopCommanderIssuer'
 $issuerAccount = "NT SERVICE\$issuerName"
 $issuerCreated = $false
+$hostCreated = $false
+$hostStageCreated = $false
+$hostName = 'RDesktopCommanderOfficialHost'
+$hostAccount = "NT SERVICE\$hostName"
+$hostStage = Join-Path $env:ProgramData ('JDC-T011-OFFICIAL-HOST-' + (Split-Path $stage -Leaf).Substring('JDC-T011-SCM-'.Length))
+if ($managedHost -and ((Get-Service -Name $hostName -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $hostStage))) { throw 'E_SCM_HOST_PREEXISTS' }
 if (Get-Service -Name $issuerName -ErrorAction SilentlyContinue) {
     throw 'E_SCM_ISSUER_PREEXISTS'
 }
@@ -168,6 +185,45 @@ function Set-DualRoleAcl([string] $target, [bool] $directory, $authoritySid, $is
     Assert-DualRoleAcl $target $authoritySid $issuerSid $issuerRights $true
 }
 
+function Wait-ManagedSdkReady([string] $state, $issuerSid, $authoritySid, [System.Security.AccessControl.FileSystemRights] $rights) {
+    $marker = Join-Path $state 'host-ready'
+    $watcher = [IO.FileSystemWatcher]::new($state, 'host-ready')
+    try {
+        $watcher.NotifyFilter = [IO.NotifyFilters]::FileName
+        $watcher.EnableRaisingEvents = $true
+        if (-not (Test-Path -LiteralPath $marker)) {
+            $null = $watcher.WaitForChanged([IO.WatcherChangeTypes]'Created, Renamed', 8000)
+        }
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'E_SCM_MANAGED_SDK_NOT_READY' }
+        $item = Get-Item -LiteralPath $marker
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $item.Length -ne 21 -or [IO.File]::ReadAllText($marker) -cne 'JDC_MANAGED_SDK_READY') { throw 'E_SCM_MANAGED_SDK_READY_FORMAT' }
+        Assert-DualRoleAcl $marker $authoritySid $issuerSid $rights $false @($issuerSid.Value)
+    } finally {
+        $watcher.Dispose()
+    }
+}
+function Set-OfficialHostAcl([string] $target, [bool] $directory, $hostSid, [System.Security.AccessControl.FileSystemRights] $rights) {
+    $acl = Get-Acl -LiteralPath $target
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) { $acl.RemoveAccessRuleSpecific($rule) }
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::None
+    if ($directory) { $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' }
+    $expected = @{ 'S-1-5-32-544' = [int][System.Security.AccessControl.FileSystemRights]::FullControl; 'S-1-5-18' = [int][System.Security.AccessControl.FileSystemRights]::FullControl; $hostSid.Value = [int]($rights -bor [System.Security.AccessControl.FileSystemRights]::Synchronize) }
+    foreach ($entry in $expected.GetEnumerator()) {
+        $sid = [System.Security.Principal.SecurityIdentifier]::new($entry.Key)
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, [System.Security.AccessControl.FileSystemRights]$entry.Value, $inherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow))
+    }
+    Set-Acl -LiteralPath $target -AclObject $acl
+    $actual = Get-Acl -LiteralPath $target
+    $rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    if (-not $actual.AreAccessRulesProtected -or $rules.Count -ne 3 -or $actual.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -notin @('S-1-5-18','S-1-5-32-544',[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) { throw 'E_SCM_HOST_ACL' }
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if (-not $expected.ContainsKey($sid) -or [int]$rule.FileSystemRights -ne $expected[$sid] -or $rule.AccessControlType -ne 'Allow') { throw 'E_SCM_HOST_ACL' }
+        $expected.Remove($sid)
+    }
+}
 function Invoke-ScmAsAttacker([pscredential] $identity, [string[]] $arguments) {
     $child = Start-Process -FilePath $sc -Credential $identity -ArgumentList $arguments -WorkingDirectory $env:windir -PassThru -Wait -ErrorAction Stop
     if ($null -eq $child.ExitCode) { throw 'E_SCM_ATTACKER_EXIT_UNAVAILABLE' }
@@ -356,6 +412,61 @@ try {
     $sentinel = Join-Path $authorityRead 'sentinel.bin'
     [IO.File]::WriteAllBytes($sentinel, [Text.Encoding]::ASCII.GetBytes('SERVICE_DOMAIN_BYTES'))
     Set-RestrictedAcl $sentinel $false $virtualSid
+    if ($managedHost) {
+        $hostProof = Join-Path $hostStage 'jdc-authority-scm-issued-proof.exe'
+        $hostCommand = '"' + $hostProof + '" --official-host-proof'
+        New-Item -ItemType Directory -Path $hostStage | Out-Null
+        $hostStageCreated = $true
+        & $sc create $hostName 'type=' 'own' 'start=' 'demand' 'binPath=' $hostCommand | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_CREATE' }
+        $hostCreated = $true
+        & $sc config $hostName 'obj=' $hostAccount | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_ACCOUNT' }
+        & $sc sidtype $hostName restricted | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_RESTRICTED' }
+        & $sc privs $hostName SeChangeNotifyPrivilege | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_PRIVILEGES' }
+        & $sc sdset $hostName $expectedSddl | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_DACL' }
+        Assert-ScmDacl (Get-ScmDescriptor $hostName)
+        $hostSid = ([System.Security.Principal.NTAccount]::new($hostAccount)).Translate([System.Security.Principal.SecurityIdentifier])
+        if ($hostSid.Value -in @($virtualSid.Value,$issuerSid.Value)) { throw 'E_SCM_HOST_IDENTITY' }
+        if ((Invoke-ScmAsAttacker $attackerCredential @('start',$hostName)) -ne 5) { throw 'E_SCM_HOST_ATTACKER_START' }
+        Set-OfficialHostAcl $hostStage $true $hostSid $rx
+        $hostState = Join-Path $hostStage 'state'
+        $sdkPki = Join-Path $stage 'sdk-pki'
+        $sdkManagedState = Join-Path $stage 'sdk-managed-state'
+        foreach ($directory in @($hostState,$sdkPki,$sdkManagedState)) { New-Item -ItemType Directory -Path $directory | Out-Null }
+        Set-OfficialHostAcl $hostState $true $hostSid $modify
+        Set-DualRoleAcl $sdkPki $true $virtualSid $issuerSid $rx
+        Set-DualRoleAcl $sdkManagedState $true $virtualSid $issuerSid $modify
+        foreach ($entry in @(@{Source=$proofBuilt;Name='jdc-authority-scm-issued-proof.exe'},@{Source=$OfficialTunnelBinary;Name='tunnel-client.exe'})) {
+            $sourceItem = Get-Item -LiteralPath $entry.Source
+            if ($sourceItem.PSIsContainer -or ($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'E_SCM_HOST_IMAGE' }
+            $destination = Join-Path $hostStage $entry.Name
+            Copy-Item -LiteralPath $entry.Source -Destination $destination
+            Set-OfficialHostAcl $destination $false $hostSid $rx
+            if ((Get-FileHash -LiteralPath $entry.Source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) { throw 'E_SCM_HOST_IMAGE_HASH' }
+        }
+        foreach ($name in @('ca.pem','host.pem','host.key','api.key','server.pem','server.key','host-plan.txt')) {
+            $source = Join-Path $ManagedHostInput $name
+            $item = Get-Item -LiteralPath $source
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -lt 1 -or $item.Length -gt 32768) { throw 'E_SCM_HOST_PKI_INPUT' }
+            if ($name -notin @('server.pem','server.key')) {
+                $destination = Join-Path $hostStage $name
+                Copy-Item -LiteralPath $source -Destination $destination
+                Set-OfficialHostAcl $destination $false $hostSid $rx
+            }
+            if ($name -notin @('host.key','api.key')) {
+                $destination = Join-Path $sdkPki $name
+                Copy-Item -LiteralPath $source -Destination $destination
+                Set-DualRoleAcl $destination $false $virtualSid $issuerSid $rx
+            }
+            if ($name -in @('host.key','api.key','server.key')) { Remove-Item -LiteralPath $source -Force }
+        }
+        $hostConfig = Get-CimInstance Win32_Service -Filter "Name='$hostName'"
+        if ($null -eq $hostConfig -or $hostConfig.PathName -ne $hostCommand -or $hostConfig.StartName -ne $hostAccount -or $hostConfig.StartMode -ne 'Manual') { throw 'E_SCM_HOST_CONFIG' }
+    }
     $node = (Get-Command node.exe -ErrorAction Stop).Source
     if (-not [IO.Path]::IsPathFullyQualified($node)) { throw 'E_SCM_SDK_NODE_NOT_ABSOLUTE' }
     $runtimeFiles = @(
@@ -410,6 +521,7 @@ try {
     New-Item -ItemType Directory -Path $support -Force -ErrorAction Stop | Out-Null
     $supportFiles = @('t011-issued-sdk-native-read.mjs', 't011-windows-scm-sdk-client.mjs')
     if ($storageOnly) { $supportFiles += 't011-issued-sdk-native-mutations.mjs' }
+    if ($managedHost) { $supportFiles += @('t011-official-tunnel-read.mjs','t011-pinned-mcp-https.mjs','t011-windows-scm-managed-client.mjs') }
     foreach ($name in $supportFiles) {
         $source = Join-Path (Get-Location).Path ('test/security/support/' + $name)
         $destination = Join-Path $support $name
@@ -423,12 +535,13 @@ try {
         Assert-DualRoleAcl $entry.FullName $virtualSid $issuerSid $rx $false $trustedOwners
     }
     # All three distinct experiments are mandatory.
-    $scenarios = if ($storageOnly) { @('sdk-mutation', 'sdk-cancel') } else { @('observer', 'resume', 'sdk-read') }
+    $scenarios = if ($storageOnly) { @('sdk-mutation', 'sdk-cancel') } elseif ($managedHost) { @('managed-read') } else { @('observer', 'resume', 'sdk-read') }
     foreach ($scenario in $scenarios) {
     $issuerCommand = '"' + $proofBinary + '" --issuer-' + $scenario + '-proof'
     $observerCommand = '"' + $proofBinary + '" --authority-' + $scenario + '-proof'
     $expectedObserver = switch ($scenario) { 'observer' { 8 } 'resume' { 12 } 'sdk-read' { 16 } }
     $expectedIssuer = switch ($scenario) { 'observer' { 10 } 'resume' { 14 } 'sdk-read' { 18 } }
+    if ($managedHost) { $expectedObserver = 70; $expectedIssuer = 71 }
     if ($storageOnly) {
         $expectedObserver = switch ($scenario) { 'sdk-mutation' { 60 } 'sdk-cancel' { 62 } }
         $expectedIssuer = switch ($scenario) { 'sdk-mutation' { 61 } 'sdk-cancel' { 63 } }
@@ -460,8 +573,19 @@ try {
     }
     Assert-DualRoleAcl $record $virtualSid $issuerSid $modify $false
     & $sc start $serviceName | Out-Null
+    if ($managedHost) {
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_MANAGED_AUTHORITY_START' }
+        Wait-ManagedSdkReady $sdkManagedState $issuerSid $virtualSid $modify
+        & $sc start $hostName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_START' }
+        $hostController = Get-Service -Name $hostName
+        $hostController.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [timespan]::FromSeconds(15))
+        $hostController.Dispose()
+        $hostStatus = Get-CimInstance Win32_Service -Filter "Name='$hostName'"
+        if ($hostStatus.State -ne 'Running' -or $hostStatus.ProcessId -eq 0) { throw 'E_SCM_HOST_NOT_RUNNING' }
+    }
     $controller = Get-Service -Name $serviceName -ErrorAction Stop
-    $controller.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds(15))
+    $controller.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds($(if ($managedHost) { 65 } else { 15 })))
     $observerState = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
     if ($null -eq $observerState -or $observerState.State -ne 'Stopped' -or
         $observerState.ExitCode -ne 1066 -or $observerState.ServiceSpecificExitCode -ne $expectedObserver -or
@@ -496,6 +620,16 @@ try {
         throw 'E_SCM_JOB_HANDOFF_RECORD_CUSTODY'
     }
     Assert-DualRoleAcl $jobRecord $virtualSid $issuerSid $modify $false
+    if ($managedHost) {
+        & $sc stop $hostName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_STOP' }
+        $hostController = Get-Service -Name $hostName
+        $hostController.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds(15))
+        $hostController.Dispose()
+        $hostStatus = Get-CimInstance Win32_Service -Filter "Name='$hostName'"
+        if ($hostStatus.State -ne 'Stopped' -or $hostStatus.ProcessId -ne 0 -or $hostStatus.ExitCode -ne 1066 -or $hostStatus.ServiceSpecificExitCode -ne 68) { throw 'E_SCM_HOST_TERMINAL' }
+        Assert-ScmDacl (Get-ScmDescriptor $hostName)
+    }
     if ((Get-ScmDescriptor) -ne $baselineDescriptor) { throw 'E_SCM_PROOF_SERVICE_DACL_CHANGED' }
     Assert-ScmDacl (Get-ScmDescriptor $issuerName)
     }
@@ -516,6 +650,24 @@ catch {
 }
 finally {
     $cleanupFailure = $false
+    $hostStopped = $true
+    if ($hostCreated) {
+        try {
+            $hostController = Get-Service -Name $hostName
+            if ($hostController.Status -ne 'Stopped') {
+                & $sc stop $hostName | Out-Null
+                $hostController.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds(20))
+            }
+            $hostController.Dispose()
+            $hostStatus = Get-CimInstance Win32_Service -Filter "Name='$hostName'"
+            if ($null -eq $hostStatus -or $hostStatus.State -ne 'Stopped' -or $hostStatus.ProcessId -ne 0) { throw 'E_SCM_HOST_CLEANUP' }
+            & $sc delete $hostName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_CLEANUP' }
+        } catch { $hostStopped = $false; $cleanupFailure = $true }
+    }
+    if ($hostStageCreated -and $hostStopped) {
+        try { Remove-Item -LiteralPath $hostStage -Recurse -Force } catch { $cleanupFailure = $true }
+    }
     $issuerStopped = $true
     if ($issuerCreated) {
         try {
@@ -566,6 +718,10 @@ if ($null -ne $primaryFailure) { throw $primaryFailure }
 if ($storageOnly) {
     Write-Output 'T011_WINDOWS_SCM_ADMITTED_SDK_MUTATIONS_PASS_NONRELEASE'
     Write-Output 'T011_WINDOWS_SCM_ADMITTED_SDK_CANCEL_REPLAY_PASS_NONRELEASE'
+    return
+}
+if ($managedHost) {
+    Write-Output 'T011_WINDOWS_SCM_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE'
     return
 }
 Write-Output 'T011_WINDOWS_SCM_DISTINCT_PRINCIPAL_PIN_PASS_NONRELEASE'

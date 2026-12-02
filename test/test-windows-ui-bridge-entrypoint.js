@@ -17,7 +17,7 @@ const result = spawnSync(
 
 assert.equal(result.error, undefined);
 assert.equal(result.status, 0, result.stderr);
-assert.match(result.stdout, /JameDesktopCommander Windows UI bridge lifecycle/);
+assert.match(result.stdout, /RDesktopCommander Windows UI bridge lifecycle/);
 assert.match(result.stdout, /desktop-commander ui-bridge install/);
 assert.doesNotMatch(result.stdout, /jsonrpc/);
 

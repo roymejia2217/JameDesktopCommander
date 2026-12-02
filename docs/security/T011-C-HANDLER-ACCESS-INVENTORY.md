@@ -1,12 +1,12 @@
 # T011-C — Path-dependent MCP filesystem consumer inventory
 
 **Status:** Design and migration inventory only. **No production mitigation**.
-**Issue:** [#139](https://github.com/roymejia2217/JameDesktopCommander/issues/139).
+**Issue:** [#139](https://github.com/roymejia2217/RDesktopCommander/issues/139).
 **Source revision:** `9ba0a9a73904fd2d7d676814d18e165d2e02b851`
 (protected `main`, 2026-10-20).
 **Gates:** [T011 capability boundary](T011-FILESYSTEM-CAPABILITY-BOUNDARY.md),
-[#124 N-API ownership](https://github.com/roymejia2217/JameDesktopCommander/issues/124),
-[#80 SCM privilege review](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+[#124 N-API ownership](https://github.com/roymejia2217/RDesktopCommander/issues/124),
+[#80 SCM privilege review](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 
 This records **confirmed source-level path operations**, not a completed
 call-graph proof or a claim that a specific race is exploitable in every

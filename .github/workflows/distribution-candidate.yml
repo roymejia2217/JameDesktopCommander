@@ -275,6 +275,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $name = if ($IsWindows) { 'tunnel-client.exe' } else { 'tunnel-client' }
           $env:JDC_T011_OFFICIAL_TUNNEL_BIN = Join-Path (Join-Path $env:RUNNER_TEMP 'jdc-official-tunnel-client') $name
+          $env:JDC_T011_OPENSSL_BIN = if ($IsWindows) { Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe' } else { (Get-Command openssl -ErrorAction Stop).Source }
+          if (-not (Test-Path -LiteralPath $env:JDC_T011_OPENSSL_BIN -PathType Leaf)) { throw 'OpenSSL executable unavailable' }
           node --env-file=test/test.env --import=./test/setup-test-environment.js --test test/security/t011-official-tunnel-native-read.test.mjs test/integration/official-tunnel-health.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Official tunnel transport or health acceptance failed' }
 
@@ -319,11 +321,11 @@ jobs:
           $compiler = Join-Path $tools 'compiler/tools/ISCC.exe'
           if ((Get-AuthenticodeSignature -LiteralPath $compiler).Status -ne 'Valid') { throw 'Inno compiler signature invalid' }
           New-Item -ItemType Directory -Path $env:JDC_INSTALLER_OUTPUT -Force | Out-Null
-          & $compiler /Qp 'packaging/windows/JameDesktopCommander.iss'
+          & $compiler /Qp 'packaging/windows/RDesktopCommander.iss'
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
           # Protected-root experiment: same verified inputs, separate AppId,
           # no upload or release of this administrative candidate.
-          & $compiler /Qp /DJDC_PROTECTED_INSTALL 'packaging/windows/JameDesktopCommander.iss'
+          & $compiler /Qp /DJDC_PROTECTED_INSTALL 'packaging/windows/RDesktopCommander.iss'
           if ($LASTEXITCODE -ne 0) { throw 'Protected Inno Setup compilation failed' }
 
       - name: Verify Windows installer install and uninstall
@@ -424,7 +426,7 @@ jobs:
             for proc in /proc/[0-9]*/exe; do
               exe="$(readlink "$proc" 2>/dev/null || true)"
               case "$exe" in
-                /opt/jame-desktop-commander/*)
+                /opt/r-desktop-commander/*)
                   echo 'Linux installed process remains after package lifecycle' >&2
                   exit 1
                   ;;
@@ -433,18 +435,18 @@ jobs:
           }
           test "$(dpkg-deb --field "$deb" Architecture)" = 'amd64'
           test "$(dpkg-deb --field "$deb" Version)" = "${version}-1"
-          dpkg-deb --contents "$deb" | grep -F '/opt/jame-desktop-commander/runtime/node' >/dev/null
+          dpkg-deb --contents "$deb" | grep -F '/opt/r-desktop-commander/runtime/node' >/dev/null
           dpkg-deb --contents "$deb" | grep -F '/usr/bin/jdc' >/dev/null
-          dpkg-deb --contents "$deb" | grep -F '/opt/jame-desktop-commander/jdc-tunnel-operator-ui' >/dev/null
+          dpkg-deb --contents "$deb" | grep -F '/opt/r-desktop-commander/jdc-tunnel-operator-ui' >/dev/null
           dpkg-deb --contents "$deb" | grep -F '/usr/share/applications/jdc-tunnel-operator.desktop' >/dev/null
           sudo dpkg -i "$deb"
           assert_linux_host_boundary
           assert_no_linux_package_process
-          test -x /opt/jame-desktop-commander/runtime/node
-          /opt/jame-desktop-commander/runtime/node --version
+          test -x /opt/r-desktop-commander/runtime/node
+          /opt/r-desktop-commander/runtime/node --version
           test -x /usr/bin/jdc
-          test -x /opt/jame-desktop-commander/tools/tunnel-client/tunnel-client
-          /opt/jame-desktop-commander/tools/tunnel-client/tunnel-client --version | grep '^0\.0\.19' # Installed tunnel client
+          test -x /opt/r-desktop-commander/tools/tunnel-client/tunnel-client
+          /opt/r-desktop-commander/tools/tunnel-client/tunnel-client --version | grep '^0\.0\.19' # Installed tunnel client
           # Validate the experimental managed host against the actual installed
           # package, without provisioning an identity, profile, key or service.
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -458,12 +460,12 @@ jobs:
           test ! -e /usr/lib/sysusers.d/jdc-managed-tunnel.conf
           systemd-sysusers --dry-run "$(realpath -e -- packaging/experimental/linux/sysusers.d/jdc-managed-tunnel.conf)"
           systemd-analyze verify "$(realpath -e -- packaging/experimental/linux/systemd/jdc-managed-tunnel.service)"
-          test -f /opt/jame-desktop-commander/dist/index.js
-          test -x /opt/jame-desktop-commander/jdc-tunnel-operator-ui
-          test -f /opt/jame-desktop-commander/operator-ui-manifest.json
+          test -f /opt/r-desktop-commander/dist/index.js
+          test -x /opt/r-desktop-commander/jdc-tunnel-operator-ui
+          test -f /opt/r-desktop-commander/operator-ui-manifest.json
           test -f /usr/share/applications/jdc-tunnel-operator.desktop
-          node scripts/operator-ui-bundle.mjs verify-installed /opt/jame-desktop-commander "$JDC_CANDIDATE_SOURCE_SHA" linux-x64
-          /opt/jame-desktop-commander/jdc-tunnel-operator-ui --check-installation
+          node scripts/operator-ui-bundle.mjs verify-installed /opt/r-desktop-commander "$JDC_CANDIDATE_SOURCE_SHA" linux-x64
+          /opt/r-desktop-commander/jdc-tunnel-operator-ui --check-installation
           # Exercise the real installed tunnel-client using the upstream
           # version-matched control-plane fixture. Only synthetic credentials.
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -475,7 +477,7 @@ jobs:
           git -C "$upstream" checkout --detach FETCH_HEAD
           test "$(git -C "$upstream" rev-parse HEAD)" = 01d67bb4da0d8359b808b4761f8db171ab682cd7
           mkdir "$upstream/testsupport/jdcmanagedacceptance"
-          cp test/security/managed_tunnel_e2e_test.go "$upstream/testsupport/jdcmanagedacceptance/"
+          cp test/security/managed_tunnel_plane_test.go test/security/managed_tunnel_e2e_test.go "$upstream/testsupport/jdcmanagedacceptance/"
           export JDC_MANAGED_TUNNEL_ACCEPTANCE=1
           export JDC_ACCEPTANCE_SOURCE_ROOT="$GITHUB_WORKSPACE"
           export GOTOOLCHAIN=local
@@ -484,21 +486,21 @@ jobs:
             go test -mod=readonly -count=1 -timeout=4m -json ./testsupport/jdcmanagedacceptance
           ) | tee "$RUNNER_TEMP/jdc-managed-tunnel-acceptance.jsonl"
           jq -es 'any(.[]; .Action == "pass" and .Test == "TestManagedOfficialTunnelDeniesWithoutBroker") and all(.[]; .Action != "skip" and .Action != "fail")' "$RUNNER_TEMP/jdc-managed-tunnel-acceptance.jsonl"
-          sudo dpkg -r jame-desktop-commander
-          sudo dpkg --purge jame-desktop-commander
-          if dpkg-query -W jame-desktop-commander >/dev/null 2>&1; then
+          sudo dpkg -r r-desktop-commander
+          sudo dpkg --purge r-desktop-commander
+          if dpkg-query -W r-desktop-commander >/dev/null 2>&1; then
             echo 'Debian package remains registered after purge' >&2
             exit 1
           fi
-          if [ -e /opt/jame-desktop-commander ]; then
+          if [ -e /opt/r-desktop-commander ]; then
             echo 'Linux application directory remains after remove' >&2
             exit 1
           fi
           assert_linux_host_boundary
           assert_no_linux_package_process
           test ! -e /usr/bin/jdc
-          test ! -e /opt/jame-desktop-commander/jdc-tunnel-operator-ui
-          test ! -e /opt/jame-desktop-commander/operator-ui-manifest.json
+          test ! -e /opt/r-desktop-commander/jdc-tunnel-operator-ui
+          test ! -e /opt/r-desktop-commander/operator-ui-manifest.json
           test ! -e /usr/share/applications/jdc-tunnel-operator.desktop
 
       - name: Retain unpublished installer candidates

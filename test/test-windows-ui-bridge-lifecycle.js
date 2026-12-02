@@ -9,7 +9,7 @@ import {
 
 const task = {
   author: 'DESKTOP-TEST\\Roy',
-  executable: 'C:\\Users\\Roy\\AppData\\Local\\JameDesktopCommander\\ui-bridge\\DesktopCommander.UiBridge.exe',
+  executable: 'C:\\Users\\Roy\\AppData\\Local\\RDesktopCommander\\ui-bridge\\DesktopCommander.UiBridge.exe',
 };
 
 const calls = [];
@@ -32,7 +32,7 @@ const dependencies = {
 
 await installWindowsUiBridgeTask(
   {
-    taskName: 'JameDesktopCommander UI Bridge',
+    taskName: 'RDesktopCommander UI Bridge',
     task,
   },
   dependencies,
@@ -47,7 +47,7 @@ assert.deepEqual(calls[0], {
   args: [
     '/Create',
     '/TN',
-    'JameDesktopCommander UI Bridge',
+    'RDesktopCommander UI Bridge',
     '/XML',
     'C:\\Temp\\jdc-ui-bridge-task-123\\task.xml',
   ],
@@ -55,21 +55,21 @@ assert.deepEqual(calls[0], {
 assert.deepEqual(removals, ['C:\\Temp\\jdc-ui-bridge-task-123']);
 
 calls.length = 0;
-await startWindowsUiBridgeTask('JameDesktopCommander UI Bridge', dependencies);
-await stopWindowsUiBridgeTask('JameDesktopCommander UI Bridge', dependencies);
-await uninstallWindowsUiBridgeTask('JameDesktopCommander UI Bridge', dependencies);
+await startWindowsUiBridgeTask('RDesktopCommander UI Bridge', dependencies);
+await stopWindowsUiBridgeTask('RDesktopCommander UI Bridge', dependencies);
+await uninstallWindowsUiBridgeTask('RDesktopCommander UI Bridge', dependencies);
 assert.deepEqual(calls, [
   {
     executable: 'C:\\Windows\\System32\\schtasks.exe',
-    args: ['/Run', '/TN', 'JameDesktopCommander UI Bridge'],
+    args: ['/Run', '/TN', 'RDesktopCommander UI Bridge'],
   },
   {
     executable: 'C:\\Windows\\System32\\schtasks.exe',
-    args: ['/End', '/TN', 'JameDesktopCommander UI Bridge'],
+    args: ['/End', '/TN', 'RDesktopCommander UI Bridge'],
   },
   {
     executable: 'C:\\Windows\\System32\\schtasks.exe',
-    args: ['/Delete', '/TN', 'JameDesktopCommander UI Bridge', '/F'],
+    args: ['/Delete', '/TN', 'RDesktopCommander UI Bridge', '/F'],
   },
 ]);
 
@@ -77,7 +77,7 @@ const cleanupAfterFailure = [];
 await assert.rejects(
   installWindowsUiBridgeTask(
     {
-      taskName: 'JameDesktopCommander UI Bridge',
+      taskName: 'RDesktopCommander UI Bridge',
       task,
     },
     {

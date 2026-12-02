@@ -24,7 +24,7 @@ check is necessary but never sufficient for filesystem authorization.
 ### Windows x64
 
 The binary resolves the fixed virtual service account
-`NT SERVICE\\JameDesktopCommanderAuthority` through
+`NT SERVICE\\RDesktopCommanderAuthority` through
 `LookupAccountNameW`, queries its **own primary process token** using
 `OpenProcessToken` and `GetTokenInformation(TokenUser)`, and compares
 kernel-issued SIDs using `EqualSid`. Missing account, malformed/

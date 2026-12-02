@@ -21,7 +21,7 @@ export function buildWindowsUiBridgeTaskXml(options: WindowsUiBridgeTaskOptions)
         '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
         '  <RegistrationInfo>',
         `    <Author>${escapeWindowsTaskXml(author)}</Author>`,
-        '    <Description>Runs the JameDesktopCommander Windows UI bridge in the owning interactive user session.</Description>',
+        '    <Description>Runs the RDesktopCommander Windows UI bridge in the owning interactive user session.</Description>',
         '  </RegistrationInfo>',
         '  <Triggers>',
         '    <LogonTrigger>',

@@ -26,7 +26,7 @@ export async function installWindowsUiBridgeTask(
         {
             taskName: options.taskName,
             taskXml: buildWindowsUiBridgeTaskXml(options.task),
-            tempPrefix: 'jame-desktop-commander-ui-bridge-task-',
+            tempPrefix: 'r-desktop-commander-ui-bridge-task-',
             replaceExisting: options.replaceExisting ?? false,
         },
         dependencies,

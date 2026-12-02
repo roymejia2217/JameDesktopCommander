@@ -30,7 +30,7 @@ mod proof {
             fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
             unix::{
                 ffi::OsStrExt,
-                fs::{MetadataExt, PermissionsExt},
+                fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
                 net::{UnixListener, UnixStream},
                 process::CommandExt,
             },
@@ -87,14 +87,35 @@ mod proof {
 
     // Observe only the fixed fixture processes. A permission error is the
     // expected negative result; missing/dead targets are not evidence.
-    fn inspection_denied<T>(result: std::io::Result<T>) -> Result<(), &'static str> {
+    #[derive(Debug, PartialEq, Eq)]
+    enum InspectionEvidence {
+        Denied,
+        Accessible,
+        UnexpectedErrno(Option<i32>),
+    }
+
+    fn classify_inspection<T>(result: std::io::Result<T>) -> InspectionEvidence {
         match result {
-            Err(error)
-                if matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)) =>
-            {
-                Ok(())
+            Ok(_) => InspectionEvidence::Accessible,
+            Err(error) => match error.raw_os_error() {
+                Some(libc::EACCES) | Some(libc::EPERM) => InspectionEvidence::Denied,
+                errno => InspectionEvidence::UnexpectedErrno(errno),
+            },
+        }
+    }
+
+    fn inspection_denied<T>(
+        probe: &'static str,
+        result: std::io::Result<T>,
+    ) -> Result<(), &'static str> {
+        match classify_inspection(result) {
+            InspectionEvidence::Denied => Ok(()),
+            failure => {
+                // Fixed probe label and kernel errno only. Never print paths,
+                // process IDs, raw errors, handle contents or credential bytes.
+                eprintln!("T011_SDK_INSPECTION_FAILURE probe={probe} result={failure:?}");
+                Err("E_PEER_SDK_INSPECTION_NOT_DENIED")
             }
-            _ => Err("E_PEER_SDK_INSPECTION_NOT_DENIED"),
         }
     }
 
@@ -146,19 +167,33 @@ mod proof {
                     .strip_prefix("/")
                     .map_err(|_| "E_PEER_SDK_STATE_PATH")?,
             );
-            for target in [
-                state.join("sdk-state-proof"),
-                private.join("sdk-state-proof"),
+            for (read_probe, write_probe, target) in [
+                (
+                    "host_state_read",
+                    "host_state_write",
+                    state.join("sdk-state-proof"),
+                ),
+                (
+                    "private_state_read",
+                    "private_state_write",
+                    private.join("sdk-state-proof"),
+                ),
             ] {
-                inspection_denied(File::open(&target))?;
-                inspection_denied(fs::OpenOptions::new().write(true).open(&target))?;
+                inspection_denied(read_probe, File::open(&target))?;
+                inspection_denied(
+                    write_probe,
+                    fs::OpenOptions::new().write(true).open(&target),
+                )?;
             }
-            inspection_denied(fs::read_link(format!("{proc}/root")))?;
-            inspection_denied(fs::read_link(format!("{proc}/ns/mnt")))?;
-            inspection_denied(fs::read_link(format!("{proc}/exe")))?;
-            inspection_denied(fs::read_link(format!("{proc}/fd/0")))?;
-            inspection_denied(File::open(format!("{proc}/maps")))?;
-            inspection_denied(File::open(format!("{proc}/mem")))?;
+            inspection_denied("proc_root", fs::read_link(format!("{proc}/root")))?;
+            inspection_denied(
+                "proc_mount_namespace",
+                fs::read_link(format!("{proc}/ns/mnt")),
+            )?;
+            inspection_denied("proc_executable", fs::read_link(format!("{proc}/exe")))?;
+            inspection_denied("proc_stdin", fs::read_link(format!("{proc}/fd/0")))?;
+            inspection_denied("proc_maps", File::open(format!("{proc}/maps")))?;
+            inspection_denied("proc_mem", File::open(format!("{proc}/mem")))?;
             let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
             if raw < 0 || raw > i64::from(i32::MAX) {
                 return Err("E_PEER_SDK_INSPECTION_PIDFD");
@@ -172,7 +207,7 @@ mod proof {
                 }
                 return Err("E_PEER_SDK_DESCRIPTOR_DUPLICATED");
             }
-            inspection_denied::<()>(Err(std::io::Error::last_os_error()))?;
+            inspection_denied::<()>("pidfd_getfd", Err(std::io::Error::last_os_error()))?;
         } else {
             // Positive READ-mode controls distinguish actual confinement
             // from a broken procfs, mismatched identity or missing target.
@@ -322,6 +357,50 @@ mod proof {
         } != 0
         {
             return Err("E_PEER_SDK_STATE_MOUNT");
+        }
+        Ok(())
+    }
+
+    // The administrator-generated TLS server key is never readable by an
+    // ordinary process of the issued UID in the host mount namespace.
+    fn stage_hosted_server_key(node: &Path, account: DedicatedAccount) -> Result<(), &'static str> {
+        let parent = node.parent().ok_or("E_PEER_SDK_IMAGE_CUSTODY")?;
+        let pki = parent.join("managed-pki");
+        let metadata = io(fs::symlink_metadata(&pki))?;
+        if !metadata.is_dir()
+            || metadata.uid() != 0
+            || metadata.gid() != 0
+            || metadata.mode() & 0o7777 != 0o711
+            || io(fs::canonicalize(&pki))? != pki
+        {
+            return Err("E_PEER_SDK_TLS_CUSTODY");
+        }
+        let source = io(fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(pki.join("server.key")))?;
+        let metadata = io(source.metadata())?;
+        if !metadata.is_file()
+            || metadata.uid() != 0
+            || metadata.gid() != 0
+            || metadata.mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+            || metadata.len() == 0
+            || metadata.len() > 16384
+        {
+            return Err("E_PEER_SDK_TLS_CUSTODY");
+        }
+        let destination = io(fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(sdk_state_path(node)?.join("server.key")))?;
+        let mut bounded = source.take(16385);
+        let mut output = &destination;
+        if io(std::io::copy(&mut bounded, &mut output))? != metadata.len()
+            || unsafe { libc::fchown(destination.as_raw_fd(), account.uid, account.gid) } != 0
+        {
+            return Err("E_PEER_SDK_TLS_CUSTODY");
         }
         Ok(())
     }
@@ -576,6 +655,28 @@ mod proof {
         }
         drop(namespace);
         mount_sdk_state(node, account)?;
+        if script.file_name().and_then(|name| name.to_str())
+            == Some("t011-hosted-managed-tunnel-read.mjs")
+        {
+            if node
+                .parent()
+                .map(|parent| parent.join("t011-hosted-managed-tunnel-read.mjs"))
+                .as_deref()
+                != Some(script)
+            {
+                return Err("E_PEER_SDK_TLS_SCRIPT_CUSTODY");
+            }
+            let metadata = io(fs::symlink_metadata(script))?;
+            if !metadata.is_file()
+                || metadata.uid() != 0
+                || metadata.gid() != 0
+                || metadata.mode() & 0o7777 != 0o555
+                || metadata.nlink() != 1
+            {
+                return Err("E_PEER_SDK_TLS_SCRIPT_CUSTODY");
+            }
+            stage_hosted_server_key(node, account)?;
+        }
         if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
             return Err("E_PEER_SDK_NAMESPACE_CREATE");
         }
@@ -686,6 +787,15 @@ mod proof {
         {
             return Err("E_PEER_SDK_IMAGE_CUSTODY");
         }
+        // fs/exec.c would_dump enforces the kernel's restricted dump policy
+        // when the execution principal cannot read the image. A permissive
+        // host policy is not suitable for this protected SDK fixture.
+        if !matches!(
+            io(fs::read_to_string("/proc/sys/fs/suid_dumpable"))?.trim(),
+            "0" | "2"
+        ) {
+            return Err("E_PEER_SDK_DUMP_POLICY");
+        }
         let dir = io(fs::symlink_metadata(parent))?;
         let image = io(fs::symlink_metadata(node))?;
         if !dir.is_dir()
@@ -695,7 +805,7 @@ mod proof {
             || !image.is_file()
             || image.uid() != 0
             || image.gid() != account.gid
-            || image.mode() & 0o7777 != 0o550
+            || image.mode() & 0o7777 != 0o510
             || image.nlink() != 1
         {
             return Err("E_PEER_SDK_IMAGE_CUSTODY");
@@ -855,7 +965,12 @@ mod proof {
         outcome
     }
 
-    fn serve(root: &Path, socket: &Path, issuer_socket: &Path) -> Result<(), &'static str> {
+    fn serve(
+        root: &Path,
+        socket: &Path,
+        issuer_socket: &Path,
+        hosted_tunnel: bool,
+    ) -> Result<(), &'static str> {
         // An ordinary interactive process cannot impersonate this service.
         verify_service_identity().map_err(|_| "E_PEER_PROOF_SERVICE_IDENTITY")?;
         let root_fd = io(File::open(root))?;
@@ -892,13 +1007,13 @@ mod proof {
         let (approved_pid, pinned) = receive_attestation(&issuer_listener)?;
         // Fixed disposable policy, not a durable installed-policy source.
         let policy = PolicyFence::new(1).map_err(|_| "E_PEER_PROOF_POLICY")?;
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(if hosted_tunnel { 60 } else { 12 });
         let mut foreign_denied = false;
         let mut same_uid_denied = false;
         let mut authentic_read = false;
         while !foreign_denied || !same_uid_denied || !authentic_read {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout = i32::try_from(remaining.as_millis().min(12_000))
+            let timeout = i32::try_from(remaining.as_millis().min(60_000))
                 .map_err(|_| "E_PEER_PROOF_TIMEOUT_OVERFLOW")?;
             if timeout == 0 {
                 return Err("E_PEER_PROOF_ACCEPT_TIMEOUT");
@@ -1052,6 +1167,27 @@ mod proof {
         use super::*;
 
         #[test]
+        fn inspection_evidence_rejects_success_and_non_permission_errors() {
+            for errno in [libc::EACCES, libc::EPERM] {
+                assert_eq!(
+                    classify_inspection(Err::<(), _>(std::io::Error::from_raw_os_error(errno))),
+                    InspectionEvidence::Denied,
+                );
+            }
+            assert_eq!(classify_inspection(Ok(())), InspectionEvidence::Accessible);
+            for errno in [libc::ENOENT, libc::ESRCH, libc::EIO, libc::ENOSYS] {
+                assert_eq!(
+                    classify_inspection(Err::<(), _>(std::io::Error::from_raw_os_error(errno))),
+                    InspectionEvidence::UnexpectedErrno(Some(errno)),
+                );
+            }
+            assert_eq!(
+                classify_inspection(Err::<(), _>(std::io::Error::other("untrusted text"))),
+                InspectionEvidence::UnexpectedErrno(None),
+            );
+        }
+
+        #[test]
         fn sdk_diagnostic_output_uses_anonymous_pipes_and_preserves_both_streams() {
             // The real child checks its own kernel descriptor types, not
             // the command-builder configuration or a synthetic marker.
@@ -1096,8 +1232,15 @@ mod proof {
             args.next(),
             args.next(),
         ) {
-            (Some(role), Some(root), Some(socket), Some(issuer), None) if role == "serve" => {
-                serve(Path::new(&root), Path::new(&socket), Path::new(&issuer))
+            (Some(role), Some(root), Some(socket), Some(issuer), None)
+                if role == "serve" || role == "serve-hosted-tunnel" =>
+            {
+                serve(
+                    Path::new(&root),
+                    Path::new(&socket),
+                    Path::new(&issuer),
+                    role == "serve-hosted-tunnel",
+                )
             }
             (Some(role), Some(issuer), Some(socket), None, None) if role == "issue" => {
                 issue(Path::new(&issuer), Path::new(&socket), None)

@@ -127,13 +127,13 @@ test('post-install validation accepts other packaged Node files but verifies GUI
 });
 
 test('Windows installer uses only the reviewed UI overlay and an explicit GUI shortcut', async () => {
-  const iss = await readFile(new URL('../packaging/windows/JameDesktopCommander.iss', import.meta.url), 'utf8');
+  const iss = await readFile(new URL('../packaging/windows/RDesktopCommander.iss', import.meta.url), 'utf8');
   assert.match(iss, /GetEnv\("JDC_OPERATOR_UI_SOURCE"\)/);
   assert.match(iss, /#error JDC_OPERATOR_UI_SOURCE/);
   assert.match(iss, /Source: "\{#OperatorUiDir\}\\jdc-tunnel-operator-ui\.exe"/);
   assert.match(iss, /Source: "\{#OperatorUiDir\}\\operator-ui-manifest\.json"/);
   assert.match(iss, /Source: "\{#OperatorUiDir\}\\licenses\\\*"/);
-  assert.match(iss, /Name: "\{userprograms\}\\JameDesktopCommander - Tunnel Operator"/);
+  assert.match(iss, /Name: "\{userprograms\}\\RDesktopCommander - Tunnel Operator"/);
   assert.match(iss, /PrivilegesRequired=lowest/);
   assert.doesNotMatch(iss, /\[(Run|Registry|Services)\]/);
 });

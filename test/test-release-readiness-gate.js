@@ -31,7 +31,7 @@ async function runGate({ approval = 'true', states = {}, failOn = null } = {}) {
   };
   const github = { rest: { issues: { get: async ({ owner, repo, issue_number }) => {
     assert.equal(owner, 'roymejia2217');
-    assert.equal(repo, 'JameDesktopCommander');
+    assert.equal(repo, 'RDesktopCommander');
     calls.push(issue_number);
     if (issue_number === failOn) throw Error('API unreachable');
     return { data: states[issue_number] ?? { state: 'open' } };
@@ -39,7 +39,7 @@ async function runGate({ approval = 'true', states = {}, failOn = null } = {}) {
   try {
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     await new AsyncFunction('github', 'context', 'core', extractGuardScript())(
-      github, { repo: { owner: 'roymejia2217', repo: 'JameDesktopCommander' } }, core);
+      github, { repo: { owner: 'roymejia2217', repo: 'RDesktopCommander' } }, core);
   } finally {
     if (previous === undefined) delete process.env.JDC_PRODUCTION_RELEASE_APPROVED;
     else process.env.JDC_PRODUCTION_RELEASE_APPROVED = previous;

@@ -50,7 +50,7 @@ const remoteHelp = spawnSync(binary, [entrypoint, 'remote', '--help'], {
 });
 assert.equal(remoteHelp.error, undefined, 'Packaged JDC remote help could not start');
 assert.equal(remoteHelp.status, 0, 'Packaged JDC remote help failed');
-assert.match(remoteHelp.stdout, /JameDesktopCommander Remote MCP device/);
+assert.match(remoteHelp.stdout, /RDesktopCommander Remote MCP device/);
 assert.ok(remoteHelp.stdout.includes(binary), 'Remote help does not point to the bundled Node executable');
 assert.ok(remoteHelp.stdout.includes(entrypoint), 'Remote help does not point to the bundled JDC entrypoint');
 assert.match(remoteHelp.stdout, /remote --logout/);

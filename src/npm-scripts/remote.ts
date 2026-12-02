@@ -25,7 +25,7 @@ export async function runRemote() {
         const run = currentLocalRemoteCommand() ?? 'Launch JDC with its local entrypoint and the remote subcommand';
         const debug = currentLocalRemoteCommand('--debug') ?? 'Use the local JDC entrypoint with remote --debug';
         const logout = currentLocalRemoteCommand('--logout') ?? 'Use the local JDC entrypoint with remote --logout';
-        console.log(`JameDesktopCommander Remote MCP device
+        console.log(`RDesktopCommander Remote MCP device
 
 Usage:
   ${run}

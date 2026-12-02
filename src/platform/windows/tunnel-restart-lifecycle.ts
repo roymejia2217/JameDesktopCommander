@@ -23,7 +23,7 @@ export async function installWindowsTunnelRestartSupervisorTask(
         {
             taskName: options.taskName,
             taskXml: buildWindowsTunnelRestartSupervisorTaskXml(options.task),
-            tempPrefix: 'jame-desktop-commander-tunnel-restart-task-',
+            tempPrefix: 'r-desktop-commander-tunnel-restart-task-',
             replaceExisting: options.replaceExisting,
         },
         dependencies,

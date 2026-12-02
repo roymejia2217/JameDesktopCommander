@@ -3,7 +3,7 @@
 # store, authenticated IPC and native pinned filesystem roots are missing.
 [Unit]
 Description=JDC experimental deny-only filesystem authority
-Documentation=https://github.com/roymejia2217/JameDesktopCommander
+Documentation=https://github.com/roymejia2217/RDesktopCommander
 After=local-fs.target
 ConditionPathIsExecutable=/usr/libexec/jdc/jdc-authority-service
 

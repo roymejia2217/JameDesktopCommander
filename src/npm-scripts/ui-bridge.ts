@@ -11,7 +11,7 @@ import {
 } from '../platform/windows/ui-bridge-lifecycle.js';
 import type { RunExecutableResult } from '../platform/windows/scheduled-task.js';
 
-export const DEFAULT_WINDOWS_UI_BRIDGE_TASK_NAME = 'JameDesktopCommander UI Bridge';
+export const DEFAULT_WINDOWS_UI_BRIDGE_TASK_NAME = 'RDesktopCommander UI Bridge';
 
 type InstallTask = (
     options: InstallWindowsUiBridgeTaskOptions & { replaceExisting: boolean },
@@ -39,7 +39,7 @@ interface InstallArguments {
 
 function requireWindows(platform: NodeJS.Platform): void {
     if (platform !== 'win32') {
-        throw new Error('JameDesktopCommander UI bridge lifecycle is supported only on Windows.');
+        throw new Error('RDesktopCommander UI bridge lifecycle is supported only on Windows.');
     }
 }
 
@@ -209,7 +209,7 @@ export function formatWindowsUiBridgeCommandResult(
 }
 
 function printUiBridgeHelp(): void {
-    console.log(`JameDesktopCommander Windows UI bridge lifecycle
+    console.log(`RDesktopCommander Windows UI bridge lifecycle
 
 Usage:
   desktop-commander ui-bridge install --bridge-exe <absolute-path> [--force]

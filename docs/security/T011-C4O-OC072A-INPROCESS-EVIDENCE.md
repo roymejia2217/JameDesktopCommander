@@ -2,7 +2,7 @@
 
 **State:** pre-export engineering slice, subject to protected CI and review.
 **Release:** prohibited; `releaseEligible: false`; SCM always terminal `Stopped`.
-Tracking: [issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+Tracking: [issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 
 ## Verified constraints
 

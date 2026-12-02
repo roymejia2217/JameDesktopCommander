@@ -2,7 +2,7 @@
 
 **Stage:** isolated security hardening, pending protected PR and CI.
 **Release:** `releaseEligible: false`; SCM remains terminal `Stopped`.
-**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/JameDesktopCommander/issues/80).
+**Tracking:** [OC-07 issue #80](https://github.com/roymejia2217/RDesktopCommander/issues/80).
 
 ## Defect and invariant
 

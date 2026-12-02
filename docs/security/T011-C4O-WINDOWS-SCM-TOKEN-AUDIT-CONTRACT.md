@@ -13,7 +13,7 @@ set of the **running process token**. This contract must not treat a configured
 account name, `sc.exe sidtype`, or successful service creation as token proof.
 
 The subject is `jdc-authority-scm.exe`, running inside SCM under
-`NT SERVICE\JameDesktopCommanderAuthority`. The token is kernel-issued.
+`NT SERVICE\RDesktopCommanderAuthority`. The token is kernel-issued.
 The test harness is untrusted evidence unless it observes a decision computed
 **inside the actual SCM process**. No user-host SCM installation is permitted.
 

@@ -4,7 +4,7 @@ use std::process::Command;
 #[test]
 fn ordinary_caller_cannot_spoof_service_identity_with_environment_or_flags() {
     let result = Command::new(env!("CARGO_BIN_EXE_jdc-authority-service"))
-        .env("USERNAME", "JameDesktopCommanderAuthority")
+        .env("USERNAME", "RDesktopCommanderAuthority")
         .env("USER", "jdc-authority")
         .env("JDC_AUTHORITY_IDENTITY", "jdc-authority")
         .arg("--allow-all")

@@ -67,8 +67,11 @@ mod windows_managed_mutations;
 mod windows_managed_volume;
 #[cfg(all(windows, any(test, feature = "scm-storage-proof")))]
 mod windows_mutation_pipe;
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 mod windows_sdk_job;
+
+#[cfg(windows)]
+pub mod windows_scm_official_host;
 
 #[cfg(windows)]
 pub mod windows_token;

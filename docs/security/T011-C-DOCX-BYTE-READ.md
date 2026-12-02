@@ -1,6 +1,6 @@
 # T011-C DOCX byte reader (non-shipping)
 
-**Issue:** [#139](https://github.com/roymejia2217/JameDesktopCommander/issues/139).
+**Issue:** [#139](https://github.com/roymejia2217/RDesktopCommander/issues/139).
 **Baseline:** `9ba0a9a73904fd2d7d676814d18e165d2e02b851`.
 **Status:** Internal byte-processing seam; not an authorization fix.
 

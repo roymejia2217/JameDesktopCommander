@@ -16,7 +16,7 @@ use windows_sys::Win32::{
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
-const SERVICE_NAME: &str = "NT SERVICE\\JameDesktopCommanderAuthority";
+const SERVICE_NAME: &str = "NT SERVICE\\RDesktopCommanderAuthority";
 
 /// Fixed identities for the disposable cross-principal SCM experiment.
 /// No arbitrary account string is accepted from an IPC caller.
@@ -24,18 +24,21 @@ const SERVICE_NAME: &str = "NT SERVICE\\JameDesktopCommanderAuthority";
 pub enum ScmFixtureRole {
     Authority,
     Issuer,
+    OfficialHost,
 }
 impl ScmFixtureRole {
     pub fn service_name(self) -> &'static str {
         match self {
-            Self::Authority => "JameDesktopCommanderAuthority",
-            Self::Issuer => "JameDesktopCommanderIssuer",
+            Self::Authority => "RDesktopCommanderAuthority",
+            Self::Issuer => "RDesktopCommanderIssuer",
+            Self::OfficialHost => "RDesktopCommanderOfficialHost",
         }
     }
     fn account(self) -> &'static str {
         match self {
             Self::Authority => SERVICE_NAME,
-            Self::Issuer => "NT SERVICE\\JameDesktopCommanderIssuer",
+            Self::Issuer => "NT SERVICE\\RDesktopCommanderIssuer",
+            Self::OfficialHost => "NT SERVICE\\RDesktopCommanderOfficialHost",
         }
     }
 }

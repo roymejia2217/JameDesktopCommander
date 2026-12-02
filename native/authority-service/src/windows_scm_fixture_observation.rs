@@ -46,6 +46,7 @@ pub enum JobProofMode {
     Observe,
     Resume,
     SdkRead,
+    ManagedRead,
     #[cfg(feature = "scm-storage-proof")]
     SdkMutation,
     #[cfg(feature = "scm-storage-proof")]
@@ -57,6 +58,7 @@ impl JobProofMode {
             Self::Observe => observer,
             Self::Resume => resume,
             Self::SdkRead => sdk,
+            Self::ManagedRead => return PathBuf::from(format!("managed-read-{observer}")),
             #[cfg(feature = "scm-storage-proof")]
             Self::SdkMutation => return PathBuf::from(format!("sdk-mutation-{observer}")),
             #[cfg(feature = "scm-storage-proof")]
@@ -68,6 +70,7 @@ impl JobProofMode {
             Self::Observe => "",
             Self::Resume => "-resume",
             Self::SdkRead => "-sdk-read",
+            Self::ManagedRead => "-managed-read",
             #[cfg(feature = "scm-storage-proof")]
             Self::SdkMutation => "-sdk-mutation",
             #[cfg(feature = "scm-storage-proof")]
@@ -82,6 +85,7 @@ impl JobProofMode {
             Self::Observe => 8,
             Self::Resume => 12,
             Self::SdkRead => 16,
+            Self::ManagedRead => 70,
             #[cfg(feature = "scm-storage-proof")]
             Self::SdkMutation => 60,
             #[cfg(feature = "scm-storage-proof")]
@@ -93,6 +97,7 @@ impl JobProofMode {
             Self::Observe => 10,
             Self::Resume => 14,
             Self::SdkRead => 18,
+            Self::ManagedRead => 71,
             #[cfg(feature = "scm-storage-proof")]
             Self::SdkMutation => 61,
             #[cfg(feature = "scm-storage-proof")]

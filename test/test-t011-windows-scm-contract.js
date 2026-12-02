@@ -47,7 +47,7 @@ test('SCM distinct-principal observation is a mandatory nonrelease experiment', 
   const acceptance = fs.readFileSync(path.join(root, 'test/security/t011-windows-scm-acceptance.ps1'), 'utf8');
   assert.match(proof, /--issuer-observer-proof/);
   assert.match(proof, /--authority-observer-proof/);
-  assert.match(acceptance, /JameDesktopCommanderIssuer/);
+  assert.match(acceptance, /RDesktopCommanderIssuer/);
   assert.match(acceptance, /T011_WINDOWS_SCM_DISTINCT_PRINCIPAL_PIN_PASS_NONRELEASE/);
   assert.match(acceptance, /T011_WINDOWS_SCM_JOB_HANDOFF_PASS_NONRELEASE/);
   assert.match(acceptance, /T011_WINDOWS_SCM_AUTHENTICATED_HANDOFF_PASS_NONRELEASE/);

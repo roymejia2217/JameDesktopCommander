@@ -102,3 +102,41 @@ test('hosted Linux SDK issuance requires enforced process custody before native 
   assert.equal((script.match(/grep -Fxq T011_LINUX_SDK_POST_EXEC_CUSTODY_PASS_NONRELEASE/g) || []).length, 2);
   assert.match(script, /grep -Fxq 'T011_LINUX_SDK_POST_EXEC_CUSTODY_PASS_NONRELEASE'[\s\\]+<<<"\$sdk_issuer_output"/);
 });
+
+test('hosted SDK executable is non-readable at exec and kernel dump policy is checked', () => {
+  const script = fs.readFileSync(path.join(repo, linux), 'utf8');
+  const issuer = fs.readFileSync(path.join(repo,
+    'native/authority-service/examples/linux_peered_read_proof.rs'), 'utf8');
+  assert.match(script, /install -o root -g "\$client_gid" -m 0510 -- "\$node_source" "\$node_binary"/);
+  assert.match(issuer, /image\.mode\(\) & 0o7777 != 0o510/);
+  assert.match(issuer, /\/proc\/sys\/fs\/suid_dumpable/);
+  assert.match(script, /-u jdc-mcp-client -- test ! -r "\$node_binary"/);
+  assert.match(script, /-u jdc-mcp-client -- test -x "\$node_binary"/);
+});
+
+test('managed Windows host starts only after its issued SDK binds the HTTPS endpoint', () => {
+  const controller = fs.readFileSync(path.join(repo,
+    'test/security/t011-windows-scm-acceptance.ps1'), 'utf8');
+  const sdk = fs.readFileSync(path.join(repo,
+    'test/security/support/t011-windows-scm-managed-client.mjs'), 'utf8');
+  const scenario = controller.slice(controller.indexOf('$record = Join-Path $handoff $recordName'));
+  const startBroker = scenario.indexOf('& $sc start $serviceName');
+  const ready = scenario.indexOf('Wait-ManagedSdkReady $sdkManagedState $issuerSid');
+  const startHost = scenario.indexOf('& $sc start $hostName');
+  assert.ok(startBroker >= 0 && ready > startBroker && startHost > ready);
+  assert.ok(sdk.indexOf("await once(endpoint.server, 'listening')") >= 0);
+  assert.ok(sdk.indexOf("renameSync(") > sdk.indexOf("await once(endpoint.server, 'listening')"));
+});
+
+test('managed Linux host credentials are exposed only by a private read-only mount', () => {
+  const source = fs.readFileSync(path.join(repo,
+    'test/security/managed_tunnel_native_read_test.go'), 'utf8');
+  assert.match(source, /--property=BindReadOnlyPaths=/);
+  assert.doesNotMatch(source, /--property=LoadCredential=host\.key:/);
+  assert.match(source, /root\(t, "install", "-d", "-o", "root", "-g", "root", "-m", "0700", privateParent\)/);
+  assert.match(source, /root\(t, "install", "-o", "root", "-g", account, "-m", "0440",/);
+  assert.match(source, /root\(t, "-u", user, "--", "test", "!", "-r", credentialSource/);
+  assert.match(source, /root\(t, "-u", user, "--", "test", "!", "-r", credentials\+"\/host\.key"\)/);
+  assert.match(source, /root\(t, "-u", user, "--", "test", "!", "-r", hostKey\)/);
+  assert.match(source, /copied host configuration unexpectedly authenticated/);
+});

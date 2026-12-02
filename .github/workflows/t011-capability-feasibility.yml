@@ -599,7 +599,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +1.91.1 test --locked --features scm-storage-proof --manifest-path native/authority-service/Cargo.toml --lib --bin jdc-authority-scm-issued-proof
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.91.1 build --locked --features scm-storage-proof --manifest-path native/authority-service/Cargo.toml --bin jdc-authority-scm-issued-proof
+          cargo +1.91.1 build --locked --features scm-storage-proof --manifest-path native/authority-service/Cargo.toml --bin jdc-authority-scm-issued-proof --example managed_policy_fixture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Windows SCM admitted SDK storage
@@ -613,6 +613,7 @@ jobs:
           if ($code -ne 0) { exit $code }
           if ($result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_SDK_MUTATIONS_PASS_NONRELEASE' -or
               $result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_SDK_CANCEL_REPLAY_PASS_NONRELEASE' -or
-              $result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_OUTSIDE_INTEGRITY_PASS_NONRELEASE') {
+              $result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_OUTSIDE_INTEGRITY_PASS_NONRELEASE' -or
+              $result -cnotcontains 'T011_WINDOWS_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE') {
             throw 'E_STORAGE_SCM_ADMITTED_VERDICT_MISSING'
           }

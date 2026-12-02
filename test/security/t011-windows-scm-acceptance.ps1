@@ -509,6 +509,42 @@ try {
                 [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow))
         }
         Set-Acl -LiteralPath $StorageDrive -AclObject $acl
+        # Independently enroll this exact NTFS volume in the administrator
+        # policy. The authority can mutate the volume, not the policy.
+        $policyFixture = Join-Path (Get-Location).Path 'native/authority-service/target/debug/examples/managed_policy_fixture.exe'
+        $policyImage = Join-Path $stage 'storage-policy-image'
+        $policySource = Join-Path $stage 'policy-source'
+        $policyWitness = Join-Path $stage 'policy-witness'
+        $policyRevoked = Join-Path $stage 'policy-revoked'
+        foreach ($directory in @($policyImage, $policySource, $policyWitness, $policyRevoked)) {
+            New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
+            Set-RestrictedAcl $directory $true $virtualSid
+        }
+        & $policyFixture 1 $policyImage $StorageGuid
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_STORAGE_POLICY_FIXTURE' }
+        & $policyFixture 8 $policyRevoked $StorageGuid
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_STORAGE_REVOKED_FIXTURE' }
+        $revokedImage = Join-Path $policyRevoked 'policy.sqlite3'
+        $policyDb = Join-Path $policySource 'policy.sqlite3'
+        $policyAnchor = Join-Path $policyWitness 'policy-anchor'
+        $policyTransition = Join-Path $policySource 'policy-transition'
+        Copy-Item -LiteralPath (Join-Path $policyImage 'policy.sqlite3') -Destination $policyDb
+        Copy-Item -LiteralPath (Join-Path $policyImage 'policy-anchor') -Destination $policyAnchor
+        [IO.File]::WriteAllBytes($policyTransition, [byte[]]@())
+        foreach ($file in @($policyDb, $policyAnchor, $policyTransition, $revokedImage)) {
+            Set-RestrictedAcl $file $false $virtualSid
+        }
+        foreach ($entry in @($stage, $authorityRead, $policySource, $policyWitness, $policyDb, $policyAnchor, $policyTransition, $policyRevoked, $revokedImage)) {
+            $policyAcl = Get-Acl -LiteralPath $entry
+            $policyAcl.SetOwner($owner)
+            Set-Acl -LiteralPath $entry -AclObject $policyAcl
+        }
+        foreach ($pair in @(@{Source=(Join-Path $policyImage 'policy.sqlite3');Destination=$policyDb},
+                             @{Source=(Join-Path $policyImage 'policy-anchor');Destination=$policyAnchor})) {
+            if ((Get-FileHash -LiteralPath $pair.Source).Hash -ne (Get-FileHash -LiteralPath $pair.Destination).Hash) {
+                throw 'E_SCM_STORAGE_POLICY_IMAGE'
+            }
+        }
         $manifest = Join-Path $sdk 'scm-storage-input.txt'
         [IO.File]::WriteAllLines($manifest, [string[]]@($StorageDrive, $StorageGuid, $virtualSid.Value, $owner.Value), [Text.UTF8Encoding]::new($false))
         foreach ($stateName in @('sdk-mutation-state', 'sdk-cancel-state')) {
@@ -711,6 +747,26 @@ try {
             (Test-Path -LiteralPath (Join-Path $StorageDrive 'ungranted.txt'))) {
             throw 'E_SCM_STORAGE_TERMINAL_BYTES'
         }
+        & $proofBinary --publish-managed-revocation
+        if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $policyTransition).Length -ne 0 -or
+            (Get-FileHash -LiteralPath $policyDb).Hash -ne (Get-FileHash -LiteralPath $revokedImage).Hash -or
+            (Get-FileHash -LiteralPath $policyAnchor).Hash -ne (Get-FileHash -LiteralPath (Join-Path $policyRevoked 'policy-anchor')).Hash) {
+            throw 'E_SCM_STORAGE_REVOCATION_PUBLICATION'
+        }
+        $revokedCommand = '"' + $proofBinary + '" --authority-storage-policy-revoked-proof'
+        & $sc config $serviceName 'binPath=' $revokedCommand | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_STORAGE_REVOCATION_IMAGE' }
+        & $sc start $serviceName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_STORAGE_REVOCATION_START' }
+        $revokedController = Get-Service -Name $serviceName -ErrorAction Stop
+        $revokedController.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds(15))
+        $revokedController.Dispose()
+        $revokedStatus = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+        if ($null -eq $revokedStatus -or $revokedStatus.State -ne 'Stopped' -or
+            $revokedStatus.ExitCode -ne 1066 -or $revokedStatus.ServiceSpecificExitCode -ne 74 -or $revokedStatus.ProcessId -ne 0) {
+            throw 'E_SCM_STORAGE_REVOCATION_DENIAL'
+        }
+        Write-Output 'T011_WINDOWS_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE'
     }
     if ($managedHost) {
         # After the accepted operation and all service exits, publish the

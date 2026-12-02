@@ -33,7 +33,17 @@ fn generate(epoch: u64, directory: &Path, root: &Path) -> Result<(), Box<dyn std
         ROOT_REF.to_owned(),
         root.to_str().ok_or("invalid root")?.to_owned(),
         identity,
-        vec![Operation::ReadRegular],
+        if epoch == 1 {
+            vec![
+                Operation::ReadRegular,
+                Operation::Create,
+                Operation::Append,
+                Operation::Rewrite,
+                Operation::Rename,
+            ]
+        } else {
+            vec![Operation::ReadRegular]
+        },
     )
     .map_err(|_| "invalid root policy")?;
     let policy = if epoch == 8 {
@@ -94,6 +104,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let epoch = match args[0].to_str() {
+        Some("1") => 1,
         Some("6") => 6,
         Some("7") => 7,
         Some("8") => 8,

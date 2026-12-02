@@ -33,6 +33,8 @@ mod proof {
         Observer(JobProofMode),
         OfficialHost,
         PolicyAdmission,
+        #[cfg(feature = "scm-storage-proof")]
+        StoragePolicyRevoked,
     }
     impl Mode {
         fn from_args() -> Option<Self> {
@@ -42,6 +44,10 @@ mod proof {
                 (Some(arg), None) if arg == "--official-host-proof" => Some(Self::OfficialHost),
                 (Some(arg), None) if arg == "--authority-policy-admission-proof" => {
                     Some(Self::PolicyAdmission)
+                }
+                #[cfg(feature = "scm-storage-proof")]
+                (Some(arg), None) if arg == "--authority-storage-policy-revoked-proof" => {
+                    Some(Self::StoragePolicyRevoked)
                 }
                 (Some(arg), None) if arg == "--issuer-observer-proof" => {
                     Some(Self::Issuer(JobProofMode::Observe))
@@ -90,6 +96,8 @@ mod proof {
             match self {
                 Self::Issuer(_) => ScmFixtureRole::Issuer.service_name(),
                 Self::Legacy | Self::Observer(_) | Self::PolicyAdmission => NAME,
+                #[cfg(feature = "scm-storage-proof")]
+                Self::StoragePolicyRevoked => NAME,
                 Self::OfficialHost => ScmFixtureRole::OfficialHost.service_name(),
             }
         }
@@ -131,6 +139,8 @@ mod proof {
             Mode::Observer(mode) => report_observer(mode),
             Mode::OfficialHost => report_official_host(),
             Mode::PolicyAdmission => report_policy_admission(),
+            #[cfg(feature = "scm-storage-proof")]
+            Mode::StoragePolicyRevoked => report_storage_policy_revoked(),
         };
         if result.is_err() {
             eprintln!("E_SCM_ISSUER_STATUS_UNAVAILABLE");
@@ -192,6 +202,20 @@ mod proof {
             host.stop()
         })();
         terminal(&handler, if result.is_ok() { 68 } else { 69 })
+    }
+
+    #[cfg(feature = "scm-storage-proof")]
+    fn report_storage_policy_revoked() -> windows_service::Result<()> {
+        let handler = service_control_handler::register(NAME, |command| match command {
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        })?;
+        let reason = if super::observation::check_storage_policy_revoked().is_ok() {
+            74
+        } else {
+            75
+        };
+        terminal(&handler, reason)
     }
 
     fn report_policy_admission() -> windows_service::Result<()> {

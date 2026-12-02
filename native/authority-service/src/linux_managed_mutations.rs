@@ -260,6 +260,10 @@ impl Domain {
         ))
     }
 
+    pub(super) fn retained_root(&self) -> &File {
+        &self.root
+    }
+
     pub(super) fn issue(&self) -> Result<ReadTicket, MutationError> {
         self.policy.issue_read().map_err(|_| MutationError::Denied)
     }

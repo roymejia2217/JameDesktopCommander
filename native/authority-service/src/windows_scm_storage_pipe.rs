@@ -41,6 +41,10 @@ fn manifest() -> Result<File, IdentityDenied> {
         .open(stage.join("sdk-read/scm-storage-input.txt"))
         .map_err(|_| IdentityDenied)
 }
+pub(super) fn verify_revoked() -> Result<(), IdentityDenied> {
+    ScmAdmittedStorage::verify_revoked(manifest()?)
+}
+
 pub(super) fn verify_issuer_denied() -> Result<(), IdentityDenied> {
     ScmAdmittedStorage::verify_issuer_denied(manifest()?)
 }

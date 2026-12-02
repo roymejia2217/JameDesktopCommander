@@ -1,12 +1,14 @@
 //! Nonshipping, process-exit-scoped integration of the native engines and
 //! existing SQLite journal. Fixture paths are NOT admitted authority.
 //! Exclusive native-domain ownership must also fence any trusted reconciler.
-//! No runtime caller, policy advance, or power-loss guarantee.
+//! The admitted Linux path retains an administrator policy lease.
+//! No shipping runtime caller or power-loss guarantee.
 #[cfg(target_os = "linux")]
 use crate::linux_managed_mutations::Domain;
 use crate::managed_mutation_contract::{
     valid_name, MutationError, Operation, RecoveryWitness, MAX_BYTES,
 };
+use crate::managed_policy::{ManagedPolicy, Operation as Grant};
 #[cfg(windows)]
 use crate::windows_managed_mutations::Domain;
 use jdc_authority_store::mutation_journal::Snapshot;
@@ -66,6 +68,153 @@ fn request_digest(
     Ok(h.finalize().into())
 }
 
+// A bound native owner retains policy data and the administrator lease. Test-only constructors cannot grant IPC
+// authority. The existing authenticated transport remains a separate gate.
+struct BoundMutationPolicy {
+    policy: ManagedPolicy,
+    root_ref: String,
+    epoch: u64,
+    digest: [u8; 32],
+    #[cfg(target_os = "linux")]
+    _lease: Option<crate::linux_epoch_anchor::AdminPolicyLease>,
+    #[cfg(windows)]
+    _windows_lease: Option<crate::windows_scm_policy_source::ManagedPolicyLease>,
+}
+
+impl BoundMutationPolicy {
+    #[cfg(any(test, all(windows, feature = "scm-storage-proof")))]
+    fn from_snapshot(
+        snapshot: &jdc_authority_store::policy_bytes::VerifiedPolicy,
+        root_ref: &str,
+    ) -> Result<Self, MutationError> {
+        let policy = ManagedPolicy::decode(snapshot.bytes()).map_err(|_| MutationError::Denied)?;
+        if !policy
+            .roots()
+            .iter()
+            .any(|root| root.root_ref() == root_ref)
+        {
+            return Err(MutationError::Denied);
+        }
+        Ok(Self {
+            policy,
+            root_ref: root_ref.to_owned(),
+            epoch: snapshot.epoch(),
+            digest: *snapshot.digest(),
+            #[cfg(target_os = "linux")]
+            _lease: None,
+            #[cfg(windows)]
+            _windows_lease: None,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", test))]
+    fn from_admin_lease(
+        lease: crate::linux_epoch_anchor::AdminPolicyLease,
+        root_ref: &str,
+    ) -> Result<Self, MutationError> {
+        let mut bound = Self::from_snapshot(lease.snapshot(), root_ref)?;
+        bound._lease = Some(lease);
+        Ok(bound)
+    }
+
+    #[cfg(all(windows, feature = "scm-storage-proof"))]
+    fn from_windows_lease(
+        lease: crate::windows_scm_policy_source::ManagedPolicyLease,
+        root_ref: &str,
+    ) -> Result<Self, MutationError> {
+        let mut bound = Self::from_snapshot(lease.snapshot(), root_ref)?;
+        bound._windows_lease = Some(lease);
+        Ok(bound)
+    }
+
+    #[cfg(all(windows, feature = "scm-storage-proof"))]
+    fn validate_volume(&self, path: &Path, held: &std::fs::File) -> Result<(), MutationError> {
+        let root = self
+            .policy
+            .roots()
+            .iter()
+            .find(|root| root.root_ref() == self.root_ref)
+            .ok_or(MutationError::Denied)?;
+        if Path::new(root.absolute_path()) != path || !self.permits_any_mutation(held) {
+            return Err(MutationError::Denied);
+        }
+        Ok(())
+    }
+
+    fn permits(&self, root: &std::fs::File, grant: Grant) -> bool {
+        self.policy
+            .permits(&self.root_ref, root, grant)
+            .is_ok_and(|allowed| allowed)
+    }
+
+    #[cfg(any(test, all(windows, feature = "scm-storage-proof")))]
+    fn permits_any_mutation(&self, root: &std::fs::File) -> bool {
+        [Grant::Create, Grant::Append, Grant::Rewrite, Grant::Rename]
+            .into_iter()
+            .any(|grant| self.permits(root, grant))
+    }
+
+    #[cfg(any(test, all(windows, feature = "scm-storage-proof")))]
+    fn prepare_journal(
+        &self,
+        journal: &mut Journal,
+        root: &std::fs::File,
+    ) -> Result<u64, MutationError> {
+        if !self.permits_any_mutation(root) {
+            return Err(MutationError::Denied);
+        }
+        let observed = journal
+            .snapshot()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        // Only the original generation may reconcile an unresolved native
+        // operation. Never advance or reset uncertain state.
+        if observed.phase != Phase::Pending {
+            journal
+                .bind_generation(self.epoch, self.digest)
+                .map_err(|_| MutationError::Denied)?;
+        }
+        let observed = journal
+            .snapshot()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if !self.matches(&observed) {
+            return Err(MutationError::RecoveryRequired);
+        }
+        Ok(self.epoch)
+    }
+
+    fn matches(&self, snapshot: &Snapshot) -> bool {
+        snapshot.policy_bound && snapshot.epoch == self.epoch && snapshot.digest == self.digest
+    }
+}
+
+fn mutation_grant(op: &Operation<'_>) -> Grant {
+    match op {
+        Operation::Create { .. } => Grant::Create,
+        Operation::Append { .. } => Grant::Append,
+        Operation::Rewrite { .. } => Grant::Rewrite,
+        Operation::Rename { .. } => Grant::Rename,
+    }
+}
+
+#[cfg(test)]
+fn open_policy_fixture_root(root: &Path) -> Result<std::fs::File, MutationError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(root).map_err(|_| MutationError::Denied)
+}
+
 struct State {
     journal: Journal,
     uncertain: bool,
@@ -81,6 +230,7 @@ struct JournaledDomain {
     admitted_volume: Option<crate::windows_managed_volume::VerifiedVolume>,
     domain: [u8; 32],
     epoch: u64,
+    binding: Option<BoundMutationPolicy>,
 }
 
 // A serving owner can only be constructed by the startup transition.
@@ -95,27 +245,53 @@ impl std::ops::Deref for ReadyDomain {
     }
 }
 
+fn unbound_epoch(journal: &Journal) -> Result<u64, MutationError> {
+    let state = journal
+        .snapshot()
+        .map_err(|_| MutationError::RecoveryRequired)?;
+    if state.policy_bound {
+        return Err(MutationError::Denied);
+    }
+    Ok(state.epoch)
+}
+
 impl JournaledDomain {
     #[cfg(test)]
     fn open_fixture(root: &Path, db: &Path, domain: [u8; 32]) -> Result<Self, MutationError> {
+        Self::open_fixture_inner(root, db, domain, None)
+    }
+
+    #[cfg(test)]
+    fn open_policy_fixture(
+        root: &Path,
+        db: &Path,
+        domain: [u8; 32],
+        binding: BoundMutationPolicy,
+    ) -> Result<Self, MutationError> {
+        Self::open_fixture_inner(root, db, domain, Some(binding))
+    }
+
+    #[cfg(test)]
+    fn open_fixture_inner(
+        root: &Path,
+        db: &Path,
+        domain: [u8; 32],
+        binding: Option<BoundMutationPolicy>,
+    ) -> Result<Self, MutationError> {
         // Acquire the real native exclusive instance lock before reading
         // protected state. Fixtures do not establish production custody.
+        let held = open_policy_fixture_root(root)?;
+        let retained = held.try_clone().map_err(|_| MutationError::Denied)?;
         let open_state = || {
-            let journal =
+            let mut journal =
                 Journal::open_existing(db, domain).map_err(|_| MutationError::RecoveryRequired)?;
-            let epoch = journal
-                .snapshot()
-                .map_err(|_| MutationError::RecoveryRequired)?
-                .epoch;
+            let epoch = match &binding {
+                Some(policy) => policy.prepare_journal(&mut journal, &retained)?,
+                None => unbound_epoch(&journal)?,
+            };
             Ok((epoch, (journal, epoch)))
         };
-        #[cfg(target_os = "linux")]
-        let (native, (journal, epoch)) = Domain::new_fixture_with(
-            std::fs::File::open(root).map_err(|_| MutationError::Denied)?,
-            open_state,
-        )?;
-        #[cfg(windows)]
-        let (native, (journal, epoch)) = Domain::open_fixture_with(root, open_state)?;
+        let (native, (journal, epoch)) = Domain::new_fixture_with(held, open_state)?;
         Ok(Self {
             native,
             #[cfg(target_os = "linux")]
@@ -124,6 +300,7 @@ impl JournaledDomain {
             admitted_volume: None,
             domain,
             epoch,
+            binding,
             state: Mutex::new(State {
                 journal,
                 uncertain: false,
@@ -133,16 +310,45 @@ impl JournaledDomain {
 
     #[cfg(target_os = "linux")]
     fn open_verified_linux(path: &Path, domain: [u8; 32]) -> Result<Self, MutationError> {
+        Self::open_verified_linux_bound(path, domain, "0123456789abcdef0123456789abcdef")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_verified_linux_bound(
+        path: &Path,
+        domain: [u8; 32],
+        root_ref: &str,
+    ) -> Result<Self, MutationError> {
+        let lease =
+            crate::linux_epoch_anchor::acquire_admin_policy().map_err(|_| MutationError::Denied)?;
+        let binding = BoundMutationPolicy::from_admin_lease(lease, root_ref)?;
+        let root = binding
+            .policy
+            .roots()
+            .iter()
+            .find(|root| root.root_ref() == root_ref)
+            .ok_or(MutationError::Denied)?;
+        if Path::new(root.absolute_path()) != path {
+            return Err(MutationError::Denied);
+        }
+        Self::open_verified_linux_inner(path, domain, binding)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_verified_linux_inner(
+        path: &Path,
+        domain: [u8; 32],
+        binding: BoundMutationPolicy,
+    ) -> Result<Self, MutationError> {
         use crate::linux_managed_mount::VerifiedMount;
         let mount = VerifiedMount::open(path)?;
-        let (native, (journal, epoch)) = Domain::new_fixture_with(mount.root_handle()?, || {
+        let held = mount.root_handle()?;
+        let retained = held.try_clone().map_err(|_| MutationError::Denied)?;
+        let (native, (journal, epoch)) = Domain::new_fixture_with(held, || {
             let db = mount.journal_path()?;
-            let journal =
+            let mut journal =
                 Journal::open_existing(&db, domain).map_err(|_| MutationError::RecoveryRequired)?;
-            let epoch = journal
-                .snapshot()
-                .map_err(|_| MutationError::RecoveryRequired)?
-                .epoch;
+            let epoch = binding.prepare_journal(&mut journal, &retained)?;
             mount.revalidate()?;
             Ok((epoch, (journal, epoch)))
         })?;
@@ -151,6 +357,7 @@ impl JournaledDomain {
             admitted_mount: Some(mount),
             domain,
             epoch,
+            binding: Some(binding),
             state: Mutex::new(State {
                 journal,
                 uncertain: false,
@@ -158,7 +365,7 @@ impl JournaledDomain {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     fn open_verified_windows(
         drive: &str,
         guid: &str,
@@ -166,21 +373,36 @@ impl JournaledDomain {
         owner: &str,
         domain: [u8; 32],
     ) -> Result<Self, MutationError> {
+        Self::open_verified_windows_inner(drive, guid, service, owner, domain, None)
+    }
+
+    #[cfg(windows)]
+    fn open_verified_windows_inner(
+        drive: &str,
+        guid: &str,
+        service: &str,
+        owner: &str,
+        domain: [u8; 32],
+        binding: Option<BoundMutationPolicy>,
+    ) -> Result<Self, MutationError> {
         use crate::windows_managed_volume::VerifiedVolume;
         let volume = VerifiedVolume::open(drive, guid, service, owner)?;
-        let (native, (journal, epoch)) = Domain::new_fixture_with(volume.root_handle()?, || {
+        let held = volume.root_handle()?;
+        let retained = held.try_clone().map_err(|_| MutationError::Denied)?;
+        #[cfg(feature = "scm-storage-proof")]
+        if let Some(policy) = &binding {
+            policy.validate_volume(Path::new(guid), &retained)?;
+        }
+        let (native, (journal, epoch)) = Domain::new_fixture_with(held, || {
             let db = volume.journal_path()?;
-            let journal = Journal::open_existing(&db, domain).map_err(|_| {
+            let mut journal = Journal::open_existing(&db, domain).map_err(|_| {
                 eprintln!("T011_WINDOWS_DOMAIN_ADMISSION_DENIED check=journal-open");
                 MutationError::RecoveryRequired
             })?;
-            let epoch = journal
-                .snapshot()
-                .map_err(|_| {
-                    eprintln!("T011_WINDOWS_DOMAIN_ADMISSION_DENIED check=journal-snapshot");
-                    MutationError::RecoveryRequired
-                })?
-                .epoch;
+            let epoch = match &binding {
+                Some(policy) => policy.prepare_journal(&mut journal, &retained)?,
+                None => unbound_epoch(&journal)?,
+            };
             volume.revalidate()?;
             Ok((epoch, (journal, epoch)))
         })?;
@@ -189,6 +411,7 @@ impl JournaledDomain {
             admitted_volume: Some(volume),
             domain,
             epoch,
+            binding,
             state: Mutex::new(State {
                 journal,
                 uncertain: false,
@@ -230,7 +453,7 @@ impl JournaledDomain {
                 .journal
                 .snapshot()
                 .map_err(|_| MutationError::RecoveryRequired)?;
-            if snapshot.epoch != self.epoch {
+            if snapshot.epoch != self.epoch || !self.matches_generation(&snapshot) {
                 return Err(MutationError::RecoveryRequired);
             }
             if snapshot.phase != Phase::Pending {
@@ -257,6 +480,13 @@ impl JournaledDomain {
             state.uncertain = true;
         }
         result
+    }
+
+    fn matches_generation(&self, snapshot: &Snapshot) -> bool {
+        match &self.binding {
+            Some(policy) => policy.matches(snapshot),
+            None => !snapshot.policy_bound,
+        }
     }
 
     fn revalidate_recovery_domain(&self) -> Result<(), MutationError> {
@@ -312,23 +542,33 @@ impl JournaledDomain {
                 return Err(MutationError::RecoveryRequired);
             }
         };
-        if snapshot.phase == Phase::Pending || snapshot.epoch != self.epoch {
+        if snapshot.phase == Phase::Pending
+            || snapshot.epoch != self.epoch
+            || !self.matches_generation(&snapshot)
+        {
             return Err(MutationError::RecoveryRequired);
         }
         if epoch != self.epoch
             || snapshot.sequence.checked_add(1) != Some(sequence)
             || cancelled.load(Ordering::Acquire)
+            || self.binding.as_ref().is_some_and(|policy| {
+                !policy.permits(self.native.retained_root(), mutation_grant(&op))
+            })
         {
             return Err(MutationError::Denied);
         }
         let ticket = self.native.issue()?;
         // No native staging or mutation before the committed journal intent.
         self.native.require_clear_stage()?;
-        if state
-            .journal
-            .begin_recoverable(epoch, sequence, digest)
-            .is_err()
-        {
+        let started = match &self.binding {
+            Some(policy) => {
+                state
+                    .journal
+                    .begin_bound_recoverable(epoch, policy.digest, sequence, digest)
+            }
+            None => state.journal.begin_recoverable(epoch, sequence, digest),
+        };
+        if started.is_err() {
             state.uncertain = true;
             return Err(MutationError::RecoveryRequired);
         }

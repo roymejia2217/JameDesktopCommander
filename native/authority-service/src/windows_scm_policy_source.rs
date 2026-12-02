@@ -1,9 +1,9 @@
 //! Managed SCM acceptance: independent administrator policy custody.
 //! Not a production policy publisher or general client pathname resolver.
-use super::object_security_for;
-use jdc_authority_service::{
+use crate::{
     epoch_anchor_wire::parse_epoch_digest_wire,
     managed_policy::{ManagedPolicy, Operation},
+    windows_acl_snapshot::trusted_file_aces,
     windows_opened_read::read_opened_regular,
     windows_token::{scm_fixture_sid, verify_scm_fixture_identity, ScmFixtureRole},
     IdentityDenied,
@@ -12,18 +12,12 @@ use jdc_authority_store::policy_bytes::{PolicyBytesStore, VerifiedPolicy};
 use std::{
     fs::{File, OpenOptions},
     io::{Seek, SeekFrom, Write},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsHandle,
-    },
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
-use windows_sys::Win32::{
-    Security::Authorization::SE_FILE_OBJECT,
-    Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_READ,
-    },
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_READ,
 };
 
 const SYSTEM: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
@@ -62,11 +56,7 @@ fn exact_acl(aces: &[Vec<u8>], authority: &[u8], issuer: Option<&[u8]>, director
     expected.is_empty()
 }
 
-pub(super) fn open_protected(
-    path: &Path,
-    directory: bool,
-    issuer: bool,
-) -> Result<File, IdentityDenied> {
+pub fn open_protected(path: &Path, directory: bool, issuer: bool) -> Result<File, IdentityDenied> {
     open_protected_access(path, directory, issuer, false)
 }
 
@@ -97,46 +87,94 @@ fn open_protected_access(
     {
         return Err(IdentityDenied);
     }
-    let (owner, aces, protected) = object_security_for(file.as_handle(), SE_FILE_OBJECT)?;
+    let aces = trusted_file_aces(&file)?;
     let authority = scm_fixture_sid(ScmFixtureRole::Authority).map_err(|_| IdentityDenied)?;
     let issuer_sid = if issuer {
         Some(scm_fixture_sid(ScmFixtureRole::Issuer).map_err(|_| IdentityDenied)?)
     } else {
         None
     };
-    if !protected
-        || !matches!(owner.as_str(), "S-1-5-18" | "S-1-5-32-544")
-        || !exact_acl(&aces, &authority, issuer_sid.as_deref(), directory)
-    {
+    if !exact_acl(&aces, &authority, issuer_sid.as_deref(), directory) {
         return Err(IdentityDenied);
     }
     Ok(file)
 }
 
-pub(super) struct ManagedPolicyLease {
+pub struct ManagedPolicyLease {
     _stage: File,
-    _root: File,
+    _root: Option<File>,
     _source: File,
     _witness: File,
     _transition: File,
     _database: File,
     _anchor: File,
-    epoch: u64,
+    snapshot: VerifiedPolicy,
 }
 
 impl ManagedPolicyLease {
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch
+    pub fn epoch(&self) -> u64 {
+        self.snapshot.epoch()
+    }
+
+    #[cfg(feature = "scm-storage-proof")]
+    pub(crate) fn snapshot(&self) -> &VerifiedPolicy {
+        &self.snapshot
     }
 
     // The input comes only from the SCM's fixed staged executable path.
     // Retain directory and policy handles with no write/delete sharing for
     // the entire request; these do not defeat a privileged offline rollback.
-    pub(super) fn acquire(root: &Path) -> Result<Self, IdentityDenied> {
-        verify_scm_fixture_identity(ScmFixtureRole::Authority).map_err(|_| IdentityDenied)?;
+    pub fn acquire(root: &Path) -> Result<Self, IdentityDenied> {
         let stage = root.parent().ok_or(IdentityDenied)?;
-        let stage_pin = open_protected(stage, true, true)?;
+        let mut lease = Self::acquire_stage(stage)?;
         let held_root = open_protected(root, true, false)?;
+        let policy = ManagedPolicy::decode(lease.snapshot.bytes())?;
+        if policy.roots().len() != 1
+            || Path::new(policy.roots()[0].absolute_path()) != root
+            || !policy.permits(
+                policy.roots()[0].root_ref(),
+                &held_root,
+                Operation::ReadRegular,
+            )?
+        {
+            return Err(IdentityDenied);
+        }
+        lease._root = Some(held_root);
+        Ok(lease)
+    }
+
+    #[cfg(feature = "scm-storage-proof")]
+    pub(crate) fn acquire_storage() -> Result<Self, IdentityDenied> {
+        // Fixed SCM executable, never caller-selected policy storage.
+        let exe = std::env::current_exe().map_err(|_| IdentityDenied)?;
+        if exe.file_name().and_then(|name| name.to_str())
+            != Some("jdc-authority-scm-issued-proof.exe")
+        {
+            return Err(IdentityDenied);
+        }
+        let stage = exe.parent().ok_or(IdentityDenied)?;
+        let program_data = std::env::var_os("ProgramData").ok_or(IdentityDenied)?;
+        if stage.parent() != Some(Path::new(&program_data)) {
+            return Err(IdentityDenied);
+        }
+        let id = stage
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("JDC-T011-SCM-"))
+            .ok_or(IdentityDenied)?;
+        if id.len() != 32
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(IdentityDenied);
+        }
+        Self::acquire_stage(stage)
+    }
+
+    fn acquire_stage(stage: &Path) -> Result<Self, IdentityDenied> {
+        verify_scm_fixture_identity(ScmFixtureRole::Authority).map_err(|_| IdentityDenied)?;
+        let stage_pin = open_protected(stage, true, true)?;
         let source = stage.join("policy-source");
         let witness = stage.join("policy-witness");
         let source_pin = open_protected(&source, true, false)?;
@@ -157,26 +195,16 @@ impl ManagedPolicyLease {
         let (epoch, digest) = parse_epoch_digest_wire(&anchor_bytes)?;
         let snapshot = PolicyBytesStore::read_matching_serialized(&image, epoch, &digest)
             .map_err(|_| IdentityDenied)?;
-        let policy = ManagedPolicy::decode(snapshot.bytes())?;
-        if policy.roots().len() != 1
-            || Path::new(policy.roots()[0].absolute_path()) != root
-            || !policy.permits(
-                policy.roots()[0].root_ref(),
-                &held_root,
-                Operation::ReadRegular,
-            )?
-        {
-            return Err(IdentityDenied);
-        }
+        ManagedPolicy::decode(snapshot.bytes())?;
         Ok(Self {
             _stage: stage_pin,
-            _root: held_root,
+            _root: None,
             _source: source_pin,
             _witness: witness_pin,
             _transition: transition,
             _database: database,
             _anchor: anchor,
-            epoch,
+            snapshot,
         })
     }
 }
@@ -295,7 +323,7 @@ fn publish_generation(
 
 /// CI-only administrator entry. No caller-selected path, no creation of
 /// authority, no elevation; the existing protected stage must already exist.
-pub(super) fn publish_revocation(root: &Path, recover: bool) -> Result<(), IdentityDenied> {
+pub fn publish_revocation(root: &Path, recover: bool) -> Result<(), IdentityDenied> {
     use windows_sys::Win32::Security::CheckTokenMembership;
     let mut admin = 0;
     // The aligned SID is S-1-5-32-544 (BUILTIN Administrators).
@@ -390,7 +418,7 @@ mod tests {
 
     #[test]
     fn exclusive_publication_and_recovery_preserve_exact_forward_generation() {
-        use jdc_authority_service::managed_policy::{NativeRootIdentity, RootSpec};
+        use crate::managed_policy::{NativeRootIdentity, RootSpec};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();

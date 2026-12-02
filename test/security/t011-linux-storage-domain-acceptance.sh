@@ -32,6 +32,7 @@ mutation_issuer_pid=''
 mutation_issuer_log=''
 sdk_profile=''
 sdk_node=''
+mutation_policy_owned=''
 mkdir -- "$isolated" "$attacker"
 chmod 0711 "$base"
 # The mountpoint's immediate parent belongs to the trusted administrator,
@@ -59,6 +60,14 @@ remove_sdk_profile() {
     echo 'E_STORAGE_SDK_PROFILE_REMAINS_LOADED' >&2; return 1
   fi
   sdk_profile=''
+}
+remove_mutation_policy() {
+  [[ -n "$mutation_policy_owned" ]] || return 0
+  [[ "$mutation_policy_owned" == /etc/jdc-authority ]] || return 1
+  sudo -n flock -n -x "$mutation_policy_owned/policy.lock" true || return 1
+  sudo -n rm -f -- "$mutation_policy_owned/policy.sqlite3" "$mutation_policy_owned/policy-anchor" "$mutation_policy_owned/policy.lock" || return 1
+  sudo -n rmdir -- "$mutation_policy_owned" || return 1
+  mutation_policy_owned=''
 }
 cleanup() {
   local code=$?
@@ -107,6 +116,7 @@ cleanup() {
   if findmnt --kernel --mountpoint "$base/client-state" --noheadings --output TARGET >/dev/null; then
     echo 'E_STORAGE_SDK_STATE_CLEANUP_MOUNT_ACTIVE' >&2; exit 1
   fi
+  remove_mutation_policy || code=1
   sudo -n rm -rf -- "$base" || code=1
   exit "$code"
 }
@@ -152,6 +162,33 @@ run_admission_probe() {
   grep -Fxq "$marker" <<< "$output"
   grep -Eq '^test result: ok[.] 1 passed; 0 failed; 0 ignored;' <<< "$output"
 }
+# The mutation chain uses a separately administrator-published generation
+# from its first journaled operation through SDK cancellation and recovery.
+# This is independent of the subsequent read-only tunnel acceptance.
+policy_image="$base/mutation-policy-image"
+sudo -n install -d -o root -g root -m 0700 -- "$policy_image"
+policy_publisher="$(realpath -e native/authority-service/target/debug/examples/managed_policy_fixture)"
+sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
+  "$policy_publisher" 1 "$policy_image" "$isolated"
+policy_dir=/etc/jdc-authority
+sudo -n test ! -e "$policy_dir"
+sudo -n test ! -L "$policy_dir"
+sudo -n install -d -o root -g "$service_gid" -m 0750 -- "$policy_dir"
+mutation_policy_owned="$policy_dir"
+for name in policy.sqlite3 policy-anchor; do
+  sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_image/$name" "$policy_dir/$name"
+  [[ "$(sudo -n sha256sum "$policy_image/$name" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$policy_dir/$name" | cut -d ' ' -f1)" ]]
+done
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$policy_dir/policy.lock"
+for name in policy.sqlite3 policy-anchor policy.lock; do
+  sudo -n -u jdc-authority -- test -r "$policy_dir/$name"
+  sudo -n -u jdc-authority -- test ! -w "$policy_dir/$name"
+  for principal in jdc-mcp-client nobody; do
+    sudo -n -u "$principal" -- test ! -r "$policy_dir/$name"
+    sudo -n -u "$principal" -- test ! -w "$policy_dir/$name"
+  done
+done
+sudo -n -u jdc-authority -- test ! -w "$policy_dir"
 run_admission_probe journaled_mutations::tests::hosted_verified_mount_executes_journaled_native_mutations T011_LINUX_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE
 admission_db_hash="$(sudo -n -u jdc-authority -- sha256sum "$isolated/.jdc-state/policy.sqlite3" | cut -d ' ' -f1)"
 
@@ -507,34 +544,6 @@ done
 rm -f -- "$peer_server_log"
 peer_server_log=''
 echo 'T011_LINUX_OFFICIAL_SDK_TO_KERNEL_BOUND_READ_PASS_NONRELEASE'
-# Reuse the exact isolated root, root issuer and private Node namespace.
-# The real official host is separately provisioned by the hosted Go test.
-for fixture in t011-hosted-managed-tunnel-read.mjs t011-official-tunnel-read.mjs t011-pinned-mcp-https.mjs; do
-  source="$(realpath -e -- "test/security/support/$fixture")"
-  sudo -n install -o root -g root -m 0555 -- "$source" "$base/$fixture"
-  [[ "$(sha256sum "$source" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$base/$fixture" | cut -d ' ' -f1)" ]] || exit 1
-done
-[[ "${JDC_T011_HOSTED_TUNNEL_BIN:?}" = /* && -x "$JDC_T011_HOSTED_TUNNEL_BIN" ]]
-[[ "${JDC_T011_HOSTED_MANAGED_TEST:?}" = /* && -x "$JDC_T011_HOSTED_MANAGED_TEST" ]]
-managed_log="$(mktemp -p "${RUNNER_TEMP:?}" jdc-managed-native.XXXXXXXX)"
-if ! JDC_T011_HOSTED_MANAGED_READ=1 JDC_T011_HOSTED_BASE="$base" JDC_ACCEPTANCE_SOURCE_ROOT="$PWD" \
-    "$JDC_T011_HOSTED_MANAGED_TEST" -test.run '^TestRootIssuedManagedOfficialTunnelRead$' -test.v -test.timeout=3m 2>&1 | tee "$managed_log"; then
-  rm -f -- "$managed_log"
-  exit 1
-fi
-for marker in T011_LINUX_SYSTEMD_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE \
-              T011_LINUX_MANAGED_POLICY_ROLLBACK_DENIED_NONRELEASE \
-              T011_LINUX_MANAGED_POLICY_ROOT_BOUND_NONRELEASE \
-              T011_LINUX_MANAGED_POLICY_LEASE_RELEASED_NONRELEASE \
-              T011_LINUX_ADMIN_PUBLICATION_REVOKES_RESTARTED_BROKER_NONRELEASE \
-              T011_LINUX_MANAGED_TUNNEL_EXACT_BYTES_NONRELEASE \
-              T011_LINUX_ROOT_ISSUED_PEER_BOUND_READ_PASS_NONRELEASE \
-              T011_LINUX_SAME_UID_FOREIGN_CLIENT_DENIED \
-              T011_LINUX_FOREIGN_UID_DENIED; do
-  grep -Fxq "$marker" "$managed_log" || { rm -f -- "$managed_log"; exit 1; }
-done
-grep -Eq '^--- PASS: TestRootIssuedManagedOfficialTunnelRead ' "$managed_log"
-rm -f -- "$managed_log"
 sudo -n umount -- "$bind_alias"
 if findmnt --kernel --mountpoint "$bind_alias" --noheadings --output TARGET >/dev/null; then
   echo 'E_STORAGE_BIND_ALIAS_REMAINS_MOUNTED' >&2; exit 1
@@ -588,6 +597,13 @@ if ! IFS= read -r -t 8 -u "$mutation_ready_fd" mutation_ready_marker || [[ "$mut
   echo 'E_MUTATION_AUTHENTIC_CONNECTION_NOT_HELD' >&2; exit 1
 fi
 exec {mutation_ready_fd}>&-
+# The administrator cannot obtain a publication lock while the
+# authenticated mutation broker holds its independently verified policy.
+if sudo -n flock -n -E 73 -x "$policy_dir/policy.lock" true; then
+  echo 'E_MUTATION_POLICY_LEASE_NOT_HELD' >&2; exit 1
+else
+  [[ "$?" == 73 ]] || exit 1
+fi
 sudo -n -u nobody -- "$peer_binary" deny "$mutation_socket" {mutation_done_fd}>&-
 sudo -n -u jdc-mcp-client -- "$peer_binary" impersonate "$mutation_socket" {mutation_done_fd}>&-
 printf '%s\n' JDC_MUTATION_PROBES_DONE >&"$mutation_done_fd"
@@ -662,13 +678,65 @@ cat -- "$peer_server_log" "$mutation_issuer_log"
 rm -f -- "$peer_server_log" "$mutation_issuer_log"
 peer_server_log=''
 mutation_issuer_log=''
-remove_sdk_profile
 if findmnt --kernel --mountpoint "$base/client-state" --noheadings --output TARGET >/dev/null; then
   echo 'E_STORAGE_SDK_STATE_MOUNT_PROPAGATED' >&2; exit 1
 fi
 [[ "$(sudo -n stat -c '%u:%g:%a' "$base/client-state")" == '0:0:700' ]]
 [[ -z "$(sudo -n find "$base/client-state" -mindepth 1 -maxdepth 1 -print -quit)" ]]
 run_admission_probe journaled_mutations::tests::hosted_admitted_mount_recovers_process_exit T011_LINUX_ADMITTED_PROCESS_EXIT_RECOVERY_PASS_NONRELEASE
+# Publish the next explicit deny-all generation with the actual native
+# administrator publisher, then prove mutation admission fails on restart
+# without changing the journal or committed bytes.
+revoked_image="$base/mutation-revoked-image"
+sudo -n install -d -o root -g root -m 0700 -- "$revoked_image"
+sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
+  "$policy_publisher" 8 "$revoked_image" "$isolated"
+sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
+  "$policy_publisher" begin
+sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
+  "$policy_publisher" commit "$revoked_image/policy.sqlite3"
+run_admission_probe journaled_mutations::tests::hosted_revoked_policy_denies_mutation_admission T011_LINUX_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE
+# End this disposable mutation scenario before the independent tunnel
+# read/revocation scenario. No production policy is removed or recreated.
+remove_mutation_policy
+# Re-establish the exact administrator-created alias for the original
+# negative read control. The native mutation domain is no longer serving.
+sudo -n mount --bind "$outside_file" "$bind_alias"
+findmnt --kernel --mountpoint "$bind_alias" --noheadings --output TARGET >/dev/null
+[[ "$(sudo -n stat -c '%d:%i' -- "$outside_file")" == "$(sudo -n stat -c '%d:%i' -- "$bind_alias")" ]]
+# Reuse the exact isolated root, root issuer and private Node namespace.
+# The real official host is separately provisioned by the hosted Go test.
+for fixture in t011-hosted-managed-tunnel-read.mjs t011-official-tunnel-read.mjs t011-pinned-mcp-https.mjs; do
+  source="$(realpath -e -- "test/security/support/$fixture")"
+  sudo -n install -o root -g root -m 0555 -- "$source" "$base/$fixture"
+  [[ "$(sha256sum "$source" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$base/$fixture" | cut -d ' ' -f1)" ]] || exit 1
+done
+[[ "${JDC_T011_HOSTED_TUNNEL_BIN:?}" = /* && -x "$JDC_T011_HOSTED_TUNNEL_BIN" ]]
+[[ "${JDC_T011_HOSTED_MANAGED_TEST:?}" = /* && -x "$JDC_T011_HOSTED_MANAGED_TEST" ]]
+managed_log="$(mktemp -p "${RUNNER_TEMP:?}" jdc-managed-native.XXXXXXXX)"
+if ! JDC_T011_HOSTED_MANAGED_READ=1 JDC_T011_HOSTED_BASE="$base" JDC_ACCEPTANCE_SOURCE_ROOT="$PWD" \
+    "$JDC_T011_HOSTED_MANAGED_TEST" -test.run '^TestRootIssuedManagedOfficialTunnelRead$' -test.v -test.timeout=3m 2>&1 | tee "$managed_log"; then
+  rm -f -- "$managed_log"
+  exit 1
+fi
+for marker in T011_LINUX_SYSTEMD_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE \
+              T011_LINUX_MANAGED_POLICY_ROLLBACK_DENIED_NONRELEASE \
+              T011_LINUX_MANAGED_POLICY_ROOT_BOUND_NONRELEASE \
+              T011_LINUX_MANAGED_POLICY_LEASE_RELEASED_NONRELEASE \
+              T011_LINUX_ADMIN_PUBLICATION_REVOKES_RESTARTED_BROKER_NONRELEASE \
+              T011_LINUX_MANAGED_TUNNEL_EXACT_BYTES_NONRELEASE \
+              T011_LINUX_ROOT_ISSUED_PEER_BOUND_READ_PASS_NONRELEASE \
+              T011_LINUX_SAME_UID_FOREIGN_CLIENT_DENIED \
+              T011_LINUX_FOREIGN_UID_DENIED; do
+  grep -Fxq "$marker" "$managed_log" || { rm -f -- "$managed_log"; exit 1; }
+done
+grep -Eq '^--- PASS: TestRootIssuedManagedOfficialTunnelRead ' "$managed_log"
+rm -f -- "$managed_log"
+sudo -n umount -- "$bind_alias"
+if findmnt --kernel --mountpoint "$bind_alias" --noheadings --output TARGET >/dev/null; then
+  echo 'E_STORAGE_BIND_ALIAS_REMAINS_MOUNTED' >&2; exit 1
+fi
+remove_sdk_profile
 [[ "$(sudo -n -u nobody -- sha256sum "$outside_file" | cut -d ' ' -f1)" == "$outside_hash" ]] || exit 1
 echo 'T011_LINUX_OFFICIAL_SDK_TO_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE'
 echo 'T011_STORAGE_EXTERIOR_BYTES_UNCHANGED'

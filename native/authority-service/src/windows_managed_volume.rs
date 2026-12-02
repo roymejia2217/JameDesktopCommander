@@ -1,10 +1,8 @@
 //! Nonshipping whole-volume admission for an administrator-provisioned NTFS
 //! VHD fixture. The trusted issuer controls disk attachment, device namespace,
 //! token issuance and all privileged accounts. No production authority.
-use crate::{
-    managed_mutation_contract::MutationError, windows_pipe_peer::observe_process_sid,
-    IdentityDenied,
-};
+use crate::windows_acl_snapshot as acl_snapshot;
+use crate::{managed_mutation_contract::MutationError, windows_pipe_peer::observe_process_sid};
 use std::{
     collections::HashSet,
     ffi::c_void,
@@ -30,8 +28,6 @@ use windows_sys::Win32::{
         FILE_SHARE_WRITE, VOLUME_NAME_GUID,
     },
 };
-#[path = "windows_acl_snapshot.rs"]
-mod acl_snapshot;
 
 const FULL: u32 = 0x1f01ff;
 const MODIFY: u32 = 0x1301bf;

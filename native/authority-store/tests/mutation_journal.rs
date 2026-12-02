@@ -197,3 +197,73 @@ fn terminal_outcome_keeps_original_operation_epoch_after_policy_advance() {
     assert_eq!(state.sequence, 1);
     assert_eq!(state.phase, Phase::Committed);
 }
+
+#[test]
+fn protected_generation_binding_preserves_replay_and_rejects_mismatch() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite3");
+    provision(&path);
+    let mut journal = Journal::open_existing(&path, DOMAIN).unwrap();
+    assert!(journal
+        .begin_bound_recoverable(1, [0; 32], 1, REQUEST)
+        .is_err());
+    assert!(journal.bind_generation(7, [0; 32]).is_err());
+    journal.bind_generation(7, [7; 32]).unwrap();
+    let bound = journal.snapshot().unwrap();
+    assert_eq!((bound.epoch, bound.digest, bound.sequence), (7, [7; 32], 0));
+    assert!(journal.bind_generation(6, [6; 32]).is_err());
+    assert!(journal.bind_generation(7, [8; 32]).is_err());
+    assert!(journal
+        .begin_bound_recoverable(7, [8; 32], 1, REQUEST)
+        .is_err());
+    assert!(journal.begin(7, 1, REQUEST).is_err());
+    assert!(journal.begin_recoverable(7, 1, REQUEST).is_err());
+    assert!(journal.advance(7, 8, [8; 32]).is_err());
+    journal
+        .begin_bound_recoverable(7, [7; 32], 1, REQUEST)
+        .unwrap();
+    assert!(journal.bind_generation(8, [8; 32]).is_err());
+    assert!(journal.bind_generation(7, [7; 32]).is_err());
+    journal.finish(7, 1, REQUEST, Outcome::Committed).unwrap();
+    journal.bind_generation(8, [8; 32]).unwrap();
+    drop(journal);
+    let mut journal = Journal::open_existing(&path, DOMAIN).unwrap();
+    journal.bind_generation(8, [8; 32]).unwrap();
+    let current = journal.snapshot().unwrap();
+    assert_eq!(
+        (
+            current.epoch,
+            current.digest,
+            current.sequence,
+            current.operation_epoch
+        ),
+        (8, [8; 32], 1, 7)
+    );
+    assert_eq!(current.phase, Phase::Committed);
+    assert!(journal
+        .begin_bound_recoverable(7, [7; 32], 2, REQUEST)
+        .is_err());
+    assert!(journal
+        .begin_bound_recoverable(8, [8; 32], 1, REQUEST)
+        .is_err());
+    journal
+        .begin_bound_recoverable(8, [8; 32], 2, REQUEST)
+        .unwrap();
+}
+
+#[test]
+fn unbound_legacy_history_cannot_be_adopted_as_authenticated_policy() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite3");
+    provision(&path);
+    let mut journal = Journal::open_existing(&path, DOMAIN).unwrap();
+    journal.begin(1, 1, REQUEST).unwrap();
+    journal.finish(1, 1, REQUEST, Outcome::Rejected).unwrap();
+    let prior = journal.snapshot().unwrap();
+    assert!(journal.bind_generation(7, [7; 32]).is_err());
+    assert_eq!(journal.snapshot().unwrap(), prior);
+    journal.advance(1, 2, [2; 32]).unwrap();
+    let prior = journal.snapshot().unwrap();
+    assert!(journal.bind_generation(7, [7; 32]).is_err());
+    assert_eq!(journal.snapshot().unwrap(), prior);
+}

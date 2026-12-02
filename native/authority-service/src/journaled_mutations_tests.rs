@@ -734,7 +734,7 @@ fn failed_begin_does_not_start_native_work() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires fresh root-admin-provisioned private tmpfs and actual dedicated service identity"]
+#[ignore = "requires fresh root-admin-provisioned dedicated ext4 and actual dedicated service identity"]
 fn hosted_verified_mount_executes_journaled_native_mutations() {
     use std::os::unix::fs::PermissionsExt;
     let root = PathBuf::from(std::env::var_os("JDC_T011_ADMITTED_MOUNT").expect("hosted mount"));
@@ -924,7 +924,7 @@ fn admitted_recovery_cases(
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the same admitted private tmpfs after the complete SDK acceptance"]
+#[ignore = "requires the same admitted ext4 volume after the complete SDK acceptance"]
 fn hosted_admitted_mount_recovers_process_exit() {
     crate::verify_service_identity().unwrap();
     let root = PathBuf::from(std::env::var_os("JDC_T011_ADMITTED_MOUNT").unwrap());
@@ -1861,6 +1861,7 @@ fn local_windows_real_sdk_issuer_connected_mutation_channel() {
         .contains("T011_WINDOWS_LOCAL_ISSUER_CONNECTED_SDK_MUTATION_CLIENT_PASS_NONRELEASE"));
     assert_eq!(f.bytes("final.txt"), b"REWRITE-LOST");
     assert_eq!(f.state().sequence, 5);
+    drop(child);
     job.verify_finished().unwrap();
     println!("T011_WINDOWS_SDK_JOB_EMPTY_PASS_NONRELEASE");
     println!("T011_WINDOWS_LOCAL_ISSUER_CONNECTED_SDK_MUTATIONS_PASS_NONRELEASE");
@@ -2007,6 +2008,7 @@ fn local_windows_issued_sdk_cancelled_staged_mutation_never_publishes() {
     child.wait_for_exit(Duration::from_secs(10)).unwrap();
     assert_eq!(child.exit_code(), Ok(0), "{}", diagnostics());
     assert!(diagnostics().contains("T011_WINDOWS_REAL_SDK_CANCELLED_BEFORE_COMMIT_PASS_NONRELEASE"));
+    drop(child);
     job.verify_finished().unwrap();
     println!("T011_WINDOWS_SDK_JOB_EMPTY_PASS_NONRELEASE");
     println!("T011_WINDOWS_NATIVE_JOURNAL_CANCELLED_STAGED_SDK_MUTATION_PASS_NONRELEASE");
@@ -2120,6 +2122,7 @@ fn local_windows_issuer_hands_channel_to_separate_native_service() {
         .contains("T011_WINDOWS_LOCAL_ISSUER_CONNECTED_SDK_MUTATION_CLIENT_PASS_NONRELEASE"));
     assert_eq!(f.bytes("final.txt"), b"REWRITE-LOST");
     assert_eq!(f.state().sequence, 5);
+    drop(client);
     job.verify_finished().unwrap();
     println!("T011_WINDOWS_SDK_JOB_EMPTY_PASS_NONRELEASE");
     println!("T011_WINDOWS_SEPARATE_NATIVE_SERVICE_SDK_MUTATIONS_PASS_NONRELEASE");

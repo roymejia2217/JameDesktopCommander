@@ -151,7 +151,7 @@ mod linux_identity {
             && gids == [expected_gid; 3]
     }
 
-    pub fn verify() -> Result<(), IdentityDenied> {
+    pub(super) fn dedicated_account() -> Result<(u32, u32), IdentityDenied> {
         // Bounded NSS lookup; missing account, ERANGE and API errors DENY.
         let mut pwd = MaybeUninit::<libc::passwd>::zeroed();
         let mut result: *mut libc::passwd = ptr::null_mut();
@@ -169,6 +169,14 @@ mod linux_identity {
             return Err(IdentityDenied);
         }
         let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_uid == 0 || pwd.pw_gid == 0 {
+            return Err(IdentityDenied);
+        }
+        Ok((pwd.pw_uid, pwd.pw_gid))
+    }
+
+    pub fn verify() -> Result<(), IdentityDenied> {
+        let account = dedicated_account()?;
         let mut ru = 0;
         let mut eu = 0;
         let mut su = 0;
@@ -180,7 +188,7 @@ mod linux_identity {
         {
             return Err(IdentityDenied);
         }
-        if !matches_dedicated_ids([ru, eu, su], [rg, eg, sg], (pwd.pw_uid, pwd.pw_gid)) {
+        if !matches_dedicated_ids([ru, eu, su], [rg, eg, sg], account) {
             return Err(IdentityDenied);
         }
 
@@ -203,7 +211,7 @@ mod linux_identity {
                 },
             )
         };
-        if seen != count || !only_dedicated_supplementary_groups(&supplementary, pwd.pw_gid) {
+        if seen != count || !only_dedicated_supplementary_groups(&supplementary, account.1) {
             return Err(IdentityDenied);
         }
         Ok(())

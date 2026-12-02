@@ -60,7 +60,10 @@ fn root_owned_child(parent: &OwnedFd, name: &std::ffi::CStr) -> Result<OwnedFd, 
 /// There is no automatic rollback/recovery or arbitrary clear operation.
 pub fn begin_fixed_publication() -> Result<(), IdentityDenied> {
     let admin = open_admin_directory()?;
+    create_intent(&admin)
+}
 
+fn create_intent(admin: &OwnedFd) -> Result<(), IdentityDenied> {
     let raw = unsafe {
         libc::openat(
             admin.as_raw_fd(),
@@ -289,6 +292,110 @@ pub fn commit_fixed_publication(next_image: &[u8]) -> Result<(), IdentityDenied>
     require_root_identity()?;
     let next = verified_managed_image(next_image)?;
     let dir = open_admin_directory()?;
+    commit_locked(dir, next_image, &next)
+}
+
+/// First enrollment publishes a complete, administrator-staged directory
+/// in one kernel rename. Never replaces an existing enrollment, including
+/// a symlink or incomplete installation. The staging lock becomes the
+/// permanent policy lock; readers cannot see an intermediate generation.
+pub fn enroll_fixed_policy() -> Result<(), IdentityDenied> {
+    use rustix::fs::{renameat_with, Dir, RenameFlags};
+
+    let etc = open_fixed_etc()?;
+    let stage = c"jdc-authority-enrollment";
+    let target = c"jdc-authority";
+    require_absent_name(&etc, target)?;
+    let dir = open_locked_directory(&etc, stage)?;
+    let mut names = Dir::read_from(&*dir).map_err(|_| IdentityDenied)?;
+    let mut count = 0;
+    for entry in &mut names {
+        let entry = entry.map_err(|_| IdentityDenied)?;
+        match entry.file_name().to_bytes() {
+            b"." | b".." => (),
+            b"policy.sqlite3" | b"policy-anchor" | b"policy.lock" => count += 1,
+            _ => return Err(IdentityDenied),
+        }
+    }
+    if count != 3 {
+        return Err(IdentityDenied);
+    }
+    let (image, group) = read_protected_fixed(&dir, c"policy.sqlite3", 512, 4 * 1024 * 1024)?;
+    let (witness, witness_group) = read_protected_fixed(&dir, c"policy-anchor", 40, 40)?;
+    let policy = verified_managed_image(&image)?;
+    let (epoch, digest) = crate::epoch_anchor_wire::parse_epoch_digest_wire(&witness)?;
+    if group != crate::linux_identity::dedicated_account()?.1
+        || group != witness_group
+        || epoch != 1
+        || epoch != policy.epoch()
+        || digest != *policy.digest()
+    {
+        return Err(IdentityDenied);
+    }
+    // Sync the exact fixed entries before making the directory visible.
+    // The root-owned namespace and stable exclusive lock remain pinned.
+    for name in [c"policy.sqlite3", c"policy-anchor", c"policy.lock"] {
+        let raw = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(IdentityDenied);
+        }
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        file.sync_all().map_err(|_| IdentityDenied)?;
+    }
+    sync_directory(&dir)?;
+    renameat_with(&etc, stage, &etc, target, RenameFlags::NOREPLACE).map_err(|_| IdentityDenied)?;
+    sync_directory(&etc)?;
+    Ok(())
+}
+
+/// Publish the fixed administrator-staged policy import in one invocation.
+/// Keep the stable exclusive lock from preflight through final fsync.
+/// A malformed, stale or unchanged import cannot create a deny marker.
+/// This is not an installer, initial enrollment or an MCP operation.
+pub fn publish_fixed_import() -> Result<(), IdentityDenied> {
+    let dir = open_admin_directory()?;
+    require_absent_sqlite_sidecars(&dir)?;
+    for name in [
+        c".policy-publish-inflight",
+        c".policy-next.sqlite3",
+        c".policy-next-anchor",
+        c"policy-import.sqlite3-journal",
+        c"policy-import.sqlite3-wal",
+        c"policy-import.sqlite3-shm",
+    ] {
+        require_absent_name(&dir, name)?;
+    }
+    let (image, group) =
+        read_protected_fixed(&dir, c"policy-import.sqlite3", 512, 4 * 1024 * 1024)?;
+    let next = verified_managed_image(&image)?;
+    let (old_image, old_group) =
+        read_protected_fixed(&dir, c"policy.sqlite3", 512, 4 * 1024 * 1024)?;
+    let (witness, witness_group) = read_protected_fixed(&dir, c"policy-anchor", 40, 40)?;
+    let old = verified_managed_image(&old_image)?;
+    let (epoch, digest) = crate::epoch_anchor_wire::parse_epoch_digest_wire(&witness)?;
+    if group != old_group
+        || group != witness_group
+        || epoch != old.epoch()
+        || digest != *old.digest()
+    {
+        return Err(IdentityDenied);
+    }
+    PolicyTransitionRecord::new(epoch, digest, next.epoch(), *next.digest())?;
+    create_intent(&dir)?;
+    commit_locked(dir, &image, &next)
+}
+
+fn commit_locked(
+    dir: ExclusiveAdminDirectory,
+    next_image: &[u8],
+    next: &VerifiedPolicy,
+) -> Result<(), IdentityDenied> {
     let original_intent = require_admin_intent(&dir)?;
     require_absent_sqlite_sidecars(&dir)?;
 
@@ -607,6 +714,11 @@ impl std::ops::Deref for ExclusiveAdminDirectory {
 }
 
 fn open_admin_directory() -> Result<ExclusiveAdminDirectory, IdentityDenied> {
+    let etc = open_fixed_etc()?;
+    open_locked_directory(&etc, c"jdc-authority")
+}
+
+fn open_fixed_etc() -> Result<OwnedFd, IdentityDenied> {
     require_root_identity()?;
     let raw = unsafe { libc::open(c"/".as_ptr(), DIR_FLAGS) };
     if raw < 0 {
@@ -614,8 +726,14 @@ fn open_admin_directory() -> Result<ExclusiveAdminDirectory, IdentityDenied> {
     }
     let root = unsafe { OwnedFd::from_raw_fd(raw) };
     root_owned_directory(&root)?;
-    let etc = root_owned_child(&root, c"etc")?;
-    let raw = unsafe { libc::openat(etc.as_raw_fd(), c"jdc-authority".as_ptr(), DIR_FLAGS) };
+    root_owned_child(&root, c"etc")
+}
+
+fn open_locked_directory(
+    etc: &OwnedFd,
+    name: &std::ffi::CStr,
+) -> Result<ExclusiveAdminDirectory, IdentityDenied> {
+    let raw = unsafe { libc::openat(etc.as_raw_fd(), name.as_ptr(), DIR_FLAGS) };
     if raw < 0 {
         return Err(IdentityDenied);
     }
@@ -851,6 +969,8 @@ mod tests {
         // Never run this test with administrator privileges.
         assert_ne!(unsafe { libc::geteuid() }, 0);
         assert_eq!(begin_fixed_publication(), Err(IdentityDenied));
+        assert_eq!(publish_fixed_import(), Err(IdentityDenied));
+        assert_eq!(enroll_fixed_policy(), Err(IdentityDenied));
     }
 
     #[test]

@@ -4,7 +4,6 @@ use jdc_authority_service::managed_policy::{
     ManagedPolicy, NativeRootIdentity, Operation, RootSpec,
 };
 use jdc_authority_store::policy_bytes::PolicyBytesStore;
-use rusqlite::{Connection, OpenFlags};
 use std::{env, fs::OpenOptions, io::Write, path::Path, process::ExitCode};
 
 const ROOT_REF: &str = "0123456789abcdef0123456789abcdef";
@@ -53,21 +52,12 @@ fn generate(epoch: u64, directory: &Path, root: &Path) -> Result<(), Box<dyn std
     };
     let bytes = policy.encode().map_err(|_| "invalid policy")?;
     let db = directory.join("policy.sqlite3");
-    OpenOptions::new().create_new(true).write(true).open(&db)?;
-    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.execute_batch(
-        "PRAGMA application_id=0x4A444332;
-         PRAGMA user_version=2;
-         CREATE TABLE protected_policy (slot INTEGER PRIMARY KEY CHECK(slot=1), epoch BLOB NOT NULL CHECK(length(epoch)=8), digest BLOB NOT NULL CHECK(length(digest)=32), policy_bytes BLOB NOT NULL CHECK(typeof(policy_bytes)='blob' AND length(policy_bytes)<=65536));
-         INSERT INTO protected_policy VALUES(1,zeroblob(8),zeroblob(32),x'');",
-    )?;
-    drop(conn);
-    let mut store = PolicyBytesStore::open_existing(&db).map_err(|_| "invalid fresh database")?;
-    store
-        .commit_after(0, epoch, &bytes)
-        .map_err(|_| "policy publication failed")?;
-    let approved = store
-        .read_verified()
+    let image = PolicyBytesStore::compile_serialized(epoch, &bytes)
+        .map_err(|_| "policy compilation failed")?;
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&db)?;
+    file.write_all(&image)?;
+    file.sync_all()?;
+    let approved = PolicyBytesStore::read_verified_serialized(&image)
         .map_err(|_| "policy verification failed")?;
     let mut witness = OpenOptions::new()
         .create_new(true)
@@ -76,8 +66,6 @@ fn generate(epoch: u64, directory: &Path, root: &Path) -> Result<(), Box<dyn std
     witness.write_all(&approved.epoch().to_be_bytes())?;
     witness.write_all(approved.digest())?;
     witness.sync_all()?;
-    drop(store);
-    OpenOptions::new().write(true).open(&db)?.sync_all()?;
     Ok(())
 }
 

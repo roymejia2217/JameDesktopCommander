@@ -38,6 +38,44 @@ of publication during an active read and denial after a revoked broker
 restart. These paths are not production installers or automatic
 privileged rollback defenses.
 
+The Linux authority executable accepts an administrator-only
+`policy-publish` command without path arguments. The already provisioned
+`/etc/jdc-authority/policy-import.sqlite3` must be root-owned, in the
+authority group, mode 0640, single-linked, and a bounded canonical SQLite
+policy image. The command holds the existing exclusive lock through
+preflight, durable intent, both renames and final sync. An invalid,
+unchanged or stale import is rejected before intent creation. The
+administrator explicitly removes the import after success. Recovery
+commands are `policy-recover-before-rename`,
+`policy-recover-after-policy` and `policy-recover-after-witness`;
+each preserves the original strict state validation.
+
+For initial enrollment, the administrator prepares the fixed directory
+`/etc/jdc-authority-enrollment` with owner root, the NSS-resolved service
+group, mode 0750, and exactly three root-owned group-readable 0640 files:
+`policy.sqlite3`, its matching 40-byte `policy-anchor`, and an empty
+`policy.lock`. The `policy-enroll` command accepts only epoch 1 and
+holds an exclusive lock through validation, file and directory sync,
+and a no-replace atomic rename to `/etc/jdc-authority`. The original
+lock inode becomes the permanent policy lock. An existing target is
+never replaced; an interrupted or ambiguous outcome requires operator
+inspection. The administrator must not edit staging entries concurrently
+with enrollment. No generic reset or service activation is provided.
+These commands are not yet distributed by the installer.
+
+Offline preparation is available without service or root privileges.
+`policy-compile EPOCH` accepts the exact canonical v2 JSON policy on
+standard input and emits a bounded SQLite image on standard output.
+`policy-witness` reads that image and emits its 40-byte epoch/digest
+record. Both reject malformed input and extra arguments. They create
+data only, not administrative approval; the administrator must review
+the root identities and operations before staging the artifacts with
+the ownership and modes specified above. A failed command must not be
+used as an artifact; shell redirection can create an empty output file.
+Never redirect directly to an installed policy or witness. The compiler
+and hosted fixture share the same in-memory SQLite schema writer, with
+read-back through the immutable verification API.
+
 The witness does not defeat a privileged offline rollback of both
 the database and witness. Production publication and recovery lifecycle,
 root re-enrollment when native identities change, and operation-time
@@ -62,6 +100,28 @@ root grammar and retained native identity, not a general device path.
 The dedicated non-SCM Windows storage fixture remains unbound for
 component testing and cannot open a bound journal. These changes do not
 enable production startup or migrate a deployed database.
+
+## Persistent Linux storage admission (nonrelease)
+
+The Linux acceptance volume now uses ext4 on a dedicated loop device
+backed by a fresh administrator-owned file, rather than a volatile
+tmpfs. The native admission checks the complete private mount topology,
+the retained root identity, a canonical direct loop device, its kernel
+device number, and denial of raw device access to the service identity.
+The existing hosted scenario checks backing file and device custody
+against all three service/client/attacker principals. It requires a
+successful unmount and remount of the same device after committed
+mutations, then compares the original directory/file identities, exact
+file bytes and journal digest before the existing authenticated SDK
+operations and revocation continue. Only the disposable file is ever
+formatted, and its device association must be gone before deletion.
+
+This is not a production volume provisioning interface. The trusted
+administrator still controls backing storage and other mount namespaces;
+re-enrollment after a changed native device identity, recovery from a
+whole-host rollback, and a production installation/upgrade lifecycle
+remain unresolved. The test does not prove persistence across loss of
+the backing device, power failure, or host reboot.
 
 The remainder of this document records the original v1 isolated-store
 baseline.

@@ -341,3 +341,19 @@ fn serialized_policy_requires_exact_independently_held_witness_after_restart() {
         assert!(PolicyBytesStore::read_matching_serialized(&current, epoch, &witness).is_err());
     }
 }
+
+#[test]
+fn offline_compiler_roundtrips_exact_policy_at_u64_max_without_a_disk_vfs() {
+    let bytes = vec![0x5a; 65536];
+    let image = PolicyBytesStore::compile_serialized(u64::MAX, &bytes).unwrap();
+    let policy = PolicyBytesStore::read_matching_serialized(
+        &image,
+        u64::MAX,
+        &PolicyBytesStore::digest_exact(&bytes),
+    )
+    .unwrap();
+    assert_eq!(policy.bytes(), bytes);
+    assert!(PolicyBytesStore::compile_serialized(0, &bytes).is_err());
+    assert!(PolicyBytesStore::compile_serialized(1, &[]).is_err());
+    assert!(PolicyBytesStore::compile_serialized(1, &vec![1; 65537]).is_err());
+}

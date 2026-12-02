@@ -30,3 +30,32 @@ fn ordinary_test_runner_is_not_the_protected_service_identity() {
         "an ordinary CI account must not impersonate the dedicated service"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn administrative_commands_require_root_and_unknown_flags_preserve_identity_gate() {
+    for action in [
+        "policy-enroll",
+        "policy-publish",
+        "policy-recover-before-rename",
+        "policy-recover-after-policy",
+        "policy-recover-after-witness",
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_jdc-authority-service"))
+            .arg(action)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, b"E_POLICY_ADMIN_DENIED\n");
+    }
+    for action in ["--allow-all", "policy-unknown"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_jdc-authority-service"))
+            .arg(action)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_eq!(result.stderr, b"E_IDENTITY_REQUIRED\n");
+    }
+}

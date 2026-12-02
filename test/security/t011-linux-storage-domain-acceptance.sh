@@ -10,6 +10,8 @@ command -v mountpoint >/dev/null
 command -v findmnt >/dev/null
 command -v setpriv >/dev/null
 command -v unshare >/dev/null
+command -v mkfs.ext4 >/dev/null
+command -v losetup >/dev/null
 getent passwd jdc-authority >/dev/null
 getent passwd nobody >/dev/null
 getent passwd jdc-mcp-client >/dev/null
@@ -33,6 +35,9 @@ mutation_issuer_log=''
 sdk_profile=''
 sdk_node=''
 mutation_policy_owned=''
+volume_image="$base/storage.ext4"
+volume_device=''
+mutation_enrollment_owned=''
 mkdir -- "$isolated" "$attacker"
 chmod 0711 "$base"
 # The mountpoint's immediate parent belongs to the trusted administrator,
@@ -62,10 +67,16 @@ remove_sdk_profile() {
   sdk_profile=''
 }
 remove_mutation_policy() {
+  if [[ -n "$mutation_enrollment_owned" ]]; then
+    [[ "$mutation_enrollment_owned" == /etc/jdc-authority-enrollment ]] || return 1
+    sudo -n rm -f -- "$mutation_enrollment_owned/policy.sqlite3" "$mutation_enrollment_owned/policy-anchor" "$mutation_enrollment_owned/policy.lock" || return 1
+    sudo -n rmdir -- "$mutation_enrollment_owned" || return 1
+    mutation_enrollment_owned=''
+  fi
   [[ -n "$mutation_policy_owned" ]] || return 0
   [[ "$mutation_policy_owned" == /etc/jdc-authority ]] || return 1
   sudo -n flock -n -x "$mutation_policy_owned/policy.lock" true || return 1
-  sudo -n rm -f -- "$mutation_policy_owned/policy.sqlite3" "$mutation_policy_owned/policy-anchor" "$mutation_policy_owned/policy.lock" || return 1
+  sudo -n rm -f -- "$mutation_policy_owned/policy.sqlite3" "$mutation_policy_owned/policy-anchor" "$mutation_policy_owned/policy.lock" "$mutation_policy_owned/policy-import.sqlite3" || return 1
   sudo -n rmdir -- "$mutation_policy_owned" || return 1
   mutation_policy_owned=''
 }
@@ -109,6 +120,22 @@ cleanup() {
     echo 'E_STORAGE_CLEANUP_VOLUME_ACTIVE' >&2; exit 1
   fi
   [[ "$base" == /tmp/jdc-t011-storage.* ]] || exit 1
+  if [[ -n "$volume_device" ]]; then
+    if [[ ! "$volume_device" =~ ^/dev/loop[0-9]+$ ||
+          "$(sudo -n losetup --list --noheadings --raw --output BACK-FILE "$volume_device")" != "$volume_image" ]]; then
+      echo 'E_STORAGE_CLEANUP_DEVICE_UNVERIFIED' >&2; exit 1
+    fi
+    sudo -n losetup --detach "$volume_device" || exit 1
+  fi
+  # Even a failed attachment command can have created an association.
+  # Never delete the backing file until the actual kernel inventory agrees.
+  if [[ -e "$volume_image" ]]; then
+    local attached
+    attached="$(sudo -n losetup --associated "$volume_image")" || exit 1
+    if [[ -n "$attached" ]]; then
+      echo 'E_STORAGE_CLEANUP_DEVICE_REMAINS_ATTACHED' >&2; exit 1
+    fi
+  fi
   if ! remove_sdk_profile; then
     echo 'E_STORAGE_SDK_PROFILE_CLEANUP_UNVERIFIED' >&2; exit 1
   fi
@@ -123,17 +150,39 @@ cleanup() {
 trap cleanup EXIT
 # The real kernel must supply a separate mount device. Never fake an
 # isolated root by putting two directories on the same filesystem.
-# Reserve space for the exact debug probe plus the original 8 MiB data
-# budget. Linking the SQLite policy engine increases the probe's size.
-# Bound the fixture allocation and preserve all mount/identity controls.
+# Reserve the exact debug probe and a bounded allowance for ext4 metadata,
+# the filesystem journal and data. Format only a new fixture image, never
+# an existing device or an operator-supplied path.
 probe_source="$(realpath -e native/authority-service/target/debug/examples/linux_openat2_mount_probe)"
 probe_bytes="$(stat -c %s -- "$probe_source")"
 [[ -f "$probe_source" && -x "$probe_source" && "$probe_bytes" =~ ^[0-9]+$ &&
    "$probe_bytes" -gt 0 && "$probe_bytes" -le 67108864 ]] || exit 1
-volume_bytes=$(( ((probe_bytes + 4095) / 4096) * 4096 + 8 * 1024 * 1024 ))
-sudo -n mount -t tmpfs -o "size=$volume_bytes,mode=0700,nosuid,nodev,uid=$service_uid,gid=$service_gid" tmpfs "$isolated"
-sudo -n mount --make-private "$isolated"
-mountpoint -q "$isolated"
+volume_bytes=$(( ((probe_bytes + 4095) / 4096) * 4096 + 64 * 1024 * 1024 ))
+sudo -n test ! -e "$volume_image"
+sudo -n test ! -L "$volume_image"
+sudo -n install -o root -g root -m 0600 -- /dev/null "$volume_image"
+sudo -n truncate --size="$volume_bytes" -- "$volume_image"
+[[ "$(sudo -n stat -c '%u:%g:%a:%h' -- "$volume_image")" == '0:0:600:1' ]]
+sudo -n mkfs.ext4 -F -q -m 0 "$volume_image"
+volume_device="$(sudo -n losetup --find --show --nooverlap "$volume_image")"
+[[ "$volume_device" =~ ^/dev/loop[0-9]+$ && -b "$volume_device" ]]
+[[ "$(sudo -n losetup --list --noheadings --raw --output BACK-FILE "$volume_device")" == "$volume_image" ]]
+for principal in jdc-authority jdc-mcp-client nobody; do
+  for protected_path in "$volume_image" "$volume_device"; do
+    sudo -n -u "$principal" -- test ! -r "$protected_path"
+    sudo -n -u "$principal" -- test ! -w "$protected_path"
+  done
+done
+mount_storage_volume() {
+  sudo -n mount -t ext4 -o rw,nosuid,nodev "$volume_device" "$isolated"
+  sudo -n mount --make-private "$isolated"
+  mountpoint -q "$isolated"
+  [[ "$(findmnt --kernel --mountpoint "$isolated" --noheadings --output FSTYPE)" == ext4 ]]
+  [[ "$(findmnt --kernel --mountpoint "$isolated" --noheadings --output SOURCE)" == "$volume_device" ]]
+}
+mount_storage_volume
+sudo -n chown "$service_uid:$service_gid" "$isolated"
+sudo -n chmod 0700 "$isolated"
 [[ "$(stat -c %d "$isolated")" != "$(stat -c %d "$attacker")" ]] || {
   echo 'E_STORAGE_DOMAIN_SAME_DEVICE' >&2; exit 1;
 }
@@ -145,7 +194,7 @@ sudo -n -u nobody -- sh -c 'printf OUTSIDE_DOMAIN_SENTINEL_UNCHANGED > "$1"' sh 
 outside_hash="$(sudo -n -u nobody -- sha256sum "$outside_file" | cut -d ' ' -f1)"
 
 # The existing hosted harness now also runs the nonshipping journaled
-# engine under the actual service identity, on this exact dedicated tmpfs.
+# engine under the actual service identity, on this exact dedicated ext4 volume.
 # Cargo's artifact metadata selects the lib-test executable unambiguously.
 admission_source="$(cargo +1.91.1 test --locked --manifest-path native/authority-service/Cargo.toml --lib --no-run --message-format=json |
   jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "jdc_authority_service" and .profile.test == true and .executable != null) | .executable] | if length == 1 then .[0] else error("expected one authority lib test executable") end')"
@@ -167,19 +216,69 @@ run_admission_probe() {
 # This is independent of the subsequent read-only tunnel acceptance.
 policy_image="$base/mutation-policy-image"
 sudo -n install -d -o root -g root -m 0700 -- "$policy_image"
-policy_publisher="$(realpath -e native/authority-service/target/debug/examples/managed_policy_fixture)"
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" 1 "$policy_image" "$isolated"
 policy_dir=/etc/jdc-authority
+enrollment_dir=/etc/jdc-authority-enrollment
+admin_source="$(realpath -e native/authority-service/target/debug/jdc-authority-service)"
+admin_binary="$base/authority-admin"
+sudo -n install -o root -g root -m 0555 -- "$admin_source" "$admin_binary"
+[[ "$(sha256sum "$admin_source" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$admin_binary" | cut -d ' ' -f1)" ]]
+# Build the exact canonical manifest from the administrator-observed root.
+# The compiler itself does not grant permission or access an ambient path.
+root_device="$(sudo -n stat -c '%d' -- "$isolated")"
+root_inode="$(sudo -n stat -c '%i' -- "$isolated")"
+[[ "$isolated" =~ ^/tmp/jdc-t011-storage\.[[:alnum:]]+/service-volume$ ]]
+[[ "$root_device" =~ ^[1-9][0-9]*$ && "$root_inode" =~ ^[1-9][0-9]*$ ]]
+printf '{"version":2,"mode":"restricted","roots":[{"rootRef":"0123456789abcdef0123456789abcdef","absolutePath":"%s","objectIdentity":{"platform":"linux","device":%s,"inode":%s},"operations":["read_regular","create","append","rewrite","rename"]}]}' "$isolated" "$root_device" "$root_inode" |
+  sudo -n "$admin_binary" policy-compile 1 | sudo -n tee "$policy_image/policy.sqlite3" >/dev/null
+sudo -n cat "$policy_image/policy.sqlite3" | sudo -n "$admin_binary" policy-witness |
+  sudo -n tee "$policy_image/policy-anchor" >/dev/null
+for directory in "$policy_dir" "$enrollment_dir"; do
+  sudo -n test ! -e "$directory"
+  sudo -n test ! -L "$directory"
+done
+sudo -n install -d -o root -g "$service_gid" -m 0750 -- "$enrollment_dir"
+mutation_enrollment_owned="$enrollment_dir"
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_image/policy.sqlite3" "$enrollment_dir/policy.sqlite3"
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$enrollment_dir/policy.lock"
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$enrollment_dir/policy-anchor"
+deny_enrollment() {
+  local output rc
+  if output="$(sudo -n "$@" 2>&1)"; then
+    echo 'E_ENROLLMENT_UNEXPECTED_SUCCESS' >&2; return 1
+  else
+    rc=$?
+  fi
+  [[ "$rc" == 1 && "$output" == E_POLICY_ADMIN_DENIED ]]
+}
+deny_enrollment "$admin_binary" policy-enroll
 sudo -n test ! -e "$policy_dir"
-sudo -n test ! -L "$policy_dir"
-sudo -n install -d -o root -g "$service_gid" -m 0750 -- "$policy_dir"
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_image/policy-anchor" "$enrollment_dir/policy-anchor"
+deny_enrollment -u jdc-authority -- "$admin_binary" policy-enroll
+deny_enrollment "$admin_binary" policy-enroll extra
+sudo -n test ! -e "$policy_dir"
+# Even an empty pre-existing target is not an enrollment candidate.
+sudo -n mkdir -m 0700 -- "$policy_dir"
+existing_target="$(sudo -n stat -c '%d:%i' "$policy_dir")"
+deny_enrollment "$admin_binary" policy-enroll
+[[ "$(sudo -n stat -c '%d:%i' "$policy_dir")" == "$existing_target" ]]
+sudo -n rmdir -- "$policy_dir"
+sudo -n install -o root -g root -m 0600 -- /dev/null "$enrollment_dir/unexpected"
+deny_enrollment "$admin_binary" policy-enroll
+sudo -n rm -- "$enrollment_dir/unexpected"
+sudo -n test ! -e "$policy_dir"
+enrollment_identity="$(sudo -n stat -c '%d:%i' "$enrollment_dir")"
+enrollment_lock="$(sudo -n stat -c '%d:%i' "$enrollment_dir/policy.lock")"
+sudo -n "$admin_binary" policy-enroll
 mutation_policy_owned="$policy_dir"
+mutation_enrollment_owned=''
+sudo -n test ! -e "$enrollment_dir"
+[[ "$(sudo -n stat -c '%d:%i' "$policy_dir")" == "$enrollment_identity" ]]
+[[ "$(sudo -n stat -c '%d:%i' "$policy_dir/policy.lock")" == "$enrollment_lock" ]]
+deny_enrollment "$admin_binary" policy-enroll
 for name in policy.sqlite3 policy-anchor; do
-  sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_image/$name" "$policy_dir/$name"
   [[ "$(sudo -n sha256sum "$policy_image/$name" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$policy_dir/$name" | cut -d ' ' -f1)" ]]
 done
-sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$policy_dir/policy.lock"
+echo 'T011_LINUX_ATOMIC_POLICY_ENROLLMENT_PASS_NONRELEASE'
 for name in policy.sqlite3 policy-anchor policy.lock; do
   sudo -n -u jdc-authority -- test -r "$policy_dir/$name"
   sudo -n -u jdc-authority -- test ! -w "$policy_dir/$name"
@@ -191,6 +290,22 @@ done
 sudo -n -u jdc-authority -- test ! -w "$policy_dir"
 run_admission_probe journaled_mutations::tests::hosted_verified_mount_executes_journaled_native_mutations T011_LINUX_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE
 admission_db_hash="$(sudo -n -u jdc-authority -- sha256sum "$isolated/.jdc-state/policy.sqlite3" | cut -d ' ' -f1)"
+# Close the original mount completely before the next real SDK session.
+# The kernel must recover the same on-disk root, objects and policy-bound
+# journal; do not provision or republish any of them after reattachment.
+root_object_id="$(sudo -n stat -c '%d:%i' -- "$isolated")"
+committed_object_id="$(sudo -n stat -c '%d:%i' -- "$isolated/admission-final.bin")"
+sudo -n umount -- "$isolated"
+if mountpoint -q "$isolated"; then
+  echo 'E_STORAGE_VOLUME_REATTACH_NOT_UNMOUNTED' >&2; exit 1
+fi
+mount_storage_volume
+[[ "$(sudo -n stat -c '%d:%i' -- "$isolated")" == "$root_object_id" ]]
+[[ "$(sudo -n stat -c '%d:%i' -- "$isolated/admission-final.bin")" == "$committed_object_id" ]]
+[[ "$(sudo -n stat -c '%u:%g:%a' -- "$isolated")" == "$service_uid:$service_gid:700" ]]
+[[ "$(sudo -n -u jdc-authority -- cat "$isolated/admission-final.bin")" == REWRITE ]]
+[[ "$(sudo -n -u jdc-authority -- sha256sum "$isolated/.jdc-state/policy.sqlite3" | cut -d ' ' -f1)" == "$admission_db_hash" ]]
+echo 'T011_LINUX_PERSISTENT_VOLUME_REATTACH_PASS_NONRELEASE'
 
 # Exercise real read, in-place rewrite, append, rename and unlink under
 # BOTH valid principals. Without these positive controls, an unavailable
@@ -689,12 +804,44 @@ run_admission_probe journaled_mutations::tests::hosted_admitted_mount_recovers_p
 # without changing the journal or committed bytes.
 revoked_image="$base/mutation-revoked-image"
 sudo -n install -d -o root -g root -m 0700 -- "$revoked_image"
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" 8 "$revoked_image" "$isolated"
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" begin
-sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
-  "$policy_publisher" commit "$revoked_image/policy.sqlite3"
+printf '%s' '{"version":2,"mode":"revoked","roots":[]}' |
+  sudo -n "$admin_binary" policy-compile 8 | sudo -n tee "$revoked_image/policy.sqlite3" >/dev/null
+sudo -n cat "$revoked_image/policy.sqlite3" | sudo -n "$admin_binary" policy-witness |
+  sudo -n tee "$revoked_image/policy-anchor" >/dev/null
+# Exercise the same administrator executable used for enrollment.
+admin_import="$policy_dir/policy-import.sqlite3"
+initial_admin_policy="$(sudo -n sha256sum "$policy_dir/policy.sqlite3" "$policy_dir/policy-anchor")"
+expect_admin_denied() {
+  local output rc
+  if output="$(sudo -n "$@" 2>&1)"; then
+    echo 'E_ADMIN_UNEXPECTED_SUCCESS' >&2; return 1
+  else
+    rc=$?
+  fi
+  [[ "$rc" == 1 && "$output" == E_POLICY_ADMIN_DENIED ]]
+  sudo -n test ! -e "$policy_dir/.policy-publish-inflight"
+  sudo -n test ! -e "$policy_dir/.policy-next.sqlite3"
+  sudo -n test ! -e "$policy_dir/.policy-next-anchor"
+}
+# Empty and unchanged imports cannot create an admission-blocking intent.
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$admin_import"
+expect_admin_denied "$admin_binary" policy-publish
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_dir/policy.sqlite3" "$admin_import"
+expect_admin_denied "$admin_binary" policy-publish
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$revoked_image/policy.sqlite3" "$admin_import"
+expect_admin_denied -u jdc-authority -- "$admin_binary" policy-publish
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$admin_import-wal"
+expect_admin_denied "$admin_binary" policy-publish
+sudo -n rm -- "$admin_import-wal"
+expect_admin_denied "$admin_binary" policy-publish extra
+expect_admin_denied flock -n -x "$policy_dir/policy.lock" "$admin_binary" policy-publish
+[[ "$(sudo -n sha256sum "$policy_dir/policy.sqlite3" "$policy_dir/policy-anchor")" == "$initial_admin_policy" ]]
+sudo -n "$admin_binary" policy-publish
+expect_admin_denied "$admin_binary" policy-publish
+[[ "$(sudo -n sha256sum "$policy_dir/policy.sqlite3" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$revoked_image/policy.sqlite3" | cut -d ' ' -f1)" ]]
+[[ "$(sudo -n sha256sum "$policy_dir/policy-anchor" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$revoked_image/policy-anchor" | cut -d ' ' -f1)" ]]
+sudo -n rm -- "$admin_import"
+echo 'T011_LINUX_ADMIN_SINGLE_COMMAND_PUBLICATION_PASS_NONRELEASE'
 run_admission_probe journaled_mutations::tests::hosted_revoked_policy_denies_mutation_admission T011_LINUX_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE
 # End this disposable mutation scenario before the independent tunnel
 # read/revocation scenario. No production policy is removed or recreated.

@@ -10,6 +10,8 @@ command -v mountpoint >/dev/null
 command -v findmnt >/dev/null
 command -v setpriv >/dev/null
 command -v unshare >/dev/null
+command -v mkfs.ext4 >/dev/null
+command -v losetup >/dev/null
 getent passwd jdc-authority >/dev/null
 getent passwd nobody >/dev/null
 getent passwd jdc-mcp-client >/dev/null
@@ -33,6 +35,8 @@ mutation_issuer_log=''
 sdk_profile=''
 sdk_node=''
 mutation_policy_owned=''
+volume_image="$base/storage.ext4"
+volume_device=''
 mkdir -- "$isolated" "$attacker"
 chmod 0711 "$base"
 # The mountpoint's immediate parent belongs to the trusted administrator,
@@ -109,6 +113,22 @@ cleanup() {
     echo 'E_STORAGE_CLEANUP_VOLUME_ACTIVE' >&2; exit 1
   fi
   [[ "$base" == /tmp/jdc-t011-storage.* ]] || exit 1
+  if [[ -n "$volume_device" ]]; then
+    if [[ ! "$volume_device" =~ ^/dev/loop[0-9]+$ ||
+          "$(sudo -n losetup --list --noheadings --raw --output BACK-FILE "$volume_device")" != "$volume_image" ]]; then
+      echo 'E_STORAGE_CLEANUP_DEVICE_UNVERIFIED' >&2; exit 1
+    fi
+    sudo -n losetup --detach "$volume_device" || exit 1
+  fi
+  # Even a failed attachment command can have created an association.
+  # Never delete the backing file until the actual kernel inventory agrees.
+  if [[ -e "$volume_image" ]]; then
+    local attached
+    attached="$(sudo -n losetup --associated "$volume_image")" || exit 1
+    if [[ -n "$attached" ]]; then
+      echo 'E_STORAGE_CLEANUP_DEVICE_REMAINS_ATTACHED' >&2; exit 1
+    fi
+  fi
   if ! remove_sdk_profile; then
     echo 'E_STORAGE_SDK_PROFILE_CLEANUP_UNVERIFIED' >&2; exit 1
   fi
@@ -123,17 +143,39 @@ cleanup() {
 trap cleanup EXIT
 # The real kernel must supply a separate mount device. Never fake an
 # isolated root by putting two directories on the same filesystem.
-# Reserve space for the exact debug probe plus the original 8 MiB data
-# budget. Linking the SQLite policy engine increases the probe's size.
-# Bound the fixture allocation and preserve all mount/identity controls.
+# Reserve the exact debug probe and a bounded allowance for ext4 metadata,
+# the filesystem journal and data. Format only a new fixture image, never
+# an existing device or an operator-supplied path.
 probe_source="$(realpath -e native/authority-service/target/debug/examples/linux_openat2_mount_probe)"
 probe_bytes="$(stat -c %s -- "$probe_source")"
 [[ -f "$probe_source" && -x "$probe_source" && "$probe_bytes" =~ ^[0-9]+$ &&
    "$probe_bytes" -gt 0 && "$probe_bytes" -le 67108864 ]] || exit 1
-volume_bytes=$(( ((probe_bytes + 4095) / 4096) * 4096 + 8 * 1024 * 1024 ))
-sudo -n mount -t tmpfs -o "size=$volume_bytes,mode=0700,nosuid,nodev,uid=$service_uid,gid=$service_gid" tmpfs "$isolated"
-sudo -n mount --make-private "$isolated"
-mountpoint -q "$isolated"
+volume_bytes=$(( ((probe_bytes + 4095) / 4096) * 4096 + 64 * 1024 * 1024 ))
+sudo -n test ! -e "$volume_image"
+sudo -n test ! -L "$volume_image"
+sudo -n install -o root -g root -m 0600 -- /dev/null "$volume_image"
+sudo -n truncate --size="$volume_bytes" -- "$volume_image"
+[[ "$(sudo -n stat -c '%u:%g:%a:%h' -- "$volume_image")" == '0:0:600:1' ]]
+sudo -n mkfs.ext4 -F -q -m 0 "$volume_image"
+volume_device="$(sudo -n losetup --find --show --nooverlap "$volume_image")"
+[[ "$volume_device" =~ ^/dev/loop[0-9]+$ && -b "$volume_device" ]]
+[[ "$(sudo -n losetup --list --noheadings --raw --output BACK-FILE "$volume_device")" == "$volume_image" ]]
+for principal in jdc-authority jdc-mcp-client nobody; do
+  for protected_path in "$volume_image" "$volume_device"; do
+    sudo -n -u "$principal" -- test ! -r "$protected_path"
+    sudo -n -u "$principal" -- test ! -w "$protected_path"
+  done
+done
+mount_storage_volume() {
+  sudo -n mount -t ext4 -o rw,nosuid,nodev "$volume_device" "$isolated"
+  sudo -n mount --make-private "$isolated"
+  mountpoint -q "$isolated"
+  [[ "$(findmnt --kernel --mountpoint "$isolated" --noheadings --output FSTYPE)" == ext4 ]]
+  [[ "$(findmnt --kernel --mountpoint "$isolated" --noheadings --output SOURCE)" == "$volume_device" ]]
+}
+mount_storage_volume
+sudo -n chown "$service_uid:$service_gid" "$isolated"
+sudo -n chmod 0700 "$isolated"
 [[ "$(stat -c %d "$isolated")" != "$(stat -c %d "$attacker")" ]] || {
   echo 'E_STORAGE_DOMAIN_SAME_DEVICE' >&2; exit 1;
 }
@@ -145,7 +187,7 @@ sudo -n -u nobody -- sh -c 'printf OUTSIDE_DOMAIN_SENTINEL_UNCHANGED > "$1"' sh 
 outside_hash="$(sudo -n -u nobody -- sha256sum "$outside_file" | cut -d ' ' -f1)"
 
 # The existing hosted harness now also runs the nonshipping journaled
-# engine under the actual service identity, on this exact dedicated tmpfs.
+# engine under the actual service identity, on this exact dedicated ext4 volume.
 # Cargo's artifact metadata selects the lib-test executable unambiguously.
 admission_source="$(cargo +1.91.1 test --locked --manifest-path native/authority-service/Cargo.toml --lib --no-run --message-format=json |
   jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "jdc_authority_service" and .profile.test == true and .executable != null) | .executable] | if length == 1 then .[0] else error("expected one authority lib test executable") end')"
@@ -191,6 +233,22 @@ done
 sudo -n -u jdc-authority -- test ! -w "$policy_dir"
 run_admission_probe journaled_mutations::tests::hosted_verified_mount_executes_journaled_native_mutations T011_LINUX_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE
 admission_db_hash="$(sudo -n -u jdc-authority -- sha256sum "$isolated/.jdc-state/policy.sqlite3" | cut -d ' ' -f1)"
+# Close the original mount completely before the next real SDK session.
+# The kernel must recover the same on-disk root, objects and policy-bound
+# journal; do not provision or republish any of them after reattachment.
+root_object_id="$(sudo -n stat -c '%d:%i' -- "$isolated")"
+committed_object_id="$(sudo -n stat -c '%d:%i' -- "$isolated/admission-final.bin")"
+sudo -n umount -- "$isolated"
+if mountpoint -q "$isolated"; then
+  echo 'E_STORAGE_VOLUME_REATTACH_NOT_UNMOUNTED' >&2; exit 1
+fi
+mount_storage_volume
+[[ "$(sudo -n stat -c '%d:%i' -- "$isolated")" == "$root_object_id" ]]
+[[ "$(sudo -n stat -c '%d:%i' -- "$isolated/admission-final.bin")" == "$committed_object_id" ]]
+[[ "$(sudo -n stat -c '%u:%g:%a' -- "$isolated")" == "$service_uid:$service_gid:700" ]]
+[[ "$(sudo -n -u jdc-authority -- cat "$isolated/admission-final.bin")" == REWRITE ]]
+[[ "$(sudo -n -u jdc-authority -- sha256sum "$isolated/.jdc-state/policy.sqlite3" | cut -d ' ' -f1)" == "$admission_db_hash" ]]
+echo 'T011_LINUX_PERSISTENT_VOLUME_REATTACH_PASS_NONRELEASE'
 
 # Exercise real read, in-place rewrite, append, rename and unlink under
 # BOTH valid principals. Without these positive controls, an unavailable

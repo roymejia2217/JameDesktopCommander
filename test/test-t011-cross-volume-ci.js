@@ -140,3 +140,16 @@ test('managed Linux host credentials are exposed only by a private read-only mou
   assert.match(source, /root\(t, "-u", user, "--", "test", "!", "-r", hostKey\)/);
   assert.match(source, /copied host configuration unexpectedly authenticated/);
 });
+
+test('Linux journaled storage survives a real unmount and remount of the same protected ext4 volume', () => {
+  const script = fs.readFileSync(path.join(repo, linux), 'utf8');
+  assert.match(script, /mkfs\.ext4 -F -q -m 0 "\$volume_image"/);
+  assert.match(script, /losetup --find --show --nooverlap "\$volume_image"/);
+  assert.match(script, /mount -t ext4 -o rw,nosuid,nodev "\$volume_device" "\$isolated"/);
+  assert.doesNotMatch(script, /mount -t tmpfs .*"\$isolated"/);
+  const restart = script.indexOf('T011_LINUX_PERSISTENT_VOLUME_REATTACH_PASS_NONRELEASE');
+  assert.ok(restart > script.indexOf('T011_LINUX_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE'));
+  assert.ok(restart < script.indexOf('T011_LINUX_ROOT_ISSUED_SDK_MUTATION_CLIENT_PASS_NONRELEASE'));
+  assert.match(script, /umount -- "\$isolated"\s+if mountpoint -q "\$isolated"/);
+  assert.match(script, /losetup --detach "\$volume_device"/);
+});

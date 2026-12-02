@@ -1,7 +1,8 @@
-//! Test-only admission evidence for a freshly provisioned private tmpfs.
-//! The trusted hosted issuer controls the mount namespace and its ancestors.
-//! This does NOT prove absence of aliases in other mount namespaces, persistent
-//! storage, client provenance, or production authorization.
+//! Admission for the administrator-provisioned dedicated ext4 fixture.
+//! The trusted issuer controls the backing file, raw device, mount namespace
+//! and ancestors. The same journal survives a real unmount and remount.
+//! This does not prove cross-namespace isolation, stable identity across a
+//! reboot, production installation or client authorization.
 use crate::managed_mutation_contract::{valid_name, MutationError};
 use rustix::fs::{
     openat2, statx, AtFlags, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags, CWD,
@@ -9,7 +10,7 @@ use rustix::fs::{
 use std::{
     fs::File,
     io::Read,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -42,8 +43,13 @@ fn mount_identity(fd: &File, require_root: bool) -> Result<MountIdentity, Mutati
 // /proc/self/mountinfo correlates the retained handle with the current
 // namespace. Reject any second view of its device, descendant mount,
 // non-full root, or propagation link. Other namespaces remain an issuer gate.
-fn check_topology(text: &str, id: u64, parent: u64, dev: (u32, u32)) -> Result<(), MutationError> {
-    let mut found = false;
+fn check_topology(
+    text: &str,
+    id: u64,
+    parent: u64,
+    dev: (u32, u32),
+) -> Result<&str, MutationError> {
+    let mut found = None;
     for line in text.lines() {
         let (left, right) = line.split_once(" - ").ok_or(MutationError::Denied)?;
         let fields: Vec<_> = left.split_ascii_whitespace().collect();
@@ -63,23 +69,54 @@ fn check_topology(text: &str, id: u64, parent: u64, dev: (u32, u32)) -> Result<(
         }
         if mid == id {
             let opts: Vec<_> = fields[5].split(',').collect();
-            if found
+            if found.is_some()
                 || pid != parent
                 || other != dev
                 || fields[3] != "/"
                 || fields.len() != 6
-                || tail[0] != "tmpfs"
+                || tail[0] != "ext4"
+                || !valid_loop_device(tail[1])
+                || !tail[2].split(',').any(|option| option == "rw")
                 || !opts.contains(&"rw")
                 || !opts.contains(&"nosuid")
                 || !opts.contains(&"nodev")
             {
                 return Err(MutationError::Denied);
             }
-            found = true;
+            found = Some(tail[1]);
         }
     }
-    if !found {
+    found.ok_or(MutationError::Denied)
+}
+
+// This acceptance adapter admits only a direct kernel loop device, not
+// arbitrary device paths, network mounts or ambient directories.
+fn valid_loop_device(source: &str) -> bool {
+    source.strip_prefix("/dev/loop").is_some_and(|n| {
+        !n.is_empty()
+            && n.len() <= 10
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && (n == "0" || !n.starts_with('0'))
+    })
+}
+
+fn verify_raw_device(source: &str, dev: (u32, u32)) -> Result<(), MutationError> {
+    use rustix::fs::{access, Access};
+    use rustix::io::Errno;
+    let metadata = std::fs::symlink_metadata(source).map_err(|_| MutationError::Denied)?;
+    if !metadata.file_type().is_block_device()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o007 != 0
+        || (libc::major(metadata.rdev()), libc::minor(metadata.rdev())) != dev
+    {
         return Err(MutationError::Denied);
+    }
+    // The verified service must have no raw device read/write access.
+    // The administrator separately establishes backing-file custody.
+    for mode in [Access::READ_OK, Access::WRITE_OK] {
+        if !matches!(access(source, mode), Err(Errno::ACCESS | Errno::PERM)) {
+            return Err(MutationError::Denied);
+        }
     }
     Ok(())
 }
@@ -95,7 +132,8 @@ fn current_topology(id: MountIdentity, parent: MountIdentity) -> Result<(), Muta
     if text.len() as u64 > LIMIT {
         return Err(MutationError::Denied);
     }
-    check_topology(&text, id.id, parent.id, id.dev)
+    let source = check_topology(&text, id.id, parent.id, id.dev)?;
+    verify_raw_device(source, id.dev)
 }
 
 pub(super) struct VerifiedMount {

@@ -734,7 +734,7 @@ fn failed_begin_does_not_start_native_work() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires fresh root-admin-provisioned private tmpfs and actual dedicated service identity"]
+#[ignore = "requires fresh root-admin-provisioned dedicated ext4 and actual dedicated service identity"]
 fn hosted_verified_mount_executes_journaled_native_mutations() {
     use std::os::unix::fs::PermissionsExt;
     let root = PathBuf::from(std::env::var_os("JDC_T011_ADMITTED_MOUNT").expect("hosted mount"));
@@ -924,7 +924,7 @@ fn admitted_recovery_cases(
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires the same admitted private tmpfs after the complete SDK acceptance"]
+#[ignore = "requires the same admitted ext4 volume after the complete SDK acceptance"]
 fn hosted_admitted_mount_recovers_process_exit() {
     crate::verify_service_identity().unwrap();
     let root = PathBuf::from(std::env::var_os("JDC_T011_ADMITTED_MOUNT").unwrap());

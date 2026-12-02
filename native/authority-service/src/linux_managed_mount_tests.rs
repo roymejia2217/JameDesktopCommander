@@ -2,19 +2,22 @@
 use super::*;
 #[test]
 fn topology_rejects_bind_aliases_child_mounts_shared_and_subvolume_roots() {
-    let base = "10 1 0:40 / /private rw,nosuid,nodev - tmpfs tmpfs rw\n";
-    assert!(check_topology(base, 10, 1, (0, 40)).is_ok());
+    let base = "10 1 7:40 / /private rw,nosuid,nodev - ext4 /dev/loop40 rw\n";
+    assert_eq!(check_topology(base, 10, 1, (7, 40)), Ok("/dev/loop40"));
     for invalid in [
-        "10 1 0:40 /sub /private rw,nosuid,nodev - tmpfs tmpfs rw\n",
-        "10 1 0:40 / /private rw,nosuid,nodev shared:2 - tmpfs tmpfs rw\n",
-        "10 1 0:40 / /private rw - tmpfs tmpfs rw\n",
-        "10 1 0:40 / /private rw,nosuid,nodev - ext4 /dev/sda rw\n",
-        "10 2 0:40 / /private rw,nosuid,nodev - tmpfs tmpfs rw\n",
-        "10 1 0:40 / /private rw,nosuid,nodev - tmpfs tmpfs rw\n11 2 0:40 / /alias rw - tmpfs tmpfs rw\n",
-        "10 1 0:40 / /private rw,nosuid,nodev - tmpfs tmpfs rw\n11 10 0:41 / /private/child rw - tmpfs tmpfs rw\n",
-        "10 1 0:40 / /private rw,nosuid,nodev - tmpfs tmpfs rw\nbad",
+        "10 1 7:40 /sub /private rw,nosuid,nodev - ext4 /dev/loop40 rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev shared:2 - ext4 /dev/loop40 rw\n",
+        "10 1 7:40 / /private rw - ext4 /dev/loop40 rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev - tmpfs tmpfs rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev - ext4 /dev/sda rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev - ext4 /dev/loop040 rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev - ext4 /dev/loop40 ro\n",
+        "10 2 7:40 / /private rw,nosuid,nodev - ext4 /dev/loop40 rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev - ext4 /dev/loop40 rw\n11 2 7:40 / /alias rw - ext4 /dev/loop40 rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev - ext4 /dev/loop40 rw\n11 10 0:41 / /private/child rw - tmpfs tmpfs rw\n",
+        "10 1 7:40 / /private rw,nosuid,nodev - ext4 /dev/loop40 rw\nbad",
     ] {
-        assert!(check_topology(invalid,10,1,(0,40)).is_err(),"{invalid}");
+        assert!(check_topology(invalid,10,1,(7,40)).is_err(),"{invalid}");
     }
 }
 

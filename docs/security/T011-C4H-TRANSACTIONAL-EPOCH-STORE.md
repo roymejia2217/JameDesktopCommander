@@ -63,6 +63,28 @@ The dedicated non-SCM Windows storage fixture remains unbound for
 component testing and cannot open a bound journal. These changes do not
 enable production startup or migrate a deployed database.
 
+## Persistent Linux storage admission (nonrelease)
+
+The Linux acceptance volume now uses ext4 on a dedicated loop device
+backed by a fresh administrator-owned file, rather than a volatile
+tmpfs. The native admission checks the complete private mount topology,
+the retained root identity, a canonical direct loop device, its kernel
+device number, and denial of raw device access to the service identity.
+The existing hosted scenario checks backing file and device custody
+against all three service/client/attacker principals. It requires a
+successful unmount and remount of the same device after committed
+mutations, then compares the original directory/file identities, exact
+file bytes and journal digest before the existing authenticated SDK
+operations and revocation continue. Only the disposable file is ever
+formatted, and its device association must be gone before deletion.
+
+This is not a production volume provisioning interface. The trusted
+administrator still controls backing storage and other mount namespaces;
+re-enrollment after a changed native device identity, recovery from a
+whole-host rollback, and a production installation/upgrade lifecycle
+remain unresolved. The test does not prove persistence across loss of
+the backing device, power failure, or host reboot.
+
 The remainder of this document records the original v1 isolated-store
 baseline.
 

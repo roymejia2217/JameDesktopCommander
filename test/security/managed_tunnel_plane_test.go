@@ -59,9 +59,26 @@ func (p *managedPlane) BaseURL() *url.URL {
 	return u
 }
 
+// Only a fully completed scenario can accept a new batch. Callers stop
+// the preceding service before enqueueing; old responses remain evidence.
+func (p *managedPlane) enqueueAfterIdle(commands []json.RawMessage) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil || p.delivered || p.next != len(p.commands) ||
+		len(p.responses) != len(p.commands) || len(commands) == 0 {
+		return errors.New("control plane is not idle or batch is empty")
+	}
+	p.commands = append(p.commands, commands...)
+	p.done = make(chan struct{})
+	return nil
+}
+
 func (p *managedPlane) WaitUntilIdle(ctx context.Context) error {
+	p.mu.Lock()
+	done := p.done
+	p.mu.Unlock()
 	select {
-	case <-p.done:
+	case <-done:
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		return p.err
@@ -267,6 +284,22 @@ func TestManagedPlaneSeparatesNotificationsFromTerminalResponses(t *testing.T) {
 	}
 	if len(p.terminalResponses(t)) != 2 {
 		t.Fatal("notifications must not count as terminal results")
+	}
+	if err := p.enqueueAfterIdle([]json.RawMessage{
+		rpcCommand("third", `{"jsonrpc":"2.0","id":"rpc-third","method":"tools/list"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.enqueueAfterIdle([]json.RawMessage{rpcCommand("fourth", `{"jsonrpc":"2.0","id":"rpc-fourth","method":"tools/list"}`)}); err == nil {
+		t.Fatal("accepted another batch while commands are pending")
+	}
+	poll("third")
+	exchange(http.MethodPost, "/response", "third", `{"request_id":"third","resp_code":200,"resp_type":"jsonrpc_response","resp_json":{"jsonrpc":"2.0","id":"rpc-third","result":{"tools":[]}}}`)
+	if err := p.WaitUntilIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.terminalResponses(t)) != 3 {
+		t.Fatal("second batch must preserve the earlier terminal evidence")
 	}
 }
 

@@ -37,6 +37,7 @@ sdk_node=''
 mutation_policy_owned=''
 volume_image="$base/storage.ext4"
 volume_device=''
+mutation_enrollment_owned=''
 mkdir -- "$isolated" "$attacker"
 chmod 0711 "$base"
 # The mountpoint's immediate parent belongs to the trusted administrator,
@@ -66,6 +67,12 @@ remove_sdk_profile() {
   sdk_profile=''
 }
 remove_mutation_policy() {
+  if [[ -n "$mutation_enrollment_owned" ]]; then
+    [[ "$mutation_enrollment_owned" == /etc/jdc-authority-enrollment ]] || return 1
+    sudo -n rm -f -- "$mutation_enrollment_owned/policy.sqlite3" "$mutation_enrollment_owned/policy-anchor" "$mutation_enrollment_owned/policy.lock" || return 1
+    sudo -n rmdir -- "$mutation_enrollment_owned" || return 1
+    mutation_enrollment_owned=''
+  fi
   [[ -n "$mutation_policy_owned" ]] || return 0
   [[ "$mutation_policy_owned" == /etc/jdc-authority ]] || return 1
   sudo -n flock -n -x "$mutation_policy_owned/policy.lock" true || return 1
@@ -213,15 +220,58 @@ policy_publisher="$(realpath -e native/authority-service/target/debug/examples/m
 sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
   "$policy_publisher" 1 "$policy_image" "$isolated"
 policy_dir=/etc/jdc-authority
+enrollment_dir=/etc/jdc-authority-enrollment
+admin_source="$(realpath -e native/authority-service/target/debug/jdc-authority-service)"
+admin_binary="$base/authority-admin"
+sudo -n install -o root -g root -m 0555 -- "$admin_source" "$admin_binary"
+[[ "$(sha256sum "$admin_source" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$admin_binary" | cut -d ' ' -f1)" ]]
+for directory in "$policy_dir" "$enrollment_dir"; do
+  sudo -n test ! -e "$directory"
+  sudo -n test ! -L "$directory"
+done
+sudo -n install -d -o root -g "$service_gid" -m 0750 -- "$enrollment_dir"
+mutation_enrollment_owned="$enrollment_dir"
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_image/policy.sqlite3" "$enrollment_dir/policy.sqlite3"
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$enrollment_dir/policy.lock"
+sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$enrollment_dir/policy-anchor"
+deny_enrollment() {
+  local output rc
+  if output="$(sudo -n "$@" 2>&1)"; then
+    echo 'E_ENROLLMENT_UNEXPECTED_SUCCESS' >&2; return 1
+  else
+    rc=$?
+  fi
+  [[ "$rc" == 1 && "$output" == E_POLICY_ADMIN_DENIED ]]
+}
+deny_enrollment "$admin_binary" policy-enroll
 sudo -n test ! -e "$policy_dir"
-sudo -n test ! -L "$policy_dir"
-sudo -n install -d -o root -g "$service_gid" -m 0750 -- "$policy_dir"
+sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_image/policy-anchor" "$enrollment_dir/policy-anchor"
+deny_enrollment -u jdc-authority -- "$admin_binary" policy-enroll
+deny_enrollment "$admin_binary" policy-enroll extra
+sudo -n test ! -e "$policy_dir"
+# Even an empty pre-existing target is not an enrollment candidate.
+sudo -n mkdir -m 0700 -- "$policy_dir"
+existing_target="$(sudo -n stat -c '%d:%i' "$policy_dir")"
+deny_enrollment "$admin_binary" policy-enroll
+[[ "$(sudo -n stat -c '%d:%i' "$policy_dir")" == "$existing_target" ]]
+sudo -n rmdir -- "$policy_dir"
+sudo -n install -o root -g root -m 0600 -- /dev/null "$enrollment_dir/unexpected"
+deny_enrollment "$admin_binary" policy-enroll
+sudo -n rm -- "$enrollment_dir/unexpected"
+sudo -n test ! -e "$policy_dir"
+enrollment_identity="$(sudo -n stat -c '%d:%i' "$enrollment_dir")"
+enrollment_lock="$(sudo -n stat -c '%d:%i' "$enrollment_dir/policy.lock")"
+sudo -n "$admin_binary" policy-enroll
 mutation_policy_owned="$policy_dir"
+mutation_enrollment_owned=''
+sudo -n test ! -e "$enrollment_dir"
+[[ "$(sudo -n stat -c '%d:%i' "$policy_dir")" == "$enrollment_identity" ]]
+[[ "$(sudo -n stat -c '%d:%i' "$policy_dir/policy.lock")" == "$enrollment_lock" ]]
+deny_enrollment "$admin_binary" policy-enroll
 for name in policy.sqlite3 policy-anchor; do
-  sudo -n install -o root -g "$service_gid" -m 0640 -- "$policy_image/$name" "$policy_dir/$name"
   [[ "$(sudo -n sha256sum "$policy_image/$name" | cut -d ' ' -f1)" == "$(sudo -n sha256sum "$policy_dir/$name" | cut -d ' ' -f1)" ]]
 done
-sudo -n install -o root -g "$service_gid" -m 0640 -- /dev/null "$policy_dir/policy.lock"
+echo 'T011_LINUX_ATOMIC_POLICY_ENROLLMENT_PASS_NONRELEASE'
 for name in policy.sqlite3 policy-anchor policy.lock; do
   sudo -n -u jdc-authority -- test -r "$policy_dir/$name"
   sudo -n -u jdc-authority -- test ! -w "$policy_dir/$name"
@@ -749,12 +799,7 @@ revoked_image="$base/mutation-revoked-image"
 sudo -n install -d -o root -g root -m 0700 -- "$revoked_image"
 sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY=roymejia2217/RDesktopCommander \
   "$policy_publisher" 8 "$revoked_image" "$isolated"
-# Exercise the actual administrative command, not the fixture's two-phase
-# publication helper. The binary is already built by the hosted workflow.
-admin_source="$(realpath -e native/authority-service/target/debug/jdc-authority-service)"
-admin_binary="$base/authority-admin"
-sudo -n install -o root -g root -m 0555 -- "$admin_source" "$admin_binary"
-[[ "$(sha256sum "$admin_source" | cut -d ' ' -f1)" == "$(sha256sum "$admin_binary" | cut -d ' ' -f1)" ]]
+# Exercise the same administrator executable used for enrollment.
 admin_import="$policy_dir/policy-import.sqlite3"
 initial_admin_policy="$(sudo -n sha256sum "$policy_dir/policy.sqlite3" "$policy_dir/policy-anchor")"
 expect_admin_denied() {

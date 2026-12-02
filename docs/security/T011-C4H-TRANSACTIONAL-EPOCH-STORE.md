@@ -48,9 +48,20 @@ unchanged or stale import is rejected before intent creation. The
 administrator explicitly removes the import after success. Recovery
 commands are `policy-recover-before-rename`,
 `policy-recover-after-policy` and `policy-recover-after-witness`;
-each preserves the original strict state validation. No generic reset,
-initial enrollment or service activation is provided. This command is
-not yet distributed by the installer.
+each preserves the original strict state validation.
+
+For initial enrollment, the administrator prepares the fixed directory
+`/etc/jdc-authority-enrollment` with owner root, the NSS-resolved service
+group, mode 0750, and exactly three root-owned group-readable 0640 files:
+`policy.sqlite3`, its matching 40-byte `policy-anchor`, and an empty
+`policy.lock`. The `policy-enroll` command accepts only epoch 1 and
+holds an exclusive lock through validation, file and directory sync,
+and a no-replace atomic rename to `/etc/jdc-authority`. The original
+lock inode becomes the permanent policy lock. An existing target is
+never replaced; an interrupted or ambiguous outcome requires operator
+inspection. The administrator must not edit staging entries concurrently
+with enrollment. No generic reset or service activation is provided.
+These commands are not yet distributed by the installer.
 
 The witness does not defeat a privileged offline rollback of both
 the database and witness. Production publication and recovery lifecycle,

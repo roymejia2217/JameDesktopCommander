@@ -8,6 +8,7 @@ fn main() -> ExitCode {
             // Exact administrative commands, never delegated by the MCP
             // runtime. Every publisher checks actual kernel root identity.
             let outcome = match (action.to_str(), args.next()) {
+                (Some("policy-enroll"), None) => publisher::enroll_fixed_policy(),
                 (Some("policy-publish"), None) => publisher::publish_fixed_import(),
                 (Some("policy-recover-before-rename"), None) => {
                     publisher::recover_before_policy_rename()

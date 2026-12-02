@@ -1,4 +1,6 @@
 import path from 'path';
+import { createMcpHttpRequestHandler, createPinnedMcpHttpsServer, type ManagedMcpTls } from './security/managed-mcp-http.js';
+export { createMcpHttpRequestHandler, createPinnedMcpHttpsServer };
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
     CallToolRequestSchema,
@@ -1962,6 +1964,16 @@ export function createManagedJdcServerFactory(options: ManagedOperations): () =>
  */
 export function createJdcServer(options: ManagedOperations = {}): Server {
     return createServerWithDispatchers(resolveManagedDispatchers(options));
+}
+
+/**
+ * Managed HTTPS runtime composition. Both the host credentials and enrolled
+ * broker operations are startup dependencies supplied by a protected launcher.
+ * Does not listen automatically, provision keys or authenticate OS provenance.
+ */
+export function createManagedMcpHttpsEndpoint(pki: ManagedMcpTls, operations: ManagedOperations) {
+    const createSession = createManagedJdcServerFactory(operations);
+    return createPinnedMcpHttpsServer(pki, createMcpHttpRequestHandler(createSession));
 }
 
 export const server = createJdcServer();

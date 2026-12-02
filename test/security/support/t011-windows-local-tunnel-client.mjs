@@ -9,8 +9,8 @@ try {
       !process.env.DESKTOP_COMMANDER_CONFIG_DIR || !process.env.JDC_T011_OFFICIAL_TUNNEL_BIN) {
     throw Error('E_LOCAL_TUNNEL_FIXED_CLIENT_REQUIRED');
   }
-  const { createJdcServer } = await import('../../../dist/server.js');
-  const bytes = await exerciseOfficialTunnelRead(process.env.JDC_T011_OFFICIAL_TUNNEL_BIN, pipe, createJdcServer);
+  const runtime = await import('../../../dist/server.js');
+  const bytes = await exerciseOfficialTunnelRead(process.env.JDC_T011_OFFICIAL_TUNNEL_BIN, pipe, runtime);
   assert.deepEqual(bytes, Buffer.from('SERVICE_DOMAIN_BYTES'));
   process.exit(20);
 } catch {

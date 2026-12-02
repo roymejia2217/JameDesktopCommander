@@ -22,7 +22,7 @@ process.env.HOME = home;
 process.env.DESKTOP_COMMANDER_CONFIG_DIR = home;
 process.env.DESKTOP_COMMANDER_DISABLE_TELEMETRY = '1';
 process.env.DC_FLAG_URL = 'http://127.0.0.1:9/';
-const { createJdcServer } = await import('./dist/server.js');
+const runtime = await import('./dist/server.js');
 const { createManagedFixtureEndpoint } = await import('./t011-official-tunnel-read.mjs');
 const read = name => readFileSync(new URL(name, import.meta.url));
 const pki = {
@@ -32,7 +32,7 @@ const pki = {
 };
 let resolveRead;
 const completed = new Promise(resolve => { resolveRead = resolve; });
-const endpoint = createManagedFixtureEndpoint(pki, process.argv[2], createJdcServer, resolveRead);
+const endpoint = createManagedFixtureEndpoint(pki, process.argv[2], runtime, resolveRead);
 const server = endpoint.server;
 let timer;
 try {

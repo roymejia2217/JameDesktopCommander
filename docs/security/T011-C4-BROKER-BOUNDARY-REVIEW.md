@@ -1274,6 +1274,31 @@ fixture's adversary model. The new gate is not yet hosted evidence, Windows
 protected-host equivalence, a general root policy or a production activation.
 The previous local same-principal TLS fixture remains a transport control.
 
+## Managed HTTPS runtime composition
+
+The compiled runtime now owns the pinned mutual-TLS ingress and SDK
+Streamable HTTP connection lifecycle in `src/security/managed-mcp-http.ts`.
+The existing Linux and Windows hosted official-host acceptance uses this
+same transport implementation. The read-only acceptance instrumentation
+continues observing the exact response completion without making protected
+bytes available to runtime telemetry.
+
+`createManagedMcpHttpsEndpoint` composes a single startup-enrolled authority
+with the pinned host certificate and CA. Empty authority composition denies;
+the endpoint does not automatically listen. Only the authenticated IPv4
+loopback peer with the exact enrolled certificate reaches `/mcp`. Request
+metadata cannot install a native operation. Each HTTP request gets a fresh
+SDK transport, but the same mutation dispatcher retains its in-flight and
+uncertain-result gate. A new request cannot repeat an uncertain mutation.
+Recreating or restarting an authority still requires native journal
+recovery; the process-local latch is not a durable authority record.
+
+Certificate possession alone is not OS process authentication. The
+protected launcher must independently establish process and key custody,
+native IPC admission, policy binding and the installed service lifecycle.
+The endpoint is not automatically activated by the current installer or
+normal CLI; the production release gate is unchanged.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

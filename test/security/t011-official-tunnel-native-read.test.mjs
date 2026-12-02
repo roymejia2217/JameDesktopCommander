@@ -11,8 +11,8 @@ import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promise
 import { watch } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { request } from 'node:https';
-import { createJdcServer } from '../../dist/server.js';
-import { makeFixturePki, requestFixtureEndpoint, createPinnedFixtureServer, closePinnedFixtureServer } from './support/t011-pinned-mcp-https.mjs';
+import * as runtime from '../../dist/server.js';
+import { makeFixturePki, requestFixtureEndpoint, closePinnedFixtureServer } from './support/t011-pinned-mcp-https.mjs';
 import * as transportFixture from './support/t011-official-tunnel-read.mjs';
 import * as issuedFixture from './support/t011-issued-sdk-native-read.mjs';
 import { PassThrough } from 'node:stream';
@@ -39,7 +39,7 @@ test('pinned endpoint terminates even with an authenticated active event stream'
   let server, client, deadline;
   try {
     const pki = await makeFixturePki(dir);
-    server = createPinnedFixtureServer(pki, (_req, res) => {
+    server = runtime.createPinnedMcpHttpsServer(pki, (_req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: ready\n\n');
     });
@@ -74,7 +74,7 @@ test('pinned endpoint terminates even with an authenticated active event stream'
 test('pinned MCP HTTPS endpoint rejects missing and wrong certificates before dispatch', { timeout: 20000 }, async () => {
   assert.equal(typeof transportFixture.verifyPinnedMcpChannel, 'function',
     'authenticated channel must be exercised before native read');
-  await transportFixture.verifyPinnedMcpChannel();
+  await transportFixture.verifyPinnedMcpChannel(runtime);
   assert.equal(typeof transportFixture.createManagedFixtureEndpoint, 'function',
     'protected issued client must be able to listen without launching the official host');
 });
@@ -100,7 +100,7 @@ test('official tunnel mTLS transport returns exact managed bytes and rejects una
   try {
     native.listen(socket);
     await once(native, 'listening');
-    assert.deepEqual(await transportFixture.exerciseOfficialTunnelRead(binary, socket, createJdcServer), bytes);
+    assert.deepEqual(await transportFixture.exerciseOfficialTunnelRead(binary, socket, runtime), bytes);
     assert.equal(connections, 1);
   } finally {
     if (native.listening) {
@@ -205,5 +205,67 @@ test('issued Windows SDK publishes readiness only for a live pinned TLS listener
     if (native.listening) await new Promise(resolve => native.close(resolve));
     if (reserve.listening) await new Promise(resolve => reserve.close(resolve));
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('runtime managed HTTPS endpoint pins the host and retains recovery across HTTP requests', { timeout: 30000 }, async () => {
+  const { createManagedMcpHttpsEndpoint } = await import('../../dist/server.js');
+  const dir = await mkdtemp(path.join(tmpdir(), 'jdc-managed-runtime-'));
+  let endpoint;
+  let mutations = 0;
+  let reads = 0;
+  try {
+    const pki = await makeFixturePki(dir);
+    assert.throws(() => createManagedMcpHttpsEndpoint(pki, {}), /E_NATIVE_AUTHORITY_UNAVAILABLE/);
+    endpoint = createManagedMcpHttpsEndpoint(pki, {
+      managedRead: async () => { reads++; return { status: 'read', text: 'MANAGED_RUNTIME_BYTES' }; },
+      managedMutation: async () => { mutations++; return { status: 'recovery-required' }; },
+    });
+    endpoint.listen(0, '127.0.0.1');
+    await once(endpoint, 'listening');
+    const port = endpoint.address().port;
+    const rpc = (method, params, id, pair = pki.host, url = '/mcp') => new Promise((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+      const req = request({
+        hostname: '127.0.0.1', port, path: url, method: 'POST', ca: pki.ca, ...pair,
+        rejectUnauthorized: true, agent: false, timeout: 5000,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+          'Content-Length': Buffer.byteLength(body) },
+      }, res => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { text += chunk; });
+        res.on('error', reject);
+        res.on('end', () => {
+          try { resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }); }
+          catch (error) { reject(error); }
+        });
+      });
+      req.on('error', reject);
+      req.on('timeout', () => req.destroy(Error('E_RUNTIME_RPC_TIMEOUT')));
+      req.end(body);
+    });
+    const write = { name: 'write_file', arguments: { path: '/managed/report.txt', content: 'new' } };
+    await assert.rejects(rpc('tools/call', write, 1, {}));
+    assert.equal((await rpc('tools/call', write, 2, pki.wrong)).status, 403);
+    assert.equal((await rpc('tools/call', write, 3, pki.host, '/other')).status, 404);
+    assert.equal(mutations, 0);
+    for (const id of [4, 5]) {
+      const result = await rpc('tools/call', write, id);
+      assert.equal(result.status, 200);
+      assert.equal(result.body.id, id);
+      assert.equal(result.body.result.isError, true);
+      assert.equal(result.body.result.content[0].text, 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN');
+    }
+    assert.equal(mutations, 1);
+    const read = await rpc('tools/call', { name: 'read_file', arguments: { path: '/managed/report.txt' } }, 6);
+    assert.equal(read.body.result.content[0].text, 'MANAGED_RUNTIME_BYTES');
+    assert.equal(reads, 1);
+    const denied = await rpc('tools/call', { name: 'start_process', arguments: { command: 'must not execute' } }, 7);
+    assert.equal(denied.body.result.isError, true);
+    assert.match(denied.body.result.content[0].text, /E_NATIVE_AUTHORITY_UNAVAILABLE/);
+  } finally {
+    await closePinnedFixtureServer(endpoint);
+    await rm(dir, { recursive: true, force: true });
   }
 });

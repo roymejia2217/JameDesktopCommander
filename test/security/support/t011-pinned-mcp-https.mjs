@@ -2,8 +2,7 @@
 // origin grant: a process with the private key can impersonate the client.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { X509Certificate } from 'node:crypto';
-import { createServer, request } from 'node:https';
+import { request } from 'node:https';
 import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -29,21 +28,6 @@ export async function makeFixturePki(dir) {
   const pair = async name => ({ cert: await read(name + '.pem'), key: await read(name + '.key') });
   return { ca: await read('ca.pem'), server: await pair('server'), host: await pair('host'), wrong: await pair('wrong'),
     caFile: path.join(dir, 'ca.pem'), hostCert: path.join(dir, 'host.pem'), hostKey: path.join(dir, 'host.key') };
-}
-
-export function createPinnedFixtureServer(pki, handler) {
-  const pin = new X509Certificate(pki.host.cert).fingerprint256;
-  return createServer({
-    ...pki.server, ca: pki.ca, requestCert: true, rejectUnauthorized: true,
-    minVersion: 'TLSv1.2', handshakeTimeout: 5000, requestTimeout: 10000,
-  }, (req, res) => {
-    const peer = req.socket.getPeerCertificate();
-    if (!req.socket.authorized || peer.fingerprint256 !== pin) {
-      res.writeHead(403, { Connection: 'close' }).end();
-      return;
-    }
-    handler(req, res);
-  });
 }
 
 export async function closePinnedFixtureServer(server) {

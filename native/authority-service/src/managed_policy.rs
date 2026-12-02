@@ -197,6 +197,7 @@ impl RootSpec {
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Restricted,
+    Revoked,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -218,8 +219,27 @@ impl ManagedPolicy {
         Ok(policy)
     }
 
+    /// Explicit deny-all generation, never the legacy unrestricted config.
+    pub fn revoked() -> Self {
+        Self {
+            version: VERSION,
+            mode: Mode::Revoked,
+            roots: Vec::new(),
+        }
+    }
+
     fn validate(&self) -> Result<(), IdentityDenied> {
-        if self.version != VERSION || self.roots.is_empty() || self.roots.len() > MAX_ROOTS {
+        if self.version != VERSION {
+            return Err(IdentityDenied);
+        }
+        if self.mode == Mode::Revoked {
+            return if self.roots.is_empty() {
+                Ok(())
+            } else {
+                Err(IdentityDenied)
+            };
+        }
+        if self.roots.is_empty() || self.roots.len() > MAX_ROOTS {
             return Err(IdentityDenied);
         }
         let mut refs = HashSet::new();

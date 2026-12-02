@@ -70,3 +70,23 @@ fn rejects_non_directory_native_objects() {
     let held = File::open(file.path()).unwrap();
     assert!(NativeRootIdentity::observe(&held).is_err());
 }
+
+#[test]
+fn explicit_revocation_is_not_an_unrestricted_empty_policy() {
+    let revoked = ManagedPolicy::revoked();
+    assert!(revoked.roots().is_empty());
+    let bytes = revoked.encode().unwrap();
+    assert_eq!(bytes, br#"{"version":2,"mode":"revoked","roots":[]}"#);
+    let observed = ManagedPolicy::decode(&bytes).unwrap();
+    assert!(observed.roots().is_empty());
+    assert!(ManagedPolicy::decode(br#"{"version":2,"mode":"restricted","roots":[]}"#).is_err());
+    assert!(ManagedPolicy::decode(br#"{"version":2,"mode":"unrestricted","roots":[]}"#).is_err());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    assert!(!observed
+        .permits(
+            "0123456789abcdef0123456789abcdef",
+            file.as_file(),
+            Operation::ReadRegular
+        )
+        .unwrap());
+}

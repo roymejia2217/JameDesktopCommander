@@ -128,7 +128,7 @@ func stageManagedPolicy(t *testing.T, repo, privateParent, rootPath string) (str
 	t.Cleanup(func() { cleanupRoot(t, "rmdir", policyDir) })
 	fixture := filepath.Join(repo, "native/authority-service/target/debug/examples/managed_policy_fixture")
 	root(t, "test", "-x", fixture)
-	for _, epoch := range []string{"6", "7"} {
+	for _, epoch := range []string{"6", "7", "8"} {
 		stage := privateParent + "/policy-" + epoch
 		createDir(t, stage)
 		for _, name := range []string{"policy.sqlite3", "policy-anchor"} {
@@ -155,6 +155,10 @@ func stageManagedPolicy(t *testing.T, repo, privateParent, rootPath string) (str
 		root(t, "-u", principal, "--", "test", "!", "-w", policyDir)
 	}
 	root(t, "flock", "-n", "-x", policyDir+"/policy.lock", "true")
+	for _, name := range []string{".policy-publish-inflight", ".policy-next.sqlite3", ".policy-next-anchor"} {
+		path := policyDir + "/" + name
+		t.Cleanup(func() { cleanupRoot(t, "rm", "-f", "--", path) })
+	}
 	return policyDir, privateParent + "/policy-7/policy.sqlite3"
 }
 
@@ -343,6 +347,25 @@ ready:
 	if !errors.As(lockErr, &lockExit) || lockExit.ExitCode() != 73 {
 		t.Fatal("independent publisher acquired exclusive policy lock while broker was live")
 	}
+	publisherSource := filepath.Join(repo, "native/authority-service/target/debug/examples/managed_policy_fixture")
+	publisher := base + "/managed-policy-publisher"
+	installFile(t, publisherSource, publisher, "0555")
+	if strings.Fields(root(t, "sha256sum", publisher))[0] != strings.Fields(root(t, "sha256sum", publisherSource))[0] {
+		t.Fatal("policy publisher image mismatch")
+	}
+	publisherEnv := []string{"env", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
+		"GITHUB_REPOSITORY=roymejia2217/RDesktopCommander", publisher}
+	expectPublicationDenied := func(args ...string) {
+		t.Helper()
+		_, err := command(t, "sudo", args...)
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 ||
+			strings.TrimSpace(string(exit.Stderr)) != "E_MANAGED_POLICY_PUBLICATION_DENIED" {
+			t.Fatal("expected exact administrative publication denial")
+		}
+	}
+	expectPublicationDenied(append([]string{"-n", "--"}, append(publisherEnv, "begin")...)...)
+	root(t, "test", "!", "-e", policyDir+"/.policy-publish-inflight")
 	sdk := startFixtureProcess(t, "env", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted", peer,
 		"issue-sdk", issuer, socket, base+"/sdk-node", base+"/t011-hosted-managed-tunnel-read.mjs")
 	var port string
@@ -502,5 +525,33 @@ ready:
 	broker.wait(t)
 	root(t, "flock", "-n", "-x", policyDir+"/policy.lock", "true")
 	fmt.Println("T011_LINUX_MANAGED_POLICY_LEASE_RELEASED_NONRELEASE")
+	// The actual administrator publishes an explicit deny-all generation.
+	// The old generation cannot be reused during the durable intent or
+	// after publication, even after restarting the broker.
+	expectPublicationDenied(append([]string{"-n", "-u", "jdc-authority", "--"}, append(publisherEnv, "begin")...)...)
+	root(t, append(publisherEnv, "begin")...)
+	root(t, "test", "-f", policyDir+"/.policy-publish-inflight")
+	deniedSocket := base + "/peer-socket/revoked.sock"
+	deniedIssuer := base + "/peer-socket/revoked-issuer.sock"
+	denyArgs := append(append([]string(nil), brokerArgs[:len(brokerArgs)-2]...), deniedSocket, deniedIssuer)
+	assertBrokerDenied := func() {
+		t.Helper()
+		_, err := command(t, "sudo", append([]string{"-n", "--"}, denyArgs...)...)
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 ||
+			strings.TrimSpace(string(exit.Stderr)) != "E_PEER_PROOF_POLICY" {
+			t.Fatal("broker admitted an unavailable or revoked policy")
+		}
+		for _, path := range []string{deniedSocket, deniedIssuer} {
+			root(t, "test", "!", "-e", path)
+			root(t, "test", "!", "-L", path)
+		}
+	}
+	assertBrokerDenied()
+	root(t, append(publisherEnv, "commit", privateParent+"/policy-8/policy.sqlite3")...)
+	root(t, "test", "!", "-e", policyDir+"/.policy-publish-inflight")
+	root(t, append([]string{"-u", "jdc-authority", "--"}, append(publisherEnv, "snapshot-revoked")...)...)
+	assertBrokerDenied()
+	fmt.Println("T011_LINUX_ADMIN_PUBLICATION_REVOKES_RESTARTED_BROKER_NONRELEASE")
 	fmt.Println("T011_LINUX_SYSTEMD_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONRELEASE")
 }

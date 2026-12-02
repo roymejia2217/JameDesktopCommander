@@ -36,9 +36,12 @@ fn generate(epoch: u64, directory: &Path, root: &Path) -> Result<(), Box<dyn std
         vec![Operation::ReadRegular],
     )
     .map_err(|_| "invalid root policy")?;
-    let bytes = ManagedPolicy::new(vec![spec])
-        .and_then(|p| p.encode())
-        .map_err(|_| "invalid policy")?;
+    let policy = if epoch == 8 {
+        ManagedPolicy::revoked()
+    } else {
+        ManagedPolicy::new(vec![spec]).map_err(|_| "invalid policy")?
+    };
+    let bytes = policy.encode().map_err(|_| "invalid policy")?;
     let db = directory.join("policy.sqlite3");
     OpenOptions::new().create_new(true).write(true).open(&db)?;
     let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -77,12 +80,23 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let Some(result) = publication_action(&args) {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("E_MANAGED_POLICY_PUBLICATION_DENIED");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.len() != 3 {
         return ExitCode::FAILURE;
     }
     let epoch = match args[0].to_str() {
         Some("6") => 6,
         Some("7") => 7,
+        Some("8") => 8,
         _ => return ExitCode::FAILURE,
     };
     match generate(epoch, Path::new(&args[1]), Path::new(&args[2])) {
@@ -91,5 +105,37 @@ fn main() -> ExitCode {
             eprintln!("E_MANAGED_POLICY_FIXTURE");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publication_action(
+    args: &[std::ffi::OsString],
+) -> Option<Result<(), jdc_authority_service::IdentityDenied>> {
+    use jdc_authority_service::{
+        linux_epoch_anchor::acquire_admin_policy, linux_policy_publisher as publisher,
+        IdentityDenied,
+    };
+    use std::io::Read;
+    match args {
+        [action] if action == "begin" => Some(publisher::begin_fixed_publication()),
+        [action, image] if action == "commit" => Some((|| {
+            let file = std::fs::File::open(image).map_err(|_| IdentityDenied)?;
+            let mut raw = Vec::new();
+            file.take(4 * 1024 * 1024 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|_| IdentityDenied)?;
+            publisher::commit_fixed_publication(&raw)
+        })()),
+        [action] if action == "snapshot-revoked" => Some((|| {
+            let lease = acquire_admin_policy()?;
+            if lease.snapshot().epoch() != 8
+                || lease.snapshot().bytes() != ManagedPolicy::revoked().encode()?
+            {
+                return Err(IdentityDenied);
+            }
+            Ok(())
+        })()),
+        _ => None,
     }
 }

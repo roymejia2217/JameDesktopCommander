@@ -113,7 +113,15 @@ cleanup() {
 trap cleanup EXIT
 # The real kernel must supply a separate mount device. Never fake an
 # isolated root by putting two directories on the same filesystem.
-sudo -n mount -t tmpfs -o "size=8m,mode=0700,nosuid,nodev,uid=$service_uid,gid=$service_gid" tmpfs "$isolated"
+# Reserve space for the exact debug probe plus the original 8 MiB data
+# budget. Linking the SQLite policy engine increases the probe's size.
+# Bound the fixture allocation and preserve all mount/identity controls.
+probe_source="$(realpath -e native/authority-service/target/debug/examples/linux_openat2_mount_probe)"
+probe_bytes="$(stat -c %s -- "$probe_source")"
+[[ -f "$probe_source" && -x "$probe_source" && "$probe_bytes" =~ ^[0-9]+$ &&
+   "$probe_bytes" -gt 0 && "$probe_bytes" -le 67108864 ]] || exit 1
+volume_bytes=$(( ((probe_bytes + 4095) / 4096) * 4096 + 8 * 1024 * 1024 ))
+sudo -n mount -t tmpfs -o "size=$volume_bytes,mode=0700,nosuid,nodev,uid=$service_uid,gid=$service_gid" tmpfs "$isolated"
 sudo -n mount --make-private "$isolated"
 mountpoint -q "$isolated"
 [[ "$(stat -c %d "$isolated")" != "$(stat -c %d "$attacker")" ]] || {
@@ -518,6 +526,7 @@ for marker in T011_LINUX_SYSTEMD_OFFICIAL_HOST_TO_ISSUED_NATIVE_READ_PASS_NONREL
               T011_LINUX_MANAGED_POLICY_ROLLBACK_DENIED_NONRELEASE \
               T011_LINUX_MANAGED_POLICY_ROOT_BOUND_NONRELEASE \
               T011_LINUX_MANAGED_POLICY_LEASE_RELEASED_NONRELEASE \
+              T011_LINUX_ADMIN_PUBLICATION_REVOKES_RESTARTED_BROKER_NONRELEASE \
               T011_LINUX_MANAGED_TUNNEL_EXACT_BYTES_NONRELEASE \
               T011_LINUX_ROOT_ISSUED_PEER_BOUND_READ_PASS_NONRELEASE \
               T011_LINUX_SAME_UID_FOREIGN_CLIENT_DENIED \

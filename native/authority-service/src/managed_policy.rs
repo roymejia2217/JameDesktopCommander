@@ -122,7 +122,29 @@ fn valid_root_ref(s: &str) -> bool {
 
 // Policy paths are administrator-supplied data only. Identity is verified
 // separately on the retained handle; lexical acceptance is not confinement.
+#[cfg(windows)]
+pub(crate) fn valid_windows_volume_root(s: &str) -> bool {
+    let Some(id) = s
+        .strip_prefix(r"\\?\Volume{")
+        .and_then(|x| x.strip_suffix("}\\"))
+    else {
+        return false;
+    };
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
 fn valid_path(s: &str) -> bool {
+    #[cfg(windows)]
+    if valid_windows_volume_root(s) {
+        return true;
+    }
     if s.is_empty() || s.len() > 4096 || s.contains('\0') || !Path::new(s).is_absolute() {
         return false;
     }
@@ -298,5 +320,25 @@ impl ManagedPolicy {
         };
         Ok(root.operations.contains(&operation)
             && root.object_identity == NativeRootIdentity::observe(held)?)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_volume_policy_tests {
+    use super::*;
+    #[test]
+    fn canonical_volume_root_is_allowed_without_general_device_namespace() {
+        assert!(valid_path(
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\"
+        ));
+        for rejected in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\child",
+            r"\\?\Volume{not-a-guid}\",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\",
+            r"\\.\C:\",
+            r"C:\",
+        ] {
+            assert!(!valid_path(rejected), "{rejected}");
+        }
     }
 }

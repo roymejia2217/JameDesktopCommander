@@ -620,7 +620,8 @@ exit
         }
         $processStateUncertain = $false
         if ($scmResult -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_SDK_MUTATIONS_PASS_NONRELEASE' -or
-            $scmResult -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_SDK_CANCEL_REPLAY_PASS_NONRELEASE') {
+            $scmResult -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_SDK_CANCEL_REPLAY_PASS_NONRELEASE' -or
+            $scmResult -cnotcontains 'T011_WINDOWS_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE') {
             throw 'E_STORAGE_SCM_ADMITTED_VERDICT_MISSING'
         }
         Assert-IssuerBackingAcl $imageDir $true

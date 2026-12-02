@@ -344,10 +344,16 @@ fn exit_during_stage_arm(
     let digest = request_digest(d.domain, d.epoch, sequence, &op).unwrap();
     let mut state = d.state.lock().unwrap();
     d.native.require_clear_stage().unwrap();
-    state
-        .journal
-        .begin_recoverable(d.epoch, sequence, digest)
-        .unwrap();
+    match &d.binding {
+        Some(policy) => {
+            assert!(policy.permits(d.native.retained_root(), mutation_grant(&op)));
+            state
+                .journal
+                .begin_bound_recoverable(d.epoch, policy.digest, sequence, digest)
+        }
+        None => state.journal.begin_recoverable(d.epoch, sequence, digest),
+    }
+    .unwrap();
     let mut arm = |witness: &RecoveryWitness| {
         if cfg!(target_os = "linux") {
             assert!(!objects.join(".jdc-stage").exists());
@@ -1417,6 +1423,9 @@ fn hosted_root_issued_sdk_to_journaled_native_mutations() {
     let db = root.join(".jdc-state/policy.sqlite3");
     let before = Journal::open_existing(&db, ID).unwrap().snapshot().unwrap();
     assert_eq!(before.sequence, 5);
+    assert!(before.policy_bound);
+    assert_eq!(before.epoch, domain.epoch);
+    assert!(domain.matches_generation(&before));
     let listener = UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o777)).unwrap();
     let issuer_listener = UnixListener::bind(&issuer).unwrap();
@@ -2463,4 +2472,159 @@ fn local_windows_real_jdc_sdk_to_journaled_native_mutations() {
     assert_eq!(f.bytes("final.txt"), b"REWRITE-LOST");
     assert_eq!(f.state().sequence, 5);
     println!("T011_WINDOWS_LOCAL_SDK_NATIVE_JOURNAL_EXACT_BYTES_PASS_NONRELEASE");
+}
+
+#[test]
+fn policy_bound_native_mutations_enforce_root_operation_and_durable_epoch() {
+    use crate::managed_policy::{ManagedPolicy, NativeRootIdentity, Operation as Grant, RootSpec};
+    use jdc_authority_store::policy_bytes::PolicyBytesStore;
+    const REF: &str = "0123456789abcdef0123456789abcdef";
+    let f = Fixture::new();
+    let root = f.0.join("objects");
+    let db = f.0.join("policy.sqlite3");
+    let held = open_policy_fixture_root(&root).unwrap();
+    let policy = ManagedPolicy::new(vec![RootSpec::new(
+        REF.to_owned(),
+        root.to_str().unwrap().to_owned(),
+        NativeRootIdentity::observe(&held).unwrap(),
+        vec![Grant::Create, Grant::Append],
+    )
+    .unwrap()])
+    .unwrap();
+    let verified = |epoch: u64, manifest: &ManagedPolicy| {
+        let p = tempfile::tempdir().unwrap();
+        let image = p.path().join("policy.sqlite3");
+        let c = rusqlite::Connection::open(&image).unwrap();
+        c.execute_batch("PRAGMA application_id=0x4A444332; PRAGMA user_version=2;
+            CREATE TABLE protected_policy (slot INTEGER PRIMARY KEY CHECK(slot=1), epoch BLOB NOT NULL CHECK(length(epoch)=8), digest BLOB NOT NULL CHECK(length(digest)=32), policy_bytes BLOB NOT NULL CHECK(typeof(policy_bytes)='blob' AND length(policy_bytes)<=65536));
+            INSERT INTO protected_policy VALUES(1,zeroblob(8),zeroblob(32),x'');").unwrap();
+        drop(c);
+        let mut store = PolicyBytesStore::open_existing(&image).unwrap();
+        store
+            .commit_after(0, epoch, &manifest.encode().unwrap())
+            .unwrap();
+        store.read_verified().unwrap()
+    };
+    let generation = verified(7, &policy);
+    let open = |snapshot: &jdc_authority_store::policy_bytes::VerifiedPolicy| {
+        JournaledDomain::open_policy_fixture(
+            &root,
+            &db,
+            ID,
+            BoundMutationPolicy::from_snapshot(snapshot, REF).unwrap(),
+        )
+        .and_then(JournaledDomain::into_ready)
+    };
+    let foreign = Fixture::new();
+    assert!(JournaledDomain::open_policy_fixture(
+        &foreign.0.join("objects"),
+        &foreign.0.join("policy.sqlite3"),
+        ID,
+        BoundMutationPolicy::from_snapshot(&generation, REF).unwrap()
+    )
+    .is_err());
+    assert!(!foreign.state().policy_bound);
+    let domain = open(&generation).unwrap();
+    let call = |epoch, sequence, op| {
+        domain.execute(epoch, sequence, op, &AtomicBool::new(false), || {}, || {})
+    };
+    assert_eq!(
+        call(
+            6,
+            1,
+            Operation::Create {
+                name: "allowed",
+                bytes: b"OLD"
+            }
+        ),
+        Err(MutationError::Denied)
+    );
+    assert_eq!(
+        call(
+            7,
+            1,
+            Operation::Rewrite {
+                name: "allowed",
+                bytes: b"DENIED"
+            }
+        ),
+        Err(MutationError::Denied)
+    );
+    assert_eq!(f.state().sequence, 0);
+    call(
+        7,
+        1,
+        Operation::Create {
+            name: "allowed",
+            bytes: b"ONE",
+        },
+    )
+    .unwrap();
+    call(
+        7,
+        2,
+        Operation::Append {
+            name: "allowed",
+            bytes: b"-TWO",
+        },
+    )
+    .unwrap();
+    assert_eq!(f.bytes("allowed"), b"ONE-TWO");
+    drop(domain);
+    assert!(JournaledDomain::open_fixture(&root, &db, ID).is_err());
+    let state = f.state();
+    assert!(state.policy_bound);
+    assert_eq!(
+        (state.epoch, state.digest, state.sequence),
+        (7, *generation.digest(), 2)
+    );
+    assert!(open(&verified(6, &policy)).is_err());
+    let revoked = verified(8, &ManagedPolicy::revoked());
+    assert!(BoundMutationPolicy::from_snapshot(&revoked, REF).is_err());
+    let domain = open(&generation).unwrap();
+    assert_eq!(
+        domain.execute(
+            7,
+            2,
+            Operation::Append {
+                name: "allowed",
+                bytes: b"-REPLAY"
+            },
+            &AtomicBool::new(false),
+            || {},
+            || {}
+        ),
+        Err(MutationError::Denied)
+    );
+    assert_eq!(f.bytes("allowed"), b"ONE-TWO");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the hosted admitted mount and independently published revoked policy"]
+fn hosted_revoked_policy_denies_mutation_admission() {
+    let root = PathBuf::from(std::env::var_os("JDC_T011_ADMITTED_MOUNT").unwrap());
+    let lease = crate::linux_epoch_anchor::acquire_admin_policy().unwrap();
+    assert_eq!(lease.snapshot().epoch(), 8);
+    assert_eq!(
+        lease.snapshot().bytes(),
+        ManagedPolicy::revoked().encode().unwrap()
+    );
+    drop(lease);
+    let journal = Journal::open_existing(&root.join(".jdc-state/policy.sqlite3"), ID).unwrap();
+    let before = journal.snapshot().unwrap();
+    assert!(before.policy_bound);
+    assert_eq!(before.epoch, 1);
+    assert_eq!(before.phase, Phase::Committed);
+    assert!(matches!(
+        JournaledDomain::open_verified_linux(&root, ID),
+        Err(MutationError::Denied)
+    ));
+    assert_eq!(journal.snapshot().unwrap(), before);
+    assert_eq!(
+        fs::read(root.join("recovery-proof.bin")).unwrap(),
+        b"RECOVERED-NEXT"
+    );
+    assert!(!root.join(".jdc-stage").exists());
+    println!("T011_LINUX_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE");
 }

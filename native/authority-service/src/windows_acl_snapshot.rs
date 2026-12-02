@@ -43,7 +43,7 @@ fn parse_aces(bytes: &[u8], count: usize) -> Result<Vec<Vec<u8>>, IdentityDenied
 /// `descriptor` is a live LocalFree-owned descriptor from a successful
 /// Windows API call; `acl` is its DACL pointer. Both remain live and
 /// immutable throughout this call. No caller-controlled pointers are valid.
-pub(super) unsafe fn copy_aces(
+pub unsafe fn copy_aces(
     descriptor: *mut c_void,
     acl: *mut ACL,
 ) -> Result<Vec<Vec<u8>>, IdentityDenied> {
@@ -106,6 +106,65 @@ pub(super) unsafe fn copy_aces(
         unsafe { std::slice::from_raw_parts(acl_start, used) },
         info.AceCount as usize,
     )
+}
+
+/// Inspect an already-open file object; reject any non-administrative
+/// owner, inherited DACL or malformed OS-returned ACL. No pathname lookup.
+pub(crate) fn trusted_file_aces(file: &std::fs::File) -> Result<Vec<Vec<u8>>, IdentityDenied> {
+    use std::{os::windows::io::AsRawHandle, ptr};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            EqualSid, GetSecurityDescriptorControl, IsValidSid, DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        },
+    };
+    struct Local(*mut c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocation returned by GetSecurityInfo.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+    let mut owner = ptr::null_mut();
+    let mut acl = ptr::null_mut();
+    let mut raw = ptr::null_mut();
+    // SAFETY: the retained File owns the handle and all output slots are live.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut acl,
+            ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let descriptor = Local(raw);
+    if status != 0 || raw.is_null() || owner.is_null() || acl.is_null() {
+        return Err(IdentityDenied);
+    }
+    let mut system = [0x00000101u32, 0x05000000, 18];
+    let mut admins = [0x00000201u32, 0x05000000, 32, 544];
+    let (mut control, mut revision) = (0u16, 0u32);
+    // SAFETY: the returned descriptor remains live; the well-known SID
+    // buffers contain complete aligned Windows SID structures.
+    if unsafe {
+        IsValidSid(owner) == 0
+            || (EqualSid(owner, system.as_mut_ptr().cast()) == 0
+                && EqualSid(owner, admins.as_mut_ptr().cast()) == 0)
+            || GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
+    } || control & SE_DACL_PROTECTED == 0
+    {
+        return Err(IdentityDenied);
+    }
+    // SAFETY: owner retains descriptor and its DACL for the entire copy.
+    unsafe { copy_aces(descriptor.0, acl) }
 }
 
 #[cfg(test)]

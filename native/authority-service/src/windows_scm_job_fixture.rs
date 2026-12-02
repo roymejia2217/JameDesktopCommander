@@ -4,6 +4,7 @@ use super::{
     denied_process_rights, denied_thread_control_rights, open_observer_pin,
     open_observer_thread_pin, verify_terminal_issuer, Handoff, JobProofMode, ProofPhase, Stamp,
 };
+use jdc_authority_service::windows_acl_snapshot as acl_snapshot;
 use jdc_authority_service::{
     windows_issued_client::IssuedClient,
     windows_token::{
@@ -49,14 +50,11 @@ use windows_sys::Win32::{
         },
     },
 };
-#[path = "windows_acl_snapshot.rs"]
-mod acl_snapshot;
 #[path = "windows_bounded_pipe_io.rs"]
 mod bounded_io;
 #[path = "windows_scm_handoff_pipe.rs"]
 mod handoff_pipe;
-#[path = "windows_scm_policy_source.rs"]
-mod policy_source;
+use jdc_authority_service::windows_scm_policy_source as policy_source;
 #[path = "windows_scm_sdk_read.rs"]
 mod sdk_read;
 #[cfg(feature = "scm-storage-proof")]
@@ -66,6 +64,11 @@ mod storage_pipe;
 pub(super) fn publish_managed_revocation(recover: bool) -> Result<(), IdentityDenied> {
     let sentinel = sdk_read::sentinel_path()?;
     policy_source::publish_revocation(sentinel.parent().ok_or(IdentityDenied)?, recover)
+}
+
+#[cfg(feature = "scm-storage-proof")]
+pub(super) fn check_storage_policy_revoked() -> Result<(), IdentityDenied> {
+    storage_pipe::verify_revoked()
 }
 
 pub(super) fn check_managed_policy() -> Result<(), IdentityDenied> {

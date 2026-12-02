@@ -44,6 +44,25 @@ root re-enrollment when native identities change, and operation-time
 revocation across all filesystem handlers remain release requirements. No issue closure or release approval follows from this
 increment alone.
 
+## Policy-bound mutation journal (nonrelease)
+
+The mutation journal uses schema v4 with an explicit persistent policy-bound
+flag. It rejects v2/v3 images rather than migrating or accepting old
+unbound operation history. Once bound, legacy begin/advance entrypoints
+cannot bypass the exact epoch and digest check in the same SQLite
+transaction that records intent. The shared native engine verifies the
+operation permission against its retained root before recording intent;
+same-generation recovery remains possible without resetting replay
+history. The Linux admitted mount and the Windows SCM admitted NTFS volume
+acquire and retain the administrator policy lease through native
+operation and recovery. Existing hosted SDK mutation scenarios require
+the bound engine, and the administrator publishes an explicit revocation
+before checking restart denial. Windows uses the exact volume GUID
+root grammar and retained native identity, not a general device path.
+The dedicated non-SCM Windows storage fixture remains unbound for
+component testing and cannot open a bound journal. These changes do not
+enable production startup or migrate a deployed database.
+
 The remainder of this document records the original v1 isolated-store
 baseline.
 

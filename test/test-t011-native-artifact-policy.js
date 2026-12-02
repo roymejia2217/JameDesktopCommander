@@ -101,6 +101,10 @@ rejectChange('rejects isolated SCM acceptance with a forced successful exit', (_
   const step = doc.jobs['scm-storage-nonrelease'].steps.find(s => s.id === 'windows_scm_admitted_storage');
   step.run = 'exit 0\n' + step.run;
 });
+rejectChange('rejects omission of the mandatory mutation revocation verdict', (_job, doc) => {
+  const step = doc.jobs['scm-storage-nonrelease'].steps.find(s => s.id === 'windows_scm_admitted_storage');
+  step.run = step.run.replace(" -or\n    $result -cnotcontains 'T011_WINDOWS_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE'", '');
+});
 rejectChange('rejects isolated research build with a forced successful exit', (_job, doc) => {
   const step = doc.jobs['scm-storage-nonrelease'].steps.find(s => s.id === 'scm_storage_native');
   step.run = 'exit 0\n' + step.run;

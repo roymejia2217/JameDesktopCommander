@@ -78,7 +78,11 @@ mod windows_mutation_pipe;
 mod windows_sdk_job;
 
 #[cfg(windows)]
+pub mod windows_acl_snapshot;
+#[cfg(windows)]
 pub mod windows_scm_official_host;
+#[cfg(windows)]
+pub mod windows_scm_policy_source;
 
 #[cfg(windows)]
 pub mod windows_token;

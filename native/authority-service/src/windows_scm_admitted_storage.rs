@@ -1,7 +1,8 @@
 //! CI-only admitted NTFS adapter. No shipping entrypoint, generic grant,
 //! caller-selected mutation path, or policy administration interface.
 use super::{
-    serve_fresh_sdk_mutations, AtomicBool, JournaledDomain, Operation, Phase, ReadyDomain,
+    serve_fresh_sdk_mutations, AtomicBool, BoundMutationPolicy, JournaledDomain, Operation, Phase,
+    ReadyDomain,
 };
 use crate::{
     windows_managed_volume::{sid_bytes, valid_drive, valid_guid_root, VerifiedVolume},
@@ -50,13 +51,14 @@ impl Admission {
             owner: (*owner).into(),
         })
     }
-    fn open(&self) -> Result<ReadyDomain, IdentityDenied> {
-        JournaledDomain::open_verified_windows(
+    fn open(&self, binding: BoundMutationPolicy) -> Result<ReadyDomain, IdentityDenied> {
+        JournaledDomain::open_verified_windows_inner(
             &self.drive,
             &self.guid,
             &self.service,
             &self.owner,
             DOMAIN,
+            Some(binding),
         )
         .and_then(JournaledDomain::into_ready)
         .map_err(|_| IdentityDenied)
@@ -64,8 +66,12 @@ impl Admission {
     fn root(&self) -> &Path {
         Path::new(&self.guid)
     }
-    fn provision(&self) -> Result<(), IdentityDenied> {
+    fn provision(&self, binding: &BoundMutationPolicy) -> Result<(), IdentityDenied> {
         let volume = VerifiedVolume::open(&self.drive, &self.guid, &self.service, &self.owner)
+            .map_err(|_| IdentityDenied)?;
+        let held = volume.root_handle().map_err(|_| IdentityDenied)?;
+        binding
+            .validate_volume(self.root(), &held)
             .map_err(|_| IdentityDenied)?;
         let state = self.root().join(".jdc-state");
         std::fs::create_dir(&state).map_err(|_| IdentityDenied)?;
@@ -95,12 +101,18 @@ impl ScmAdmittedStorage {
         verify_scm_fixture_identity(ScmFixtureRole::Authority).map_err(|_| IdentityDenied)?;
         let bytes = read_opened_regular(manifest).map_err(|_| IdentityDenied)?;
         let spec = Admission::parse(&bytes)?;
+        let lease = crate::windows_scm_policy_source::ManagedPolicyLease::acquire_storage()?;
+        let binding =
+            BoundMutationPolicy::from_windows_lease(lease, "0123456789abcdef0123456789abcdef")
+                .map_err(|_| IdentityDenied)?;
         if !cancellation {
-            spec.provision()?;
+            spec.provision(&binding)?;
         }
-        let domain = spec.open()?;
+        let domain = spec.open(binding)?;
         let state = domain.snapshot()?;
         if state.epoch != 1
+            || !state.policy_bound
+            || !domain.matches_generation(&state)
             || if cancellation {
                 state.sequence != 5
                     || state.phase != Phase::Committed
@@ -118,6 +130,51 @@ impl ScmAdmittedStorage {
             cancellation,
         })
     }
+    /// CI-only terminal restart check using the same policy admission path.
+    /// The revoked snapshot must be independently witnessed and the actual
+    /// volume and completed journal must still be intact.
+    pub fn verify_revoked(manifest: File) -> Result<(), IdentityDenied> {
+        verify_scm_fixture_identity(ScmFixtureRole::Authority).map_err(|_| IdentityDenied)?;
+        let spec = Admission::parse(&read_opened_regular(manifest).map_err(|_| IdentityDenied)?)?;
+        let lease = crate::windows_scm_policy_source::ManagedPolicyLease::acquire_storage()?;
+        let snapshot = lease.snapshot();
+        if snapshot.epoch() != 8
+            || snapshot.bytes() != crate::managed_policy::ManagedPolicy::revoked().encode()?
+        {
+            return Err(IdentityDenied);
+        }
+        let volume = VerifiedVolume::open(&spec.drive, &spec.guid, &spec.service, &spec.owner)
+            .map_err(|_| IdentityDenied)?;
+        let journal_path = volume.journal_path().map_err(|_| IdentityDenied)?;
+        let journal =
+            super::Journal::open_existing(&journal_path, DOMAIN).map_err(|_| IdentityDenied)?;
+        let before = journal.snapshot().map_err(|_| IdentityDenied)?;
+        if !before.policy_bound
+            || before.epoch != 1
+            || before.sequence != 6
+            || before.phase != Phase::Rejected
+            || BoundMutationPolicy::from_snapshot(snapshot, "0123456789abcdef0123456789abcdef")
+                .is_ok()
+            || journal.snapshot().map_err(|_| IdentityDenied)? != before
+            || std::fs::read(spec.root().join("final.txt")).map_err(|_| IdentityDenied)?
+                != b"REWRITE-LOST"
+            || spec
+                .root()
+                .join(".jdc-stage")
+                .try_exists()
+                .map_err(|_| IdentityDenied)?
+            || spec
+                .root()
+                .join("cancelled.txt")
+                .try_exists()
+                .map_err(|_| IdentityDenied)?
+        {
+            return Err(IdentityDenied);
+        }
+        volume.revalidate().map_err(|_| IdentityDenied)?;
+        Ok(())
+    }
+
     /// Actual issuer must not be able to open the admitted journal or
     /// directory for mutation. A missing file or sharing violation is not
     /// accepted as access denial. The manifest is read-only provisioning data.
@@ -194,7 +251,11 @@ impl ScmAdmittedStorage {
             return Err(IdentityDenied);
         }
         drop(domain);
-        let reopened = spec.open()?;
+        let lease = crate::windows_scm_policy_source::ManagedPolicyLease::acquire_storage()?;
+        let binding =
+            BoundMutationPolicy::from_windows_lease(lease, "0123456789abcdef0123456789abcdef")
+                .map_err(|_| IdentityDenied)?;
+        let reopened = spec.open(binding)?;
         let replay = reopened.execute(
             1,
             terminal.sequence,

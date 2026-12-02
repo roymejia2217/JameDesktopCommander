@@ -60,7 +60,7 @@ function validateIsolatedStorageJob(job) {
     checkExit,
     cargo + 'test' + feature + ' --lib' + binary,
     checkExit,
-    cargo + 'build' + feature + binary,
+    cargo + 'build' + feature + binary + ' --example managed_policy_fixture',
     checkExit,
     '',
   ].join('\n');
@@ -72,7 +72,8 @@ function validateIsolatedStorageJob(job) {
     'if ($code -ne 0) { exit $code }',
     "if ($result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_SDK_MUTATIONS_PASS_NONRELEASE' -or",
     "    $result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_SDK_CANCEL_REPLAY_PASS_NONRELEASE' -or",
-    "    $result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_OUTSIDE_INTEGRITY_PASS_NONRELEASE') {",
+    "    $result -cnotcontains 'T011_WINDOWS_SCM_ADMITTED_OUTSIDE_INTEGRITY_PASS_NONRELEASE' -or",
+    "    $result -cnotcontains 'T011_WINDOWS_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE') {",
     "  throw 'E_STORAGE_SCM_ADMITTED_VERDICT_MISSING'",
     '}',
     '',

@@ -171,6 +171,11 @@ pub fn publish_managed_revocation(recover: bool) -> Result<(), IdentityDenied> {
     job_fixture::publish_managed_revocation(recover)
 }
 
+#[cfg(feature = "scm-storage-proof")]
+pub fn check_storage_policy_revoked() -> Result<(), IdentityDenied> {
+    job_fixture::check_storage_policy_revoked()
+}
+
 pub fn check_managed_policy() -> Result<(), IdentityDenied> {
     job_fixture::check_managed_policy()
 }

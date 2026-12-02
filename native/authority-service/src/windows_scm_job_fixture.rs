@@ -63,6 +63,11 @@ mod sdk_read;
 #[path = "windows_scm_storage_pipe.rs"]
 mod storage_pipe;
 
+pub(super) fn publish_managed_revocation(recover: bool) -> Result<(), IdentityDenied> {
+    let sentinel = sdk_read::sentinel_path()?;
+    policy_source::publish_revocation(sentinel.parent().ok_or(IdentityDenied)?, recover)
+}
+
 pub(super) fn check_managed_policy() -> Result<(), IdentityDenied> {
     let sentinel = sdk_read::sentinel_path()?;
     let lease =

@@ -97,6 +97,21 @@ mod proof {
     define_windows_service!(ffi_service_main, service_main);
 
     pub fn run() -> ExitCode {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.len() == 1
+            && (args[0] == "--publish-managed-revocation"
+                || args[0] == "--recover-managed-revocation")
+        {
+            return match super::observation::publish_managed_revocation(
+                args[0] == "--recover-managed-revocation",
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    eprintln!("E_SCM_POLICY_PUBLICATION_DENIED");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let Some(mode) = Mode::from_args() else {
             return ExitCode::FAILURE;
         };

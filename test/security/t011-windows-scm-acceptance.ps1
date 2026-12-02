@@ -542,7 +542,8 @@ try {
         $policyWitness = Join-Path $stage 'policy-witness'
         $policyOld = Join-Path $stage 'policy-old'
         $policyCurrent = Join-Path $stage 'policy-current'
-        foreach ($directory in @($policySource, $policyWitness, $policyOld, $policyCurrent)) {
+        $policyRevoked = Join-Path $stage 'policy-revoked'
+        foreach ($directory in @($policySource, $policyWitness, $policyOld, $policyCurrent, $policyRevoked)) {
             New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
             Set-RestrictedAcl $directory $true $virtualSid
         }
@@ -550,13 +551,18 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'E_SCM_POLICY_OLD_FIXTURE' }
         & $policyFixture 7 $policyCurrent $authorityRead
         if ($LASTEXITCODE -ne 0) { throw 'E_SCM_POLICY_CURRENT_FIXTURE' }
+        & $policyFixture 8 $policyRevoked $authorityRead
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_POLICY_REVOKED_FIXTURE' }
+        $revokedImage = Join-Path $policyRevoked 'policy.sqlite3'
+        $policyTransition = Join-Path $policySource 'policy-transition'
+        [IO.File]::WriteAllBytes($policyTransition, [byte[]]@())
         $policyDb = Join-Path $policySource 'policy.sqlite3'
         $policyAnchor = Join-Path $policyWitness 'policy-anchor'
         Copy-Item -LiteralPath (Join-Path $policyOld 'policy.sqlite3') -Destination $policyDb
         Copy-Item -LiteralPath (Join-Path $policyCurrent 'policy-anchor') -Destination $policyAnchor
-        foreach ($file in @($policyDb, $policyAnchor)) { Set-RestrictedAcl $file $false $virtualSid }
+        foreach ($file in @($policyDb, $policyAnchor, $policyTransition, $revokedImage)) { Set-RestrictedAcl $file $false $virtualSid }
         $adminOwner = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-        foreach ($entry in @($stage, $authorityRead, $sentinel, $policySource, $policyWitness, $policyDb, $policyAnchor)) {
+        foreach ($entry in @($stage, $authorityRead, $sentinel, $policySource, $policyWitness, $policyDb, $policyAnchor, $policyTransition, $policyRevoked, $revokedImage)) {
             $policyAcl = Get-Acl -LiteralPath $entry
             $policyAcl.SetOwner($adminOwner)
             Set-Acl -LiteralPath $entry -AclObject $policyAcl
@@ -624,7 +630,7 @@ try {
     if ($managedHost) {
         if ($LASTEXITCODE -ne 0) { throw 'E_SCM_MANAGED_AUTHORITY_START' }
         Wait-ManagedSdkReady $sdkManagedState $issuerSid $virtualSid $modify
-        foreach ($file in @($policyDb, $policyAnchor)) {
+        foreach ($file in @($policyDb, $policyAnchor, $policyTransition)) {
             $writeDenied = $false
             try {
                 $writer = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
@@ -634,6 +640,11 @@ try {
                 $writeDenied = $true
             }
             if (-not $writeDenied) { throw 'E_SCM_POLICY_WRITE_SHARING_ADMITTED' }
+        }
+        $publicationDenied = @(& $proofBinary --publish-managed-revocation 2>&1 | ForEach-Object { "$_" })
+        if ($LASTEXITCODE -ne 1 -or 'E_SCM_POLICY_PUBLICATION_DENIED' -notin $publicationDenied -or
+            (Get-Item -LiteralPath $policyTransition).Length -ne 0) {
+            throw 'E_SCM_POLICY_PUBLICATION_NOT_BLOCKED'
         }
         & $sc start $hostName | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'E_SCM_HOST_START' }
@@ -700,6 +711,29 @@ try {
             (Test-Path -LiteralPath (Join-Path $StorageDrive 'ungranted.txt'))) {
             throw 'E_SCM_STORAGE_TERMINAL_BYTES'
         }
+    }
+    if ($managedHost) {
+        # After the accepted operation and all service exits, publish the
+        # explicit deny-all generation using the native administrator entry.
+        & $proofBinary --publish-managed-revocation
+        if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $policyTransition).Length -ne 0 -or
+            (Get-FileHash -LiteralPath $policyDb).Hash -ne (Get-FileHash -LiteralPath $revokedImage).Hash -or
+            (Get-FileHash -LiteralPath $policyAnchor).Hash -ne (Get-FileHash -LiteralPath (Join-Path $policyRevoked 'policy-anchor')).Hash) {
+            throw 'E_SCM_POLICY_PUBLICATION_FAILED'
+        }
+        & $sc config $serviceName 'binPath=' $admissionCommand | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_POLICY_REVOCATION_IMAGE' }
+        & $sc start $serviceName | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'E_SCM_POLICY_REVOCATION_START' }
+        $policyController = Get-Service -Name $serviceName -ErrorAction Stop
+        $policyController.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds(15))
+        $policyController.Dispose()
+        $policyStatus = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+        if ($null -eq $policyStatus -or $policyStatus.State -ne 'Stopped' -or
+            $policyStatus.ExitCode -ne 1066 -or $policyStatus.ServiceSpecificExitCode -ne 73 -or $policyStatus.ProcessId -ne 0) {
+            throw 'E_SCM_POLICY_REVOCATION_NOT_ENFORCED'
+        }
+        Write-Output 'T011_WINDOWS_ADMIN_PUBLICATION_REVOKES_RESTARTED_BROKER_NONRELEASE'
     }
     & $sc config $serviceName 'binPath=' $binary | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'E_SCM_ORIGINAL_IMAGE_RESTORE_FAILED' }

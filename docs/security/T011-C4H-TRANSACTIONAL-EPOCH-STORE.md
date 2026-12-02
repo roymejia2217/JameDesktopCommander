@@ -23,11 +23,25 @@ require stale-image denial followed by an actual protected MCP read.
 These are disposable acceptance paths, not installation or activation
 of a production broker.
 
+The managed policy format distinguishes an explicit revoked generation
+from an empty unrestricted configuration. On Linux the administrator
+publisher holds the same kernel lock exclusively, persists the transition
+intent before publishing the database and witness, and supports three
+precise forward recovery states. On Windows an existing protected
+transition file is held with read-only sharing by the consumer and no
+sharing by the elevated administrator. Publication flushes the exact
+forward transition, writes and flushes both protected objects, validates
+their bytes, then clears and flushes the transition. Recovery requires
+the recorded next generation and recognizable old/new objects; ambiguous
+or torn records remain denied. The hosted acceptance requires denial
+of publication during an active read and denial after a revoked broker
+restart. These paths are not production installers or automatic
+privileged rollback defenses.
+
 The witness does not defeat a privileged offline rollback of both
-the database and witness. A production publisher, crash-consistent
-publication, root re-enrollment when native identities change, and
-operation-time revocation across all filesystem handlers remain release
-requirements. No issue closure or release approval follows from this
+the database and witness. Production publication and recovery lifecycle,
+root re-enrollment when native identities change, and operation-time
+revocation across all filesystem handlers remain release requirements. No issue closure or release approval follows from this
 increment alone.
 
 The remainder of this document records the original v1 isolated-store

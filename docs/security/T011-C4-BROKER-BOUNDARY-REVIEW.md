@@ -1299,6 +1299,26 @@ native IPC admission, policy binding and the installed service lifecycle.
 The endpoint is not automatically activated by the current installer or
 normal CLI; the production release gate is unchanged.
 
+The issued-channel client now lives in `src/security/issued-native-channel.ts`.
+It consumes the native one-shot C/R/A-length/read and C/mutation/A-or-D
+protocols, bounds bytes and deadlines, rejects malformed/truncated replies
+and retains exact UTF-8 bytes. A disconnect without an acknowledgement
+cannot become a confirmed denial or cause automatic replay. The existing
+protected read and ordinary fresh-channel mutation acceptance uses this
+same implementation; persistent Windows sessions and cancellation sentinels
+retain their distinct nonrelease proof adapters.
+
+`createIssuedManagedMcpHttpsEndpoint` joins the TLS transport and these
+native operations using startup-owned connection factories, not request
+paths as endpoint names. The integration test uses actual OS streams and
+the official SDK HTTP transport to confirm a mutation, observe a missing
+acknowledgement and refuse resubmission, and read the enrolled object.
+The peer in this test is synthetic; kernel peer authentication and
+durable recovery are independently enforced by the native issuer/broker.
+The read wire still binds a single enrolled object and the mutation wire
+supports the bounded managed text namespace only. Production startup and
+installer integration remain required.
+
 ## Official primitive references
 
 - [Linux Unix-domain peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html)

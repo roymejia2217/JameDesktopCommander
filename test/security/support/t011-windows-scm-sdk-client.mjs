@@ -9,8 +9,8 @@ try {
       !process.env.DESKTOP_COMMANDER_CONFIG_DIR) {
     throw Error('E_SCM_SDK_FIXED_CLIENT_REQUIRED');
   }
-  const { createJdcServer } = await import('../../../dist/server.js');
-  const bytes = await exerciseIssuedJdcRead(pipe, createJdcServer, 7000);
+  const runtime = await import('../../../dist/server.js');
+  const bytes = await exerciseIssuedJdcRead(pipe, runtime, 7000);
   assert.deepEqual(bytes, Buffer.from('SERVICE_DOMAIN_BYTES'));
   // Only the hosted controller may count this exit as evidence, after
   // authenticating the actual pinned process and native request.

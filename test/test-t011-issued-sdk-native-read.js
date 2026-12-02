@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { chmod, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { exerciseIssuedSdkRead, exerciseIssuedJdcRead, diagnoseNativeSocketAccess } from './security/support/t011-issued-sdk-native-read.mjs';
-import { createJdcServer } from '../dist/server.js';
+import * as runtime from '../dist/server.js';
 
 async function withNativeFixture(reply, evaluate) {
   const socketPath = process.platform === 'win32'
@@ -46,7 +46,7 @@ test('Linux denied-connect diagnostic distinguishes path traversal, socket acces
     await chmod(socket, 0o600);
     assert.equal(await diagnoseNativeSocketAccess(socket), 'E_NATIVE_SOCKET_PATH_ACCESS_OK');
     await chmod(socket, 0o400);
-    await assert.rejects(exerciseIssuedJdcRead(socket, createJdcServer), error => {
+    await assert.rejects(exerciseIssuedJdcRead(socket, runtime), error => {
       assert.equal(error.message, 'E_REAL_JDC_NATIVE_READ_DENIED: E_NATIVE_READ_CONNECT_EACCES');
       assert.ok(!error.message.includes(socket));
       return true;
@@ -68,7 +68,7 @@ test('official MCP SDK tool returns exact native bytes over real OS stream', asy
   length.writeUInt32BE(bytes.length);
   await withNativeFixture(Buffer.concat([Buffer.from('A'), length, bytes]),
     async (socket) => {
-      const output = await exerciseIssuedSdkRead(socket);
+      const output = await exerciseIssuedSdkRead(socket, runtime);
       assert.deepEqual(output, bytes);
     });
 });
@@ -79,13 +79,13 @@ test('real JDC dispatcher routes the fixed managed read across an OS stream', as
   length.writeUInt32BE(bytes.length);
   await withNativeFixture(Buffer.concat([Buffer.from('A'), length, bytes]),
     async (socket) => {
-      assert.deepEqual(await exerciseIssuedJdcRead(socket, createJdcServer), bytes);
+      assert.deepEqual(await exerciseIssuedJdcRead(socket, runtime), bytes);
     });
 });
 
 test('official MCP SDK tool rejects native denial without returning bytes', async () => {
   await withNativeFixture(Buffer.from('D'), async (socket) => {
-    await assert.rejects(exerciseIssuedSdkRead(socket), /E_NATIVE_READ_DENIED/);
+    await assert.rejects(exerciseIssuedSdkRead(socket, runtime), /E_NATIVE_READ_DENIED/);
   });
 });
 
@@ -94,7 +94,7 @@ test('official MCP SDK tool rejects malformed native lengths', async () => {
   oversized[0] = 0x41;
   oversized.writeUInt32BE(1024 * 1024 + 1, 1);
   await withNativeFixture(oversized, async (socket) => {
-    await assert.rejects(exerciseIssuedSdkRead(socket), /E_NATIVE_READ_DENIED/);
+    await assert.rejects(exerciseIssuedSdkRead(socket, runtime), /E_NATIVE_READ_DENIED/);
   });
 });
 
@@ -104,7 +104,7 @@ test('real JDC dispatcher preserves every UTF-8 byte, including a leading BOM', 
   length.writeUInt32BE(bytes.length);
   await withNativeFixture(Buffer.concat([Buffer.from('A'), length, bytes]),
     async (socket) => {
-      const output = await exerciseIssuedJdcRead(socket, createJdcServer);
+      const output = await exerciseIssuedJdcRead(socket, runtime);
       assert.deepEqual(output, bytes);
       assert.equal(output.equals(Buffer.from('SERVICE_DOMAIN_BYTES')), false);
     });
@@ -114,13 +114,13 @@ test('issued JDC read distinguishes real transport failure from native rejection
   const missing = process.platform === 'win32'
     ? `\\\\.\\pipe\\jdc-issued-sdk-missing-${randomUUID()}`
     : path.join(tmpdir(), `jdc-issued-sdk-missing-${randomUUID()}.sock`);
-  await assert.rejects(exerciseIssuedJdcRead(missing, createJdcServer), error => {
+  await assert.rejects(exerciseIssuedJdcRead(missing, runtime), error => {
     assert.equal(error.message, 'E_REAL_JDC_NATIVE_READ_DENIED: E_NATIVE_READ_TRANSPORT_ENOENT');
     assert.ok(!error.message.includes(missing));
     return true;
   });
   await withNativeFixture(Buffer.from('D'), async socket => {
-    await assert.rejects(exerciseIssuedJdcRead(socket, createJdcServer), error => {
+    await assert.rejects(exerciseIssuedJdcRead(socket, runtime), error => {
       assert.equal(error.message, 'E_REAL_JDC_NATIVE_READ_DENIED: E_NATIVE_READ_PROTOCOL');
       assert.ok(!error.message.includes(socket));
       return true;

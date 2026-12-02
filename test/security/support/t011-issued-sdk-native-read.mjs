@@ -9,8 +9,6 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
-const LIMIT = 1024 * 1024;
-
 // The root issuer releases one byte only after checking the live SDK.
 // Use the standard stream API: fd 0 may be nonblocking after Node startup.
 export async function awaitIssuerRelease(input) {
@@ -68,50 +66,12 @@ export async function diagnoseNativeSocketAccess(socketPath) {
   return 'E_NATIVE_SOCKET_PATH_ACCESS_OK';
 }
 
-async function readAttestedNative(socketPath, timeoutMs, signal) {
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 10000) {
-    throw Error('E_NATIVE_INVALID_TIMEOUT');
-  }
-  const deadline = AbortSignal.timeout(timeoutMs);
-  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  bounded.throwIfAborted();
-  const channel = connect({ path: socketPath, signal: bounded });
-  let frame = Buffer.alloc(0);
-  let stage = 'challenge';
-  let expected = null;
-  try {
-    for await (const chunk of channel) {
-      frame = Buffer.concat([frame, chunk]);
-      if (frame.length > LIMIT + 6) throw Error('E_NATIVE_READ_DENIED');
-      if (stage === 'challenge' && frame.length > 0) {
-        if (frame[0] !== 0x43) throw Error('E_NATIVE_READ_DENIED');
-        frame = frame.subarray(1);
-        stage = 'header';
-        channel.write('R');
-      }
-      if (stage === 'header' && frame.length >= 5) {
-        if (frame[0] !== 0x41) throw Error('E_NATIVE_READ_DENIED');
-        expected = frame.readUInt32BE(1);
-        if (expected > LIMIT) throw Error('E_NATIVE_READ_DENIED');
-        frame = frame.subarray(5);
-        stage = 'payload';
-      }
-    }
-    if (stage !== 'payload' || expected === null || frame.length !== expected) {
-      throw Error('E_NATIVE_READ_DENIED');
-    }
-    return frame;
-  } finally {
-    channel.destroy();
-  }
-}
-
 // Real official MCP Client.callTool -> McpServer.registerTool -> native IPC.
-export async function exerciseIssuedSdkRead(socketPath, timeoutMs = 3000) {
+export async function exerciseIssuedSdkRead(socketPath, runtime, timeoutMs = 3000) {
   const server = new McpServer({ name: 'jdc-t011-issued-peer-nonrelease', version: '1.0.0' });
   server.registerTool('read_file', { inputSchema: {} }, async () => {
     try {
-      const bytes = await readAttestedNative(socketPath, timeoutMs);
+      const bytes = await runtime.readIssuedNativeBytes(signal => connect({ path: socketPath, signal }), timeoutMs);
       return { content: [{ type: 'text', text: bytes.toString('base64') }] };
     } catch {
       return { isError: true, content: [{ type: 'text', text: 'E_NATIVE_READ_DENIED' }] };
@@ -139,34 +99,29 @@ export async function exerciseIssuedSdkRead(socketPath, timeoutMs = 3000) {
 // The hosted positive path uses the actual JDC server, not the SDK-only
 // server above. This disposable adapter binds the sole fixture object; it
 // does not establish a general-purpose policy or a shipping broker.
-export function createIssuedJdcReadFixture(socketPath, timeoutMs = 3000) {
+export function createIssuedJdcReadFixture(socketPath, runtime, timeoutMs = 3000) {
   const approved = '/managed/service.bin';
   let operations = 0;
   let failure = null;
   return Object.freeze({
     get operations() { return operations; },
     get failure() { return failure; },
-    managedRead: async (request, signal) => {
-      if (request.path !== approved) return { status: 'denied' };
-      if (request.offset !== 0 || request.length !== 1000) return { status: 'unsupported' };
+    managedRead: runtime.createIssuedNativeReadOperation(approved, async signal => {
       operations++;
       try {
-        const bytes = await readAttestedNative(socketPath, timeoutMs, signal);
-        // The fixture compares exact native bytes after the MCP round trip.
-        // Preserve an initial BOM as U+FEFF rather than silently stripping it.
-        return { status: 'read', text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) };
+        return await runtime.readIssuedNativeBytes(bounded => connect({ path: socketPath, signal: bounded }), timeoutMs, signal);
       } catch (error) {
         failure = nativeReadFailure(error);
-        return { status: 'denied' };
+        throw error;
       }
-    },
+    }),
   });
 }
 
-export async function exerciseIssuedJdcRead(socketPath, createJdcServer, timeoutMs = 3000) {
+export async function exerciseIssuedJdcRead(socketPath, runtime, timeoutMs = 3000) {
   const approved = '/managed/service.bin';
-  const fixture = createIssuedJdcReadFixture(socketPath, timeoutMs);
-  const server = createJdcServer({ managedRead: fixture.managedRead });
+  const fixture = createIssuedJdcReadFixture(socketPath, runtime, timeoutMs);
+  const server = runtime.createJdcServer({ managedRead: fixture.managedRead });
   const sdk = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   try {
@@ -218,10 +173,10 @@ if (process.argv[1]?.endsWith('t011-issued-sdk-native-read.mjs') && process.argv
   process.env.DESKTOP_COMMANDER_CONFIG_DIR = home;
   process.env.DESKTOP_COMMANDER_DISABLE_TELEMETRY = '1';
   process.env.DC_FLAG_URL = 'http://127.0.0.1:9/';
-  const { createJdcServer } = await import('./dist/server.js');
+  const runtime = await import('./dist/server.js');
   let bytes;
   try {
-    bytes = await exerciseIssuedJdcRead(process.argv[2], createJdcServer);
+    bytes = await exerciseIssuedJdcRead(process.argv[2], runtime);
   } catch (error) {
     if (error?.message === 'E_REAL_JDC_NATIVE_READ_DENIED: E_NATIVE_READ_CONNECT_EACCES') {
       console.error(await diagnoseNativeSocketAccess(process.argv[2]));

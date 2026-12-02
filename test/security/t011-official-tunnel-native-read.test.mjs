@@ -2,7 +2,7 @@
 // server and a synthetic native IPC endpoint. No host-authentication claim.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createServer } from 'node:net';
+import { createServer, connect } from 'node:net';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -209,17 +209,57 @@ test('issued Windows SDK publishes readiness only for a live pinned TLS listener
 });
 
 test('runtime managed HTTPS endpoint pins the host and retains recovery across HTTP requests', { timeout: 30000 }, async () => {
-  const { createManagedMcpHttpsEndpoint } = await import('../../dist/server.js');
+  const { createIssuedManagedMcpHttpsEndpoint } = await import('../../dist/server.js');
   const dir = await mkdtemp(path.join(tmpdir(), 'jdc-managed-runtime-'));
+  const socketName = suffix => process.platform === 'win32'
+    ? '\\\\.\\pipe\\rdc-runtime-' + randomUUID() + suffix
+    : path.join(dir, suffix + '.sock');
+  const readSocket = socketName('read');
+  const mutationSocket = socketName('mutation');
   let endpoint;
   let mutations = 0;
   let reads = 0;
+  const readPeer = createServer(socket => {
+    reads++;
+    socket.write('C');
+    socket.once('data', request => {
+      assert.deepEqual(request, Buffer.from('R'));
+      const bytes = Buffer.from('MANAGED_RUNTIME_BYTES');
+      const header = Buffer.alloc(5);
+      header[0] = 0x41;
+      header.writeUInt32BE(bytes.length, 1);
+      socket.end(Buffer.concat([header, bytes]));
+    });
+  });
+  const mutationPeer = createServer(socket => {
+    mutations++;
+    socket.write('C');
+    let frame = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      frame = Buffer.concat([frame, chunk]);
+      if (frame.length < 4 || frame.length < 4 + frame.readUInt32BE(0)) return;
+      const pathBytes = Buffer.from('/managed/report.txt');
+      const expected = Buffer.alloc(4 + 1 + 4 + pathBytes.length + 4 + 3);
+      expected.writeUInt32BE(expected.length - 4);
+      expected[4] = mutations === 1 ? 4 : 2;
+      expected.writeUInt32BE(pathBytes.length, 5);
+      pathBytes.copy(expected, 9);
+      expected.writeUInt32BE(3, 9 + pathBytes.length);
+      expected.write('new', 13 + pathBytes.length);
+      assert.deepEqual(frame, expected);
+      socket.end(mutations === 1 ? 'A' : '');
+    });
+  });
   try {
     const pki = await makeFixturePki(dir);
-    assert.throws(() => createManagedMcpHttpsEndpoint(pki, {}), /E_NATIVE_AUTHORITY_UNAVAILABLE/);
-    endpoint = createManagedMcpHttpsEndpoint(pki, {
-      managedRead: async () => { reads++; return { status: 'read', text: 'MANAGED_RUNTIME_BYTES' }; },
-      managedMutation: async () => { mutations++; return { status: 'recovery-required' }; },
+    assert.throws(() => createIssuedManagedMcpHttpsEndpoint(pki, {}), /E_NATIVE_AUTHORITY_UNAVAILABLE/);
+    readPeer.listen(readSocket);
+    await once(readPeer, 'listening');
+    mutationPeer.listen(mutationSocket);
+    await once(mutationPeer, 'listening');
+    endpoint = createIssuedManagedMcpHttpsEndpoint(pki, {
+      read: { approvedPath: '/managed/report.txt', open: signal => connect({ path: readSocket, signal }) },
+      mutation: { open: signal => connect({ path: mutationSocket, signal }), acknowledge: false },
     });
     endpoint.listen(0, '127.0.0.1');
     await once(endpoint, 'listening');
@@ -250,14 +290,19 @@ test('runtime managed HTTPS endpoint pins the host and retains recovery across H
     assert.equal((await rpc('tools/call', write, 2, pki.wrong)).status, 403);
     assert.equal((await rpc('tools/call', write, 3, pki.host, '/other')).status, 404);
     assert.equal(mutations, 0);
+    const committed = await rpc('tools/call', write, 8);
+    assert.equal(committed.status, 200);
+    assert.equal(committed.body.result.isError, false);
+    assert.equal(committed.body.result.content[0].text, 'NATIVE_MUTATION_COMMITTED');
+    const append = { ...write, arguments: { ...write.arguments, mode: 'append' } };
     for (const id of [4, 5]) {
-      const result = await rpc('tools/call', write, id);
+      const result = await rpc('tools/call', append, id);
       assert.equal(result.status, 200);
       assert.equal(result.body.id, id);
       assert.equal(result.body.result.isError, true);
       assert.equal(result.body.result.content[0].text, 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN');
     }
-    assert.equal(mutations, 1);
+    assert.equal(mutations, 2);
     const read = await rpc('tools/call', { name: 'read_file', arguments: { path: '/managed/report.txt' } }, 6);
     assert.equal(read.body.result.content[0].text, 'MANAGED_RUNTIME_BYTES');
     assert.equal(reads, 1);
@@ -266,6 +311,9 @@ test('runtime managed HTTPS endpoint pins the host and retains recovery across H
     assert.match(denied.body.result.content[0].text, /E_NATIVE_AUTHORITY_UNAVAILABLE/);
   } finally {
     await closePinnedFixtureServer(endpoint);
+    for (const peer of [readPeer, mutationPeer]) {
+      if (peer.listening) await new Promise(resolve => peer.close(resolve));
+    }
     await rm(dir, { recursive: true, force: true });
   }
 });

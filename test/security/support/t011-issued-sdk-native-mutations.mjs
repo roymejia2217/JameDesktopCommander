@@ -46,27 +46,7 @@ process.env.HOME = home;
 process.env.DESKTOP_COMMANDER_CONFIG_DIR = home;
 process.env.DESKTOP_COMMANDER_DISABLE_TELEMETRY = '1';
 process.env.DC_FLAG_URL = 'http://127.0.0.1:9/';
-const { createJdcServer } = await import('../../../dist/server.js');
-
-function encode(request) {
-  // Fixed proof protocol, not a general authority-frame version. Only
-  // fields forwarded by the real managed dispatcher are serialized.
-  const tag = request.kind === 'move' ? 3 : request.mode === 'append' ? 2 : request.mode === 'create' ? 4 : 1;
-  const fields = request.kind === 'move'
-    ? [request.source, request.destination]
-    : [request.path, request.content];
-  const parts = [Buffer.from([tag])];
-  for (const field of fields) {
-    const bytes = Buffer.from(field, 'utf8');
-    const length = Buffer.alloc(4);
-    length.writeUInt32BE(bytes.length);
-    parts.push(length, bytes);
-  }
-  const payload = Buffer.concat(parts);
-  const length = Buffer.alloc(4);
-  length.writeUInt32BE(payload.length);
-  return Buffer.concat([length, payload]);
-}
+const { createJdcServer, encodeIssuedMutation: encode, exchangeIssuedMutation } = await import('../../../dist/server.js');
 let submitted = 0;
 let lostAckObserved = false;
 let stagedCancellationObserved = false;
@@ -139,7 +119,18 @@ async function mutatePersistent(request, signal) {
 async function mutate(request, signal) {
   submitted++;
   if (inherited || fresh) return mutatePersistent(request, signal);
-  const bounded = AbortSignal.any([signal, AbortSignal.timeout(process.platform === 'win32' ? 25000 : hosted ? 12000 : 5000)]);
+  const timeoutMs = process.platform === 'win32' ? 25000 : hosted ? 12000 : 5000;
+  if (!cancelBeforeCommit) {
+    const result = await exchangeIssuedMutation(
+      bounded => connect({ path: socketPath, signal: bounded }),
+      request, signal, timeoutMs, process.platform === 'win32',
+    );
+    lostAckObserved ||= result.lostAck;
+    return { status: result.status };
+  }
+  // The staged-cancellation sentinel is fixture-only, not a shipping wire
+  // command. All normal fresh exchanges use the runtime above.
+  const bounded = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const channel = connect({ path: socketPath, signal: bounded });
   let challenged = false;
   let result;

@@ -72,7 +72,7 @@ export async function verifyPinnedMcpChannel(runtime) {
 // Independent listener: the root-issued Node process must not launch or
 // own the official host. A read result is observed only after HTTP finish.
 export function createManagedFixtureEndpoint(pki, socket, runtime, onRead = () => {}) {
-  const binding = createIssuedJdcReadFixture(socket, 7000);
+  const binding = createIssuedJdcReadFixture(socket, runtime, 7000);
   let dispatched = 0;
   // Read-only test instrumentation observes the exact response. The shipping
   // transport module owns TLS verification and the SDK connection lifecycle.

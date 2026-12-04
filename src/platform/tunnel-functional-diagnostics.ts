@@ -123,9 +123,19 @@ export function parseTunnelFunctionalHealth(raw: unknown): TunnelFunctionalDiagn
         boolean(toolsList, 'limited') === false &&
         toolsList?.observed_at === undefined && count(toolsList, 'retained_count') === 0 &&
         Array.isArray(names) && names.length === 0;
-    const discovery = resetCatalog ? 'unverified'
+    const unavailableEvidence = mcpDetails?.evidence === 'unsupported_transport' ||
+        mcpDetails?.evidence === 'not_configured';
+    const observedAt = toolsList?.observed_at;
+    const completeEvidence = mcpDetails?.evidence === 'same_child' &&
+        boolean(toolsList, 'partial') === false && boolean(toolsList, 'limited') === false &&
+        typeof observedAt === 'string' && Number.isFinite(Date.parse(observedAt)) &&
+        Array.isArray(names) && names.every(name => typeof name === 'string' && name.length > 0) &&
+        count(toolsList, 'retained_count') === names.length;
+    // The official client's complete flag means a full, unlimited observed
+    // traversal. Contradictory or absent positive evidence is not completion.
+    const discovery = unavailableEvidence || resetCatalog ? 'unverified'
         : ok === true && complete === true
-            ? 'observed_complete'
+            ? completeEvidence ? 'observed_complete' : 'unverified'
             : ok === false || complete === false
                 ? 'observed_incomplete' : 'unverified';
     const live = boolean(root, 'live');
@@ -136,7 +146,7 @@ export function parseTunnelFunctionalHealth(raw: unknown): TunnelFunctionalDiagn
     const observed: Omit<TunnelFunctionalDiagnostics, 'operability'> = {
         kind: 'observational_only',
         localHealth,
-        mcpInitializeObserved: boolean(init, 'ok'),
+        mcpInitializeObserved: unavailableEvidence ? null : boolean(init, 'ok'),
         toolDiscovery: discovery,
         dispatcher: {
             active: count(child(dispatcher, 'details'), 'active'),

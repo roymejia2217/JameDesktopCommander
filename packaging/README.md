@@ -57,7 +57,7 @@ or lifecycle mutations from the GUI on the basis of this experiment alone.
 ## Pinned official OpenAI Secure MCP Tunnel dependency
 
 The Windows x64 and Debian amd64 **unpublished** installer candidates include
-OpenAI's official `tunnel-client 0.0.19` full release bundle. The source is
+OpenAI's official `tunnel-client 0.0.21` full release bundle. The source is
 `openai/tunnel-client`, not a vendored fork. Version, exact archive filenames
 and SHA-256 digests are pinned in `packaging/tunnel-client-release.json`.
 `scripts/verify-tunnel-client-release.mjs` verifies each downloaded archive

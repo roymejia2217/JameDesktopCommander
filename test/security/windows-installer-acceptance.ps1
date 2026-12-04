@@ -535,7 +535,7 @@ if (!(Test-Path (Join-Path $target 'dist/index.js'))) { throw 'Installed MCP ent
 $tunnel = Join-Path $target 'tools/tunnel-client/tunnel-client.exe'
 if (!(Test-Path -LiteralPath $tunnel)) { throw 'Installed tunnel client missing' }
 $tunnelVersion = & $tunnel --version
-if ($LASTEXITCODE -ne 0 -or $tunnelVersion -notmatch '^0\.0\.19') { throw 'Installed tunnel client version mismatch' }
+if ($LASTEXITCODE -ne 0 -or $tunnelVersion -notmatch '^0\.0\.21') { throw 'Installed tunnel client version mismatch' }
 $gui = Join-Path $target 'jdc-tunnel-operator-ui.exe'
 $uiManifest = Join-Path $target 'operator-ui-manifest.json'
 if (!(Test-Path -LiteralPath $gui -PathType Leaf) -or !(Test-Path -LiteralPath $uiManifest -PathType Leaf)) { throw 'Installed GUI or source manifest missing' }

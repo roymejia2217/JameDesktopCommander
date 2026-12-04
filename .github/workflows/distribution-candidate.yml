@@ -245,14 +245,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'jdc-official-tunnel-client'
           New-Item -ItemType Directory -Path $root -Force | Out-Null
-          $archive = Join-Path $root 'tunnel-client-v0.0.19-windows-amd64.zip'
-          Invoke-WebRequest -Uri 'https://github.com/openai/tunnel-client/releases/download/v0.0.19/tunnel-client-v0.0.19-windows-amd64.zip' -OutFile $archive
+          $archive = Join-Path $root 'tunnel-client-v0.0.21-windows-amd64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/openai/tunnel-client/releases/download/v0.0.21/tunnel-client-v0.0.21-windows-amd64.zip' -OutFile $archive
           node scripts/verify-tunnel-client-release.mjs win32-x64 $archive
           if ($LASTEXITCODE -ne 0) { throw 'Official Windows tunnel archive rejected' }
           Expand-Archive -LiteralPath $archive -DestinationPath $root
           Remove-Item -LiteralPath $archive
           $version = & (Join-Path $root 'tunnel-client.exe') --version
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^0\.0\.19') { throw 'Official tunnel version mismatch' }
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^0\.0\.21') { throw 'Official tunnel version mismatch' }
 
       - name: Stage verified official Linux tunnel client
         if: matrix.target == 'linux-x64'
@@ -261,13 +261,13 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/jdc-official-tunnel-client"
           mkdir -p "$root"
-          archive="$root/tunnel-client-v0.0.19-linux-amd64.zip"
-          curl --fail --location --retry 3 --max-time 120 --output "$archive" 'https://github.com/openai/tunnel-client/releases/download/v0.0.19/tunnel-client-v0.0.19-linux-amd64.zip'
+          archive="$root/tunnel-client-v0.0.21-linux-amd64.zip"
+          curl --fail --location --retry 3 --max-time 120 --output "$archive" 'https://github.com/openai/tunnel-client/releases/download/v0.0.21/tunnel-client-v0.0.21-linux-amd64.zip'
           node scripts/verify-tunnel-client-release.mjs linux-x64 "$archive"
           unzip -q "$archive" -d "$root"
           rm "$archive"
           chmod 0755 "$root/tunnel-client" "$root/cloudflared"
-          "$root/tunnel-client" --version | grep '^0\.0\.19'
+          "$root/tunnel-client" --version | grep '^0\.0\.21'
 
       - name: Verify official tunnel transport and health (nonrelease)
         shell: pwsh
@@ -370,7 +370,7 @@ jobs:
         if: matrix.target == 'linux-x64'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           cache: false
 
       - name: Verify Debian install and remove
@@ -446,7 +446,7 @@ jobs:
           /opt/r-desktop-commander/runtime/node --version
           test -x /usr/bin/jdc
           test -x /opt/r-desktop-commander/tools/tunnel-client/tunnel-client
-          /opt/r-desktop-commander/tools/tunnel-client/tunnel-client --version | grep '^0\.0\.19' # Installed tunnel client
+          /opt/r-desktop-commander/tools/tunnel-client/tunnel-client --version | grep '^0\.0\.21' # Installed tunnel client
           # Validate the experimental managed host against the actual installed
           # package, without provisioning an identity, profile, key or service.
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -473,9 +473,9 @@ jobs:
           test ! -e "$upstream"
           test ! -L "$upstream"
           git init "$upstream"
-          git -C "$upstream" fetch --depth=1 https://github.com/openai/tunnel-client.git 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          git -C "$upstream" fetch --depth=1 https://github.com/openai/tunnel-client.git 714f2d67844b660af25754f1d19b0360b346b13b
           git -C "$upstream" checkout --detach FETCH_HEAD
-          test "$(git -C "$upstream" rev-parse HEAD)" = 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          test "$(git -C "$upstream" rev-parse HEAD)" = 714f2d67844b660af25754f1d19b0360b346b13b
           mkdir "$upstream/testsupport/jdcmanagedacceptance"
           cp test/security/managed_tunnel_plane_test.go test/security/managed_tunnel_e2e_test.go "$upstream/testsupport/jdcmanagedacceptance/"
           export JDC_MANAGED_TUNNEL_ACCEPTANCE=1

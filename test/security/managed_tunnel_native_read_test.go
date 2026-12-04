@@ -233,7 +233,7 @@ func TestRootIssuedManagedOfficialTunnelRead(t *testing.T) {
 	}
 	// Validate execution as the actual service principal before staging
 	// any credential or starting the confined service.
-	if !strings.HasPrefix(root(t, "-u", account, "--", hostBinary, "--version"), "0.0.19+01d67bb4da0d8359b808b4761f8db171ab682cd7") {
+	if !strings.HasPrefix(root(t, "-u", account, "--", hostBinary, "--version"), "0.0.21+714f2d67844b660af25754f1d19b0360b346b13b") {
 		t.Fatal("official tunnel identity mismatch")
 	}
 	for _, name := range []string{"ca.pem", "host.pem"} {

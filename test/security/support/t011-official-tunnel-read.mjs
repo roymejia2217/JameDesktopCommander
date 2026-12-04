@@ -95,7 +95,7 @@ export function createManagedFixtureEndpoint(pki, socket, runtime, onRead = () =
 export async function exerciseOfficialTunnelRead(binary, socket, runtime) {
   assert.ok(binary && path.isAbsolute(binary), 'verified pinned tunnel-client binary required');
   assert.match(execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }),
-    /^0\.0\.19\+01d67bb4da0d8359b808b4761f8db171ab682cd7/);
+    /^0\.0\.21\+714f2d67844b660af25754f1d19b0360b346b13b/);
   let child, childClosed, sdk, isolated;
   let http;
   try {

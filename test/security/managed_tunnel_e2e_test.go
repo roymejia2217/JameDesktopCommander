@@ -117,7 +117,7 @@ func TestManagedOfficialTunnelDeniesWithoutBroker(t *testing.T) {
 	root(t, "test", "-x", clientBinary)
 	root(t, "test", "-x", "/opt/r-desktop-commander/runtime/node")
 	root(t, "test", "-f", "/opt/r-desktop-commander/dist/index.js")
-	if !strings.HasPrefix(must(t, clientBinary, "--version"), "0.0.19") {
+	if !strings.HasPrefix(must(t, clientBinary, "--version"), "0.0.21") {
 		t.Fatal("unexpected installed tunnel version")
 	}
 

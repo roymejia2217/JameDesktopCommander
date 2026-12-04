@@ -245,6 +245,139 @@ impl std::ops::Deref for ReadyDomain {
     }
 }
 
+/// Internal response only; read bytes are borrowed inside the policy fence.
+#[derive(Debug, PartialEq, Eq)]
+enum DomainReply<'a> {
+    Read(&'a [u8]),
+    Committed,
+    Denied,
+}
+
+impl ReadyDomain {
+    /// A session owner must attest the complete request before dispatch and
+    /// retain its live peer gate until the terminal response is consumed.
+    /// No caller can provide a root, generation, sequence or native handle.
+    fn serve_request(
+        &self,
+        payload: &[u8],
+        live: impl Fn() -> bool,
+        reply: impl for<'a> FnOnce(DomainReply<'a>) -> Result<(), crate::IdentityDenied>,
+    ) -> Result<(), crate::IdentityDenied> {
+        use crate::IdentityDenied;
+        if self.binding.is_none() || !live() {
+            return Err(IdentityDenied);
+        }
+        {
+            let state = self.state.lock().map_err(|_| IdentityDenied)?;
+            let snapshot = state.journal.snapshot().map_err(|_| IdentityDenied)?;
+            if state.uncertain
+                || snapshot.phase == Phase::Pending
+                || !self.matches_generation(&snapshot)
+            {
+                return Err(IdentityDenied);
+            }
+        }
+        if payload.first() == Some(&5) {
+            let reply = std::cell::RefCell::new(Some(reply));
+            return serve_domain_read(
+                self,
+                payload,
+                |bytes| {
+                    if !live() {
+                        return Err(IdentityDenied);
+                    }
+                    reply.borrow_mut().take().ok_or(IdentityDenied)?(DomainReply::Read(bytes))
+                },
+                || {
+                    if !live() {
+                        return Err(IdentityDenied);
+                    }
+                    reply.borrow_mut().take().ok_or(IdentityDenied)?(DomainReply::Denied)
+                },
+            );
+        }
+        let response = match self.execute_domain_mutation(payload, &live) {
+            Ok(()) => DomainReply::Committed,
+            Err(MutationError::Denied | MutationError::Collision) => DomainReply::Denied,
+            Err(MutationError::RecoveryRequired) => return Err(IdentityDenied),
+        };
+        if !live() {
+            return Err(IdentityDenied);
+        }
+        reply(response)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn serve_unix_request(
+        &self,
+        mut socket: std::os::unix::net::UnixStream,
+        expected_peer: crate::peer_policy::KernelPeer,
+        custody: impl Fn(&std::os::unix::net::UnixStream) -> bool,
+    ) -> Result<(), crate::IdentityDenied> {
+        use crate::{
+            linux_message_origin::{enable_writer_credentials, receive_attested_frame},
+            linux_peer::observe_kernel_peer,
+            IdentityDenied,
+        };
+        use std::{io::Write, time::Duration};
+        // The session's issuer owns the process pin; the socket connector
+        // and per-fragment writer must both match that independently issued peer.
+        if !custody(&socket) || observe_kernel_peer(&socket)? != expected_peer {
+            return Err(IdentityDenied);
+        }
+        enable_writer_credentials(&socket)?;
+        socket
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .map_err(|_| IdentityDenied)?;
+        socket.write_all(b"C").map_err(|_| IdentityDenied)?;
+        let payload = receive_attested_frame(
+            &socket,
+            expected_peer,
+            MAX_BYTES + 8192,
+            Duration::from_secs(5),
+        )?;
+        let live = || custody(&socket) && observe_kernel_peer(&socket) == Ok(expected_peer);
+        self.serve_request(&payload, live, |response| match response {
+            DomainReply::Read(bytes) => crate::linux_read_disclosure::disclose_bounded(
+                &socket,
+                bytes,
+                Duration::from_secs(3),
+            ),
+            DomainReply::Committed => (&socket).write_all(b"A").map_err(|_| IdentityDenied),
+            DomainReply::Denied => (&socket).write_all(b"D").map_err(|_| IdentityDenied),
+        })
+        // The owned socket is dropped on every terminal result, including
+        // failed attestation and ambiguous mutation outcomes. No retry.
+    }
+
+    #[cfg(windows)]
+    fn serve_pipe_request(
+        &self,
+        pipe: &crate::windows_mutation_pipe::MutationPipe,
+        child: std::os::windows::io::BorrowedHandle<'_>,
+        sid: &[u8],
+        custody: impl Fn() -> bool,
+    ) -> Result<(), crate::IdentityDenied> {
+        use crate::IdentityDenied;
+        let live = || custody() && pipe.commit_allowed(child, sid);
+        if !custody() {
+            return Err(IdentityDenied);
+        }
+        pipe.challenge(child)?;
+        let payload = pipe.receive(
+            child,
+            sid,
+            MAX_BYTES + 8192,
+            std::time::Duration::from_secs(5),
+        )?;
+        self.serve_request(&payload, live, |response| match response {
+            DomainReply::Read(bytes) => pipe.reply_read(child, sid, bytes),
+            DomainReply::Committed => pipe.reply(child, sid, b'A'),
+            DomainReply::Denied => pipe.reply(child, sid, b'D'),
+        })
+    }
+}
+
 fn unbound_epoch(journal: &Journal) -> Result<u64, MutationError> {
     let state = journal
         .snapshot()
@@ -827,7 +960,7 @@ fn serve_domain_read(
 // into a native mutation capability.
 #[cfg(windows)]
 fn serve_fresh_sdk_mutations(
-    domain: &JournaledDomain,
+    domain: &ReadyDomain,
     root: &Path,
     pipe: &crate::windows_mutation_pipe::MutationPipe,
     child: std::os::windows::io::BorrowedHandle<'_>,
@@ -921,31 +1054,7 @@ fn serve_fresh_sdk_mutations(
                 pipe.reply(child, sid, b'A')?;
                 if domain.binding.is_some() {
                     for _ in 0..if index == 4 { 2 } else { 1 } {
-                        if !custody() {
-                            return Err(IdentityDenied);
-                        }
-                        pipe.challenge(child)?;
-                        let request = pipe.receive(child, sid, 270, Duration::from_secs(5))?;
-                        if !custody() || !pipe.commit_allowed(child, sid) {
-                            return Err(IdentityDenied);
-                        }
-                        let gate = || custody() && pipe.commit_allowed(child, sid);
-                        serve_domain_read(
-                            domain,
-                            &request,
-                            |bytes| {
-                                if !gate() {
-                                    return Err(IdentityDenied);
-                                }
-                                pipe.reply_read(child, sid, bytes)
-                            },
-                            || {
-                                if !gate() {
-                                    return Err(IdentityDenied);
-                                }
-                                pipe.reply(child, sid, b'D')
-                            },
-                        )?;
+                        domain.serve_pipe_request(pipe, child, sid, &custody)?;
                         if snapshot()? != state {
                             return Err(IdentityDenied);
                         }

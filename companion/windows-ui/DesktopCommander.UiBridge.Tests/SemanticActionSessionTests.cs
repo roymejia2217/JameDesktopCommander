@@ -157,6 +157,33 @@ public sealed class SemanticActionSessionTests
     }
 
     [TestMethod]
+    public void WireContractRejectsExtraFieldsDuplicatesAndMalformedReferences()
+    {
+        var target = new Target();
+        var owner = new SemanticActionSession(42, () => true, new Clock());
+        var snapshot = owner.Publish(new Dictionary<string, ISemanticActionTarget> { ["e1"] = target });
+        var protocol = new SemanticActionProtocol((_, _) => throw new InvalidOperationException(), owner.Execute);
+        var id = snapshot.ToString("N");
+        foreach (var json in new[]
+        {
+            $$"""{"method":"act","snapshotId":"{{id}}","elementId":"e1","kind":"invoke","x":12}""",
+            $$"""{"method":"act","snapshotId":"{{id}}","elementId":"e1","kind":"invoke","kind":"toggle"}""",
+            $$"""{"method":"act","snapshotId":"{{id}}","elementId":"e1","kind":"setValue"}""",
+            $$"""{"method":"act","snapshotId":"{{id}}","elementId":"../e1","kind":"invoke"}""",
+            """{"method":"inspect","maxDepth":99,"maxElements":500}""",
+            """{"method":"inspect","maxDepth":6,"maxElements":300,"includeScreenshot":true}"""
+        })
+        {
+            Assert.AreEqual("invalidRequest", protocol.Dispatch(System.Text.Encoding.UTF8.GetBytes(json), CancellationToken.None).Status);
+        }
+        Assert.AreEqual(0, target.Calls);
+        var valid = $$"""{"method":"act","snapshotId":"{{id}}","elementId":"e1","kind":"invoke"}""";
+        Assert.AreEqual("applied", protocol.Dispatch(System.Text.Encoding.UTF8.GetBytes(valid), CancellationToken.None).Status);
+        Assert.AreEqual("staleSnapshot", protocol.Dispatch(System.Text.Encoding.UTF8.GetBytes(valid), CancellationToken.None).Status);
+        Assert.AreEqual(1, target.Calls);
+    }
+
+    [TestMethod]
     public void ProviderFailureLatchesUnknownOutcomeWithoutRetry()
     {
         var target = new Target { OnPerform = () => throw new InvalidOperationException("fixture provider failed") };

@@ -62,6 +62,8 @@ internal sealed partial class SemanticWindowActionOwner : IDisposable
         }
     }
 
+    internal SemanticActionProtocol CreateProtocol() => new(Capture, Execute);
+
     internal SnapshotDto Capture(BridgeRequest request, CancellationToken cancellation)
     {
         RequireWorker();

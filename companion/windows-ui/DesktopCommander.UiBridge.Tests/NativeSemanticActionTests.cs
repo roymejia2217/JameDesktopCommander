@@ -83,28 +83,58 @@ public sealed class NativeSemanticActionTests
                 new SemanticWindowActionOwner(System.Diagnostics.Process.GetCurrentProcess(),
                     fixture.Root, () => false, TimeProvider.System));
             using var current = System.Diagnostics.Process.GetCurrentProcess();
-            SnapshotDto Inspect()
+            SnapshotDto Inspect(BridgeRequest request, CancellationToken cancellation)
             {
-                var capture = new UiSnapshotService().CaptureBound(new BridgeRequest { IncludeScreenshot = false },
-                    automation, root, current.SessionId);
+                cancellation.ThrowIfCancellationRequested();
+                var capture = new UiSnapshotService().CaptureBound(request, automation, root, current.SessionId);
                 Assert.IsNull(capture.Snapshot.Screenshot);
                 Assert.IsFalse(capture.Snapshot.Elements.Any(element => element.Name == "Foreign fixture button"));
                 return owner.PublishCapture(capture);
             }
-            SemanticActionStatus Act(string name, SemanticActionKind kind, string? value = null)
+            // Launch only the checked-in SDK acceptance client. All control
+            // targets are owned by this disposable WinForms test process.
+            var repo = new DirectoryInfo(AppContext.BaseDirectory);
+            while (repo is not null && !File.Exists(Path.Combine(repo.FullName, "package.json"))) repo = repo.Parent;
+            Assert.IsNotNull(repo, "Repository root not found.");
+            var script = Path.Combine(repo.FullName, "test", "fixtures", "scoped-computer-native-client.mjs");
+            Assert.IsTrue(File.Exists(script));
+            var config = Directory.CreateTempSubdirectory("rdc-ui-acceptance-");
+            try
             {
-                var snapshot = Inspect();
-                var id = snapshot.Elements.Single(element => element.Name == name).Id;
-                return owner.Execute(new(Guid.ParseExact(snapshot.SnapshotId, "N"), id, kind, value), cancellationToken);
+                var start = new System.Diagnostics.ProcessStartInfo("node.exe")
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardInput = true, RedirectStandardOutput = true,
+                    RedirectStandardError = true, WorkingDirectory = repo.FullName,
+                };
+                start.ArgumentList.Add("--env-file=test/test.env");
+                start.ArgumentList.Add("--import=./test/setup-test-environment.js");
+                start.ArgumentList.Add(script);
+                start.Environment["DESKTOP_COMMANDER_CONFIG_DIR"] = config.FullName;
+                start.Environment["DESKTOP_COMMANDER_DISABLE_TELEMETRY"] = "1";
+                using var child = System.Diagnostics.Process.Start(start)!;
+                var stderr = child.StandardError.ReadToEndAsync(cancellationToken);
+                try
+                {
+                    var protocol = new SemanticActionProtocol(Inspect, owner.Execute);
+                    new SemanticActionStream(protocol).Serve(child.StandardOutput.BaseStream, child.StandardInput.BaseStream, cancellationToken);
+                    await child.WaitForExitAsync(cancellationToken);
+                    await stderr;
+                    Assert.AreEqual(0, child.ExitCode, "The real SDK client did not complete its semantic action contract.");
+                }
+                finally
+                {
+                    if (!child.HasExited)
+                    {
+                        child.Kill(entireProcessTree: true);
+                        await child.WaitForExitAsync(CancellationToken.None);
+                    }
+                }
             }
-            Assert.AreEqual(SemanticActionStatus.Denied, Act("Fixture protected", SemanticActionKind.SetValue, "fixture"));
-            Assert.AreEqual(SemanticActionStatus.Applied, Act("Fixture action", SemanticActionKind.Invoke));
+            finally { config.Delete(recursive: true); }
             await clicked.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
-            Assert.AreEqual(SemanticActionStatus.Applied, Act("Fixture text", SemanticActionKind.SetValue, "RDC fixture text"));
             Assert.AreEqual("RDC fixture text", await changed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
-            Assert.AreEqual(SemanticActionStatus.Applied, Act("Fixture toggle", SemanticActionKind.Toggle));
             Assert.IsTrue(await checkedValue.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
-            Assert.AreEqual(SemanticActionStatus.Applied, Act("Fixture option B", SemanticActionKind.Select));
             Assert.AreEqual("Fixture option B", await selectedValue.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
         }
         finally

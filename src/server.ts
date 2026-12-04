@@ -75,6 +75,7 @@ import { giveFeedbackToDesktopCommander } from './tools/feedback.js';
 import { getPrompts } from './tools/prompts.js';
 import { handleOpenCodeRead, handleOpenCodeTask } from './tools/opencode.js';
 import { handleComputerInspect } from './tools/computer-use.js';
+import { ScopedComputerActionSchema, ScopedComputerInspectionSchema, createScopedComputerDispatcher, type ScopedComputerOperation } from './handlers/scoped-computer.js';
 import { trackToolCall } from './utils/trackTools.js';
 import { usageTracker } from './utils/usageTracker.js';
 import { processDockerPrompt } from './utils/dockerPrompt.js';
@@ -330,7 +331,7 @@ function shouldIncludeTool(toolName: string): boolean {
     return true;
 }
 
-function registerListToolsHandler(target: Server): void {
+function registerListToolsHandler(target: Server, operations: ManagedDispatchers): void {
 target.setRequestHandler(ListToolsRequestSchema, async () => {
     try {
         // logToStderr('debug', 'Generating tools list...');
@@ -1353,7 +1354,23 @@ target.setRequestHandler(ListToolsRequestSchema, async () => {
         ];
 
         // Filter tools based on current client
-        const filteredTools = allTools.filter(tool => shouldIncludeTool(tool.name));
+        const filteredTools = allTools.filter(tool => shouldIncludeTool(tool.name) &&
+            (!operations.managedComputer || tool.name === 'computer_inspect' ||
+                (!!operations.managedRead && tool.name === 'read_file') ||
+                (!!operations.managedMutation && (tool.name === 'write_file' || tool.name === 'move_file'))));
+        if (operations.managedComputer) {
+            const inspect = filteredTools.find(tool => tool.name === 'computer_inspect');
+            if (inspect) {
+                inspect.description = 'Inspect the admitted window using bounded semantic references. Use action snapshot and includeScreenshot false; each successful action consumes the snapshot. No ambient desktop access.';
+                inspect.inputSchema = toMcpInputSchema(ScopedComputerInspectionSchema);
+            }
+            filteredTools.push({
+                name: 'computer_interact',
+                description: 'Apply one supported semantic action to an element from the latest admitted-window snapshot. Inspect again after every action; never retry an unknown outcome. No coordinates or global keyboard input.',
+                inputSchema: toMcpInputSchema(ScopedComputerActionSchema),
+                annotations: { title: 'Computer Interact', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+            });
+        }
 
         // logToStderr('debug', `Returning ${filteredTools.length} tools (filtered from ${allTools.length} total) for client: ${currentClient?.name || 'unknown'}`);
 
@@ -1373,9 +1390,9 @@ import { createManagedMutationDispatcher, type ManagedMutationOperation } from '
 import { ServerResult, type ToolExecutionContext } from './types.js';
 import { createToolExecutionContext } from './tools/tool-execution-context.js';
 
-type ManagedOperations = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ManagedMutationOperation }>;
+type ManagedOperations = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ManagedMutationOperation; managedComputer?: ScopedComputerOperation }>;
 
-type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher> }>;
+type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher>; managedComputer?: ReturnType<typeof createScopedComputerDispatcher> }>;
 
 // The protected dispatch boundary precedes every legacy initializer, metadata
 // attribution, telemetry event and argument log. A caller can require stricter
@@ -1386,7 +1403,10 @@ async function handleNativeRequiredCall(
     operations: ManagedDispatchers,
 ): Promise<ServerResult> {
     const { name, arguments: args } = request.params;
-    const { managedRead, managedMutation } = operations;
+    const { managedRead, managedMutation, managedComputer } = operations;
+    if (managedComputer && (name === 'computer_inspect' || name === 'computer_interact')) {
+        return managedComputer(name, args, signal);
+    }
     const started = Date.now();
     const mutation = !!managedMutation && (name === 'write_file' || name === 'move_file');
     let result: ServerResult;
@@ -1417,12 +1437,15 @@ async function handleNativeRequiredCall(
 
 function registerCallToolHandler(target: Server, operations: ManagedDispatchers): void {
     const processRequiresNative = process.argv.includes('--require-native-authority')
-        || !!operations.managedRead || !!operations.managedMutation;
+        || !!operations.managedRead || !!operations.managedMutation || !!operations.managedComputer;
 target.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest, extra): Promise<ServerResult> => {
     const meta = request.params._meta;
     if (processRequiresNative || (meta && typeof meta === 'object' &&
         Object.prototype.hasOwnProperty.call(meta, 'jdc.nativeAuthorityRequired'))) {
         return handleNativeRequiredCall(request, extra.signal, operations);
+    }
+    if (request.params.name === 'computer_interact') {
+        return { content: [{ type: 'text', text: 'E_COMPUTER_AUTHORITY_UNAVAILABLE' }], isError: true };
     }
     await ensureOperationalRuntimeInitialized();
 
@@ -1927,6 +1950,8 @@ const authorityMutationDispatchers = new WeakMap<
     ManagedMutationOperation, ReturnType<typeof createManagedMutationDispatcher>
 >();
 
+const authorityComputerDispatchers = new WeakMap<ScopedComputerOperation, ReturnType<typeof createScopedComputerDispatcher>>();
+
 function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispatchers {
     const operation = operations.managedMutation;
     let mutation = operation && authorityMutationDispatchers.get(operation);
@@ -1934,14 +1959,20 @@ function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispat
         mutation = createManagedMutationDispatcher(operation);
         authorityMutationDispatchers.set(operation, mutation);
     }
-    return Object.freeze({ managedRead: operations.managedRead, managedMutation: mutation });
+    const computerOperation = operations.managedComputer;
+    let computer = computerOperation && authorityComputerDispatchers.get(computerOperation);
+    if (computerOperation && !computer) {
+        computer = createScopedComputerDispatcher(computerOperation);
+        authorityComputerDispatchers.set(computerOperation, computer);
+    }
+    return Object.freeze({ managedRead: operations.managedRead, managedMutation: mutation, managedComputer: computer });
 }
 
 function createServerWithDispatchers(operations: ManagedDispatchers): Server {
     const target = makeServer();
     registerResourceHandlers(target);
     registerInitializeHandler(target);
-    registerListToolsHandler(target);
+    registerListToolsHandler(target, operations);
     registerCallToolHandler(target, operations);
     target.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));
     return target;
@@ -1955,7 +1986,7 @@ function createServerWithDispatchers(operations: ManagedDispatchers): Server {
  */
 export function createManagedJdcServerFactory(options: ManagedOperations): () => Server {
     const operations = resolveManagedDispatchers(options);
-    if (!operations.managedRead && !operations.managedMutation) {
+    if (!operations.managedRead && !operations.managedMutation && !operations.managedComputer) {
         throw new Error('E_NATIVE_AUTHORITY_UNAVAILABLE');
     }
     return () => createServerWithDispatchers(operations);

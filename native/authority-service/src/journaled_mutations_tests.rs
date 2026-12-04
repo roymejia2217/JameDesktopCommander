@@ -1780,8 +1780,23 @@ fn exercise_sdk_mutation_plan_with_commit_gate<C>(
         if let Some(op) = op {
             let sequence = initial.sequence.checked_add(index as u64).unwrap();
             let digest = request_digest(ID, 1, sequence, &op).unwrap();
-            execute_sdk_journaled_operation(domain, db, sequence, op, || commit_gate(&conn))
-                .unwrap();
+            if domain.binding.is_some() {
+                let checked = std::cell::Cell::new(false);
+                domain
+                    .execute_domain_mutation(&observed, || {
+                        if checked.replace(true) {
+                            let pending = snapshot();
+                            assert_eq!(pending.phase, Phase::Pending);
+                            assert_eq!(pending.request_digest, digest);
+                        }
+                        commit_gate(&conn)
+                    })
+                    .unwrap();
+                assert!(checked.get());
+            } else {
+                execute_sdk_journaled_operation(domain, db, sequence, op, || commit_gate(&conn))
+                    .unwrap();
+            }
             let state = snapshot();
             assert_eq!(state.phase, Phase::Committed);
             assert_eq!(state.sequence, sequence);
@@ -2808,4 +2823,154 @@ fn domain_read_wire_accepts_only_the_versioned_exact_managed_text_name() {
         bad.extend_from_slice(path.as_bytes());
         assert_eq!(decode_domain_read_request(&bad), None, "{path}");
     }
+}
+
+#[test]
+fn domain_mutation_wire_dispatches_real_requests_with_server_owned_sequence() {
+    use crate::managed_policy::{NativeRootIdentity, RootSpec};
+    use jdc_authority_store::policy_bytes::PolicyBytesStore;
+    use std::cell::Cell;
+    let f = Fixture::new();
+    let root = f.0.join("objects");
+    let db = f.0.join("policy.sqlite3");
+    let held = open_policy_fixture_root(&root).unwrap();
+    let root_ref = "0123456789abcdef0123456789abcdef";
+    let policy = ManagedPolicy::new(vec![RootSpec::new(
+        root_ref.into(),
+        root.to_str().unwrap().into(),
+        NativeRootIdentity::observe(&held).unwrap(),
+        vec![
+            Grant::ReadRegular,
+            Grant::Create,
+            Grant::Append,
+            Grant::Rewrite,
+            Grant::Rename,
+        ],
+    )
+    .unwrap()])
+    .unwrap();
+    let image = PolicyBytesStore::compile_serialized(1, &policy.encode().unwrap()).unwrap();
+    let snapshot = PolicyBytesStore::read_verified_serialized(&image).unwrap();
+    let domain = JournaledDomain::open_policy_fixture(
+        &root,
+        &db,
+        ID,
+        BoundMutationPolicy::from_snapshot(&snapshot, root_ref).unwrap(),
+    )
+    .and_then(JournaledDomain::into_ready)
+    .unwrap();
+    let initial = f.state();
+    let create = sdk_mutation_payload(4, b"/managed/customer-2026.txt", b"ONE");
+    for i in 0..create.len() {
+        assert_eq!(
+            domain.execute_domain_mutation(&create[..i], || true),
+            Err(MutationError::Denied)
+        );
+    }
+    let mut trailing = create.clone();
+    trailing.push(0);
+    for bad in [
+        trailing,
+        sdk_mutation_payload(4, b"/outside.txt", b"NO"),
+        sdk_mutation_payload(4, b"/managed/_hidden.txt", b"NO"),
+        sdk_mutation_payload(4, b"/managed/CON.txt", b"NO"),
+        sdk_mutation_payload(4, b"/managed/a.txt", &[0xff]),
+        sdk_mutation_payload(3, b"/managed/a.txt", b"/outside.txt"),
+        sdk_mutation_payload(99, b"/managed/a.txt", b"NO"),
+    ] {
+        assert_eq!(
+            domain.execute_domain_mutation(&bad, || true),
+            Err(MutationError::Denied)
+        );
+    }
+    assert_eq!(
+        domain.execute_domain_mutation(&create, || false),
+        Err(MutationError::Denied)
+    );
+    assert_eq!(f.state(), initial);
+    for (i, frame, name, bytes) in [
+        (1, create, "customer-2026.txt", b"ONE".as_slice()),
+        (
+            2,
+            sdk_mutation_payload(2, b"/managed/customer-2026.txt", b"-TWO"),
+            "customer-2026.txt",
+            b"ONE-TWO".as_slice(),
+        ),
+        (
+            3,
+            sdk_mutation_payload(1, b"/managed/customer-2026.txt", b"REVISED"),
+            "customer-2026.txt",
+            b"REVISED".as_slice(),
+        ),
+        (
+            4,
+            sdk_mutation_payload(
+                3,
+                b"/managed/customer-2026.txt",
+                b"/managed/customer-final.txt",
+            ),
+            "customer-final.txt",
+            b"REVISED".as_slice(),
+        ),
+    ] {
+        domain.execute_domain_mutation(&frame, || true).unwrap();
+        let state = f.state();
+        assert_eq!(state.sequence, i);
+        assert_eq!(state.phase, Phase::Committed);
+        domain
+            .disclose_read(1, name, &AtomicBool::new(false), |actual| {
+                assert_eq!(actual, bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.state(), state);
+    }
+    assert!(!root.join("customer-2026.txt").exists());
+    let gate_calls = Cell::new(0);
+    let cancelled = sdk_mutation_payload(4, b"/managed/cancelled.txt", b"NEVER");
+    assert_eq!(
+        domain.execute_domain_mutation(&cancelled, || {
+            let call = gate_calls.get();
+            gate_calls.set(call + 1);
+            call == 0
+        }),
+        Err(MutationError::Denied)
+    );
+    assert!(gate_calls.get() >= 2);
+    assert!(!root.join("cancelled.txt").exists());
+    assert_eq!(f.state().sequence, 5);
+    assert_eq!(f.state().phase, Phase::Rejected);
+    let left = sdk_mutation_payload(4, b"/managed/parallel-a.txt", b"A");
+    let right = sdk_mutation_payload(4, b"/managed/parallel-b.txt", b"B");
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        // Both submit against the same owner, with no client sequence.
+        // The journal lock allocates unique consecutive sequence numbers.
+        let a = scope.spawn(|| {
+            barrier.wait();
+            domain.execute_domain_mutation(&left, || true)
+        });
+        let b = scope.spawn(|| {
+            barrier.wait();
+            domain.execute_domain_mutation(&right, || true)
+        });
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+    });
+    assert_eq!(f.bytes("parallel-a.txt"), b"A");
+    assert_eq!(f.bytes("parallel-b.txt"), b"B");
+    assert_eq!(f.state().sequence, 7);
+    domain.state.lock().unwrap().uncertain = true;
+    assert_eq!(
+        domain.execute_domain_mutation(&cancelled, || true),
+        Err(MutationError::RecoveryRequired)
+    );
+    assert_eq!(f.state().sequence, 7);
+    assert!(!root.join("cancelled.txt").exists());
+    let unbound = Fixture::new();
+    assert_eq!(
+        unbound.open().execute_domain_mutation(&cancelled, || true),
+        Err(MutationError::Denied)
+    );
+    assert_eq!(unbound.state().sequence, 0);
 }

@@ -569,7 +569,56 @@ impl JournaledDomain {
         before_commit: impl FnOnce(),
         after_native: impl FnOnce(),
     ) -> Result<(), MutationError> {
-        let digest = request_digest(self.domain, epoch, sequence, &op)?;
+        self.execute_inner(
+            epoch,
+            Some(sequence),
+            op,
+            cancelled,
+            before_commit,
+            after_native,
+        )
+    }
+
+    // A previously authenticated transport supplies only the request bytes
+    // and a live-peer publication gate. The client cannot supply the journal
+    // sequence, epoch, root or native operation capability.
+    fn execute_domain_mutation(
+        &self,
+        payload: &[u8],
+        can_commit: impl Fn() -> bool,
+    ) -> Result<(), MutationError> {
+        if self.binding.is_none() || !can_commit() {
+            return Err(MutationError::Denied);
+        }
+        let op = decode_domain_mutation_request(payload).ok_or(MutationError::Denied)?;
+        let cancelled = AtomicBool::new(false);
+        self.execute_inner(
+            self.epoch,
+            None,
+            op,
+            &cancelled,
+            || {
+                if !can_commit() {
+                    cancelled.store(true, Ordering::Release);
+                }
+            },
+            || {},
+        )
+    }
+
+    fn execute_inner(
+        &self,
+        epoch: u64,
+        requested_sequence: Option<u64>,
+        op: Operation<'_>,
+        cancelled: &AtomicBool,
+        before_commit: impl FnOnce(),
+        after_native: impl FnOnce(),
+    ) -> Result<(), MutationError> {
+        // Preserve the explicit-sequence fixture's preflight validation.
+        if let Some(sequence) = requested_sequence {
+            request_digest(self.domain, epoch, sequence, &op)?;
+        }
         let mut state = self
             .state
             .lock()
@@ -604,8 +653,12 @@ impl JournaledDomain {
         {
             return Err(MutationError::RecoveryRequired);
         }
+        let sequence = snapshot
+            .sequence
+            .checked_add(1)
+            .ok_or(MutationError::RecoveryRequired)?;
         if epoch != self.epoch
-            || snapshot.sequence.checked_add(1) != Some(sequence)
+            || requested_sequence.is_some_and(|requested| requested != sequence)
             || cancelled.load(Ordering::Acquire)
             || self.binding.as_ref().is_some_and(|policy| {
                 !policy.permits(self.native.retained_root(), mutation_grant(&op))
@@ -613,6 +666,7 @@ impl JournaledDomain {
         {
             return Err(MutationError::Denied);
         }
+        let digest = request_digest(self.domain, epoch, sequence, &op)?;
         let ticket = self.native.issue()?;
         // No native staging or mutation before the committed journal intent.
         self.native.require_clear_stage()?;
@@ -688,6 +742,10 @@ fn decode_domain_read_request(payload: &[u8]) -> Option<&str> {
     if path.len() != length || length > 264 {
         return None;
     }
+    decode_managed_text_name(path)
+}
+
+fn decode_managed_text_name(path: &[u8]) -> Option<&str> {
     let name = std::str::from_utf8(path).ok()?.strip_prefix("/managed/")?;
     if !valid_name(name)
         || !name.as_bytes().first()?.is_ascii_alphanumeric()
@@ -696,6 +754,48 @@ fn decode_domain_read_request(payload: &[u8]) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+// Existing mutation wire: tag 1/2/3/4 and two length-prefixed fields.
+// The outer transport has already bounded and attested the complete frame.
+fn decode_domain_mutation_request(payload: &[u8]) -> Option<Operation<'_>> {
+    fn field(input: &[u8], limit: usize) -> Option<(&[u8], &[u8])> {
+        let len = u32::from_be_bytes(input.get(..4)?.try_into().ok()?) as usize;
+        if len > limit {
+            return None;
+        }
+        let tail = input.get(4..)?;
+        Some((tail.get(..len)?, tail.get(len..)?))
+    }
+    let (&tag, rest) = payload.split_first()?;
+    let (path, rest) = field(rest, 264)?;
+    let name = decode_managed_text_name(path)?;
+    let (second, trailing) = field(rest, if tag == 3 { 264 } else { MAX_BYTES })?;
+    if !trailing.is_empty() {
+        return None;
+    }
+    if tag == 3 {
+        return Some(Operation::Rename {
+            from: name,
+            to: decode_managed_text_name(second)?,
+        });
+    }
+    std::str::from_utf8(second).ok()?;
+    match tag {
+        1 => Some(Operation::Rewrite {
+            name,
+            bytes: second,
+        }),
+        2 => Some(Operation::Append {
+            name,
+            bytes: second,
+        }),
+        4 => Some(Operation::Create {
+            name,
+            bytes: second,
+        }),
+        _ => None,
+    }
 }
 
 // The transport owns the authenticated peer and bounded send. Never return
@@ -763,21 +863,29 @@ fn serve_fresh_sdk_mutations(
                 .ok_or(IdentityDenied)?;
             let digest = request_digest(domain.domain, domain.epoch, sequence, &operation)
                 .map_err(|_| IdentityDenied)?;
-            let cancelled = AtomicBool::new(false);
-            domain
-                .execute(
-                    domain.epoch,
-                    sequence,
-                    operation,
-                    &cancelled,
-                    || {
-                        if !custody() || !pipe.commit_allowed(child, sid) {
-                            cancelled.store(true, Ordering::Release);
-                        }
-                    },
-                    || {},
-                )
-                .map_err(|_| IdentityDenied)?;
+            if domain.binding.is_some() {
+                domain
+                    .execute_domain_mutation(&observed, || {
+                        custody() && pipe.commit_allowed(child, sid)
+                    })
+                    .map_err(|_| IdentityDenied)?;
+            } else {
+                let cancelled = AtomicBool::new(false);
+                domain
+                    .execute(
+                        domain.epoch,
+                        sequence,
+                        operation,
+                        &cancelled,
+                        || {
+                            if !custody() || !pipe.commit_allowed(child, sid) {
+                                cancelled.store(true, Ordering::Release);
+                            }
+                        },
+                        || {},
+                    )
+                    .map_err(|_| IdentityDenied)?;
+            }
             let state = snapshot()?;
             if state.phase != Phase::Committed
                 || state.sequence != sequence

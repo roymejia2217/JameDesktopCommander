@@ -247,7 +247,7 @@ test('control-plane causes classify safely without asserting expiry or trusting 
   }
 });
 
-// Official tunnel-client v0.0.19 resets the passive catalog to this shape.
+// Official tunnel-client v0.0.21 resets the passive catalog to this shape.
 // See pkg/healthstate/mcp.go and pkg/mcpclient/protocol_observation.go.
 test('a reset official catalog is unobserved, not an incomplete traversal', () => {
   const snapshot = structuredClone(example);
@@ -267,4 +267,38 @@ test('an explicitly invalidated official catalog remains incomplete', () => {
     retained_count: 0, tool_names: [],
   };
   assert.equal(parseTunnelFunctionalHealth(snapshot).toolDiscovery, 'observed_incomplete');
+});
+
+test('official complete catalog requires consistent bounded traversal evidence', () => {
+  const snapshot = structuredClone(example);
+  const details = snapshot.components.mcp.details;
+  details.evidence = 'same_child';
+  details.tools_list = { ok: true, complete: true, partial: false, limited: false,
+    observed_at: '2026-12-03T12:00:00.123456789Z', retained_count: 1, tool_names: ['read_file'] };
+  assert.equal(parseTunnelFunctionalHealth(snapshot).toolDiscovery, 'observed_complete');
+  for (const patch of [
+    { partial: true }, { limited: true }, { retained_count: 2 },
+    { observed_at: undefined }, { observed_at: 'invalid' },
+    { tool_names: [null] }, { partial: undefined }, { limited: undefined },
+  ]) {
+    const invalid = structuredClone(snapshot);
+    Object.assign(invalid.components.mcp.details.tools_list, patch);
+    assert.equal(parseTunnelFunctionalHealth(invalid).toolDiscovery, 'unverified');
+  }
+  const unknown = structuredClone(snapshot);
+  delete unknown.components.mcp.details.evidence;
+  assert.equal(parseTunnelFunctionalHealth(unknown).toolDiscovery, 'unverified');
+});
+
+test('unsupported transport and unconfigured channel never attest passive discovery', () => {
+  for (const evidence of ['unsupported_transport', 'not_configured']) {
+    const snapshot = structuredClone(example);
+    Object.assign(snapshot.components.mcp.details, { evidence,
+      initialize: { ok: true }, tools_list: { ok: true, complete: true, partial: false,
+        limited: false, observed_at: '2026-12-03T12:00:00Z', retained_count: 1, tool_names: ['read_file'] } });
+    const actual = parseTunnelFunctionalHealth(snapshot);
+    assert.equal(actual.mcpInitializeObserved, null);
+    assert.equal(actual.toolDiscovery, 'unverified');
+    assert.equal(actual.operability.remoteRoundTrip, 'not_observed');
+  }
 });

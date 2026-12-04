@@ -7,8 +7,10 @@ function observation(status = 'ok', code = null) {
     live: true, ready: true,
     components: {
       mcp: { details: {
+        evidence: 'same_child',
         initialize: { ok: true },
-        tools_list: { ok: true, complete: true },
+        tools_list: { ok: true, complete: true, partial: false, limited: false,
+          observed_at: '2026-12-03T12:00:00Z', retained_count: 1, tool_names: ['read_file'] },
       } },
       dispatcher: { details: { active: 0, failures: 0, timeouts: 0 } },
       queue: { details: { depth: 0 } },

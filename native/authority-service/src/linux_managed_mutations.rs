@@ -268,6 +268,29 @@ impl Domain {
         self.policy.issue_read().map_err(|_| MutationError::Denied)
     }
 
+    // Called only by the journal owner while it retains the admitted root,
+    // generation lease and serialization lock. Bytes stay in the authority.
+    pub(super) fn disclose_regular(
+        &self,
+        ticket: &ReadTicket,
+        name: &str,
+        disclose: impl FnOnce(&[u8]) -> Result<(), MutationError>,
+    ) -> Result<(), MutationError> {
+        self.policy.prepare_and_commit_once(ticket, || {
+            let mut file = read_target(&self.root, name)?;
+            let before = file.metadata().map_err(|_| MutationError::Denied)?;
+            let mut bytes = Vec::new();
+            (&mut file).take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)
+                .map_err(|_| MutationError::Denied)?;
+            let after = file.metadata().map_err(|_| MutationError::Denied)?;
+            if bytes.len() > MAX_BYTES || bytes.len() as u64 != before.len()
+                || after.len() != before.len() || after.nlink() != 1 || !after.is_file() {
+                return Err(MutationError::Denied);
+            }
+            Ok(bytes)
+        }, |bytes| disclose(&bytes)).map_err(|_| MutationError::Denied)?
+    }
+
     pub(super) fn require_clear_stage(&self) -> Result<(), MutationError> {
         if self.recovery.load(Ordering::Acquire) {
             return Err(MutationError::RecoveryRequired);

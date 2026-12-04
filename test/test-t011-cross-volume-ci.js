@@ -124,8 +124,15 @@ test('managed Windows host starts only after its issued SDK binds the HTTPS endp
   const ready = scenario.indexOf('Wait-ManagedSdkReady $sdkManagedState $issuerSid');
   const startHost = scenario.indexOf('& $sc start $hostName');
   assert.ok(startBroker >= 0 && ready > startBroker && startHost > ready);
-  assert.ok(sdk.indexOf("await once(endpoint.server, 'listening')") >= 0);
-  assert.ok(sdk.indexOf("renameSync(") > sdk.indexOf("await once(endpoint.server, 'listening')"));
+  const start = sdk.indexOf('await runtime.startManagedMcpListener(endpoint.server, port)');
+  assert.ok(start >= 0 && sdk.indexOf('renameSync(') > start);
+  const runtime = fs.readFileSync(path.join(repo, 'src/security/managed-mcp-http.ts'), 'utf8');
+  const owner = runtime.slice(runtime.indexOf('export async function startManagedMcpListener('));
+  const subscribe = owner.indexOf("once(server, 'listening'");
+  const bind = owner.indexOf("server.listen({ host: '127.0.0.1', port, exclusive: true })");
+  const listening = owner.indexOf('await listening;');
+  const publish = owner.indexOf('return Object.freeze({ port: address.port, close });');
+  assert.ok(subscribe >= 0 && bind > subscribe && listening > bind && publish > listening);
 });
 
 test('managed Linux host credentials are exposed only by a private read-only mount', () => {

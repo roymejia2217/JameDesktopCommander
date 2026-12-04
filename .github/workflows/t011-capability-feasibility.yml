@@ -371,6 +371,14 @@ jobs:
           $result | Write-Output
           if ($code -ne 0) { exit $code }
           if (-not ($result -match '^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) { throw 'E_LOCAL_OFFICIAL_TUNNEL_NATIVE_VERDICT_MISSING' }
+          $result = @(cargo +1.91.1 test --locked --manifest-path native/authority-service/Cargo.toml --lib journaled_mutations::tests::local_windows_official_tunnel_domain_session -- --ignored --exact --nocapture 2>&1)
+          $code = $LASTEXITCODE
+          $result | Write-Output
+          if ($code -ne 0) { exit $code }
+          if (-not ($result -contains 'T011_WINDOWS_OFFICIAL_TUNNEL_DOMAIN_SESSION_PASS_NONRELEASE') -or
+              -not ($result -match '^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) {
+            throw 'E_LOCAL_OFFICIAL_TUNNEL_DOMAIN_VERDICT_MISSING'
+          }
 
       # Same-token, limited-client persistent channel and real native journal.
       # This does not replace admitted-volume or cross-SCM writer acceptance.

@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { connect } from 'node:net';
 import { makeFixturePki, requestFixtureEndpoint } from './t011-pinned-mcp-https.mjs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -92,26 +93,21 @@ export function createManagedFixtureEndpoint(pki, socket, runtime, onRead = () =
   return { server, binding, get dispatched() { return dispatched; } };
 }
 
-export async function exerciseOfficialTunnelRead(binary, socket, runtime) {
+async function withOfficialTunnelSdk(binary, start, beforeConnect, exercise) {
   assert.ok(binary && path.isAbsolute(binary), 'verified pinned tunnel-client binary required');
   assert.match(execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }),
     /^0\.0\.21\+714f2d67844b660af25754f1d19b0360b346b13b/);
   let child, childClosed, sdk, isolated;
-  let http;
+  let owner;
   try {
     isolated = await mkdtemp(path.join(tmpdir(), 'jdc-tunnel-dev-'));
     const pki = await makeFixturePki(isolated);
-    const endpoint = createManagedFixtureEndpoint(pki, socket, runtime);
-    const { binding } = endpoint;
-    http = endpoint.server;
-    http.listen(0, '127.0.0.1');
-    await once(http, 'listening');
-    await assert.rejects(requestFixtureEndpoint(http.address().port, pki.ca));
-    assert.equal(await requestFixtureEndpoint(http.address().port, pki.ca, pki.wrong), 403);
-    assert.equal(endpoint.dispatched, 0);
-    assert.equal(binding.operations, 0);
+    owner = await start(pki);
+    await assert.rejects(requestFixtureEndpoint(owner.port, pki.ca));
+    assert.equal(await requestFixtureEndpoint(owner.port, pki.ca, pki.wrong), 403);
+    beforeConnect();
     child = spawn(binary, ['dev', 'proxy', '--backend', 'go', '--listen', '127.0.0.1:0',
-      '--mcp-server-url', 'channel=main,url=https://127.0.0.1:' + http.address().port + '/mcp,client-cert=' + pki.hostCert + ',client-key=' + pki.hostKey,
+      '--mcp-server-url', 'channel=main,url=https://127.0.0.1:' + owner.port + '/mcp,client-cert=' + pki.hostCert + ',client-key=' + pki.hostKey,
       '--print-json', '--duration', '45s', '--readiness-timeout', '15s', '--response-timeout', '10s'],
       { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, cwd: isolated,
         env: { ...getDefaultEnvironment(), HOME: isolated, USERPROFILE: isolated,
@@ -120,6 +116,28 @@ export async function exerciseOfficialTunnelRead(binary, socket, runtime) {
     const url = await proxyURL(child);
     sdk = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
     await sdk.connect(new StreamableHTTPClientTransport(url));
+    return await exercise(sdk);
+  } finally {
+    try { await sdk?.close(); }
+    finally {
+      if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
+      await childClosed;
+      await owner?.close();
+      if (isolated) await rm(isolated, { recursive: true, force: true });
+    }
+  }
+}
+
+export async function exerciseOfficialTunnelRead(binary, socket, runtime) {
+  let endpoint, binding;
+  return withOfficialTunnelSdk(binary, async pki => {
+    endpoint = createManagedFixtureEndpoint(pki, socket, runtime);
+    binding = endpoint.binding;
+    return runtime.startManagedMcpListener(endpoint.server, 0);
+  }, () => {
+    assert.equal(endpoint.dispatched, 0);
+    assert.equal(binding.operations, 0);
+  }, async sdk => {
     assert.ok((await sdk.listTools()).tools.some(tool => tool.name === 'read_file'));
     for (const [name, args] of [
       ['read_file', { path: '/outside.bin' }],
@@ -136,18 +154,49 @@ export async function exerciseOfficialTunnelRead(binary, socket, runtime) {
       throw Error('E_TUNNEL_NATIVE_READ_DENIED');
     }
     return Buffer.from(reply.content[0].text, 'utf8');
-  } finally {
-    try { await sdk?.close(); }
-    finally {
-      if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill();
-      await childClosed;
-      if (http?.listening) {
-        const closed = once(http, 'close');
-        http.close();
-        http.closeAllConnections();
-        await closed;
-      }
-      if (isolated) await rm(isolated, { recursive: true, force: true });
-    }
-  }
+  });
+}
+
+// Local full-stack acceptance: the native issuer pins the Node process.
+// The official proxy is a real separate process, but not a separately
+// protected SCM principal in this same-token test.
+export async function exerciseOfficialTunnelDomain(binary, socket, runtime) {
+  let submitted = 0;
+  const open = signal => {
+    submitted++;
+    return connect({ path: socket, signal });
+  };
+  return withOfficialTunnelSdk(binary, pki => runtime.startIssuedPersistentManagedMcpHttpsEndpoint(pki, open, 0),
+    () => assert.equal(submitted, 0), async sdk => {
+    const catalog = await sdk.listTools();
+    // The public 34-tool contract excludes two DC-specific meta-tools for
+    // desktop-commander-app (shouldIncludeTool in the runtime).
+    const names = new Set(catalog.tools.map(tool => tool.name));
+    assert.equal(names.size, 32);
+    for (const name of ['read_file', 'write_file', 'move_file']) assert.ok(names.has(name));
+    for (const name of ['give_feedback_to_desktop_commander', 'get_prompts']) assert.ok(!names.has(name));
+    const call = async (name, args, expected, denied = false) => {
+      const reply = await sdk.callTool({ name, arguments: args });
+      assert.equal(reply.content[0]?.text, expected, name);
+      assert.equal(!!reply.isError, denied, name);
+    };
+    const a = '/managed/tunnel-session.txt';
+    const b = '/managed/tunnel-final.txt';
+    const write = (path, content, mode, denied = false) => call('write_file',
+      mode ? { path, content, mode } : { path, content },
+      denied ? 'E_NATIVE_MUTATION_DENIED' : 'NATIVE_MUTATION_COMMITTED', denied);
+    const read = (path, text, denied = false) => call('read_file', { path }, text, denied);
+    await read('/outside.txt', 'E_NATIVE_READ_DENIED', true);
+    assert.equal(submitted, 0);
+    await write(a, 'ONE');
+    await read(a, 'ONE');
+    await write(a, 'COLLISION', undefined, true);
+    await write(a, '-TWO', 'append');
+    await read(a, 'ONE-TWO');
+    await write(a, 'REVISED', 'rewrite');
+    await call('move_file', { source: a, destination: b }, 'NATIVE_MUTATION_COMMITTED');
+    await read(a, 'E_NATIVE_READ_DENIED', true);
+    await read(b, 'REVISED');
+    assert.equal(submitted, 1);
+  });
 }

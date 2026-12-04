@@ -280,6 +280,12 @@ jobs:
       - name: Restore locked UI bridge dependencies
         run: dotnet restore .\DesktopCommander.UiBridge\DesktopCommander.UiBridge.csproj --locked-mode
 
+      - name: Restore locked semantic action tests
+        run: dotnet restore .\DesktopCommander.UiBridge.Tests\DesktopCommander.UiBridge.Tests.csproj --locked-mode
+
+      - name: Test semantic action session contracts
+        run: dotnet test .\DesktopCommander.UiBridge.Tests\DesktopCommander.UiBridge.Tests.csproj -c Release --no-restore --filter 'TestCategory!=InteractiveDesktop' --verbosity minimal
+
       - name: Publish Windows UI bridge
         shell: pwsh
         run: |

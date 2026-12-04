@@ -32,28 +32,13 @@ internal sealed partial class UiSnapshotService
 
     public SnapshotDto Capture(BridgeRequest request)
     {
-        var maxDepth = Clamp(request.MaxDepth ?? DefaultMaxDepth, 1, 8, nameof(request.MaxDepth));
-        var maxElements = Clamp(request.MaxElements ?? DefaultMaxElements, 1, 500, nameof(request.MaxElements));
-        var screenshotMaxWidth = Clamp(
-            request.ScreenshotMaxWidth ?? DefaultScreenshotMaxWidth,
-            320,
-            1920,
-            nameof(request.ScreenshotMaxWidth));
-        var includeScreenshot = request.IncludeScreenshot ?? true;
-
+        var options = CaptureOptions.Parse(request);
         var health = GetHealth();
         if (!health.Ready)
-        {
-            throw new BridgeException(
-                "INTERACTIVE_SESSION_UNAVAILABLE",
-                "The UI bridge is not running in an interactive Windows user session.");
-        }
-
+            throw new BridgeException("INTERACTIVE_SESSION_UNAVAILABLE", "The UI bridge is not running in an interactive Windows user session.");
         var hwnd = NativeMethods.GetForegroundWindow();
         if (hwnd == nint.Zero)
-        {
             throw new BridgeException("NO_FOREGROUND_WINDOW", "Windows has no foreground window.");
-        }
 
         using var automation = new UIA3Automation();
         AutomationElement root;
@@ -65,7 +50,36 @@ internal sealed partial class UiSnapshotService
         {
             throw new BridgeException("UIA_ROOT_FAILURE", "Unable to resolve the foreground window through UI Automation.", ex);
         }
+        return CaptureTree(options, automation, root, health.SessionId, null);
+    }
 
+    // Only the trusted action owner supplies the retained UIA root and lifetime.
+    // The public v1 pipe never receives or returns these native targets.
+    internal BoundSemanticSnapshot CaptureBound(BridgeRequest request, UIA3Automation automation,
+        AutomationElement root, int sessionId)
+    {
+        var targets = new Dictionary<string, ISemanticActionTarget>(StringComparer.Ordinal);
+        var options = CaptureOptions.Parse(request with { IncludeScreenshot = false });
+        var snapshot = CaptureTree(options, automation, root, sessionId,
+            (id, element) => targets.Add(id, new FlaUiSemanticTarget(automation, root, element)));
+        return new BoundSemanticSnapshot(snapshot, targets);
+    }
+
+    private sealed record CaptureOptions(int MaxDepth, int MaxElements, int ScreenshotMaxWidth, bool IncludeScreenshot)
+    {
+        internal static CaptureOptions Parse(BridgeRequest request)
+        {
+            var maxDepth = Clamp(request.MaxDepth ?? DefaultMaxDepth, 1, 8, nameof(request.MaxDepth));
+            var maxElements = Clamp(request.MaxElements ?? DefaultMaxElements, 1, 500, nameof(request.MaxElements));
+            var width = Clamp(request.ScreenshotMaxWidth ?? DefaultScreenshotMaxWidth, 320, 1920, nameof(request.ScreenshotMaxWidth));
+            return new CaptureOptions(maxDepth, maxElements, width, request.IncludeScreenshot ?? true);
+        }
+    }
+
+    private static SnapshotDto CaptureTree(CaptureOptions options, UIA3Automation automation,
+        AutomationElement root, int sessionId, Action<string, AutomationElement>? retain)
+    {
+        var (maxDepth, maxElements, screenshotMaxWidth, includeScreenshot) = options;
         var snapshotId = Guid.NewGuid().ToString("N");
         var elements = new List<UiElementDto>(Math.Min(maxElements, 128));
         var walker = automation.TreeWalkerFactory.GetControlViewWalker();
@@ -88,7 +102,7 @@ internal sealed partial class UiSnapshotService
         return new SnapshotDto(
             SnapshotId: snapshotId,
             CapturedAt: DateTimeOffset.UtcNow,
-            SessionId: health.SessionId,
+            SessionId: sessionId,
             ForegroundProcessId: processId,
             ForegroundProcessName: NullIfEmpty(processName),
             ForegroundTitle: NullIfEmpty(foregroundTitle),
@@ -107,6 +121,7 @@ internal sealed partial class UiSnapshotService
 
             var id = $"e{nextId++}";
             elements.Add(ToElementDto(element, id, depth, parentId));
+            retain?.Invoke(id, element);
 
             if (depth >= maxDepth)
             {
@@ -272,6 +287,8 @@ internal sealed partial class UiSnapshotService
         internal static partial nint GetForegroundWindow();
     }
 }
+
+internal sealed record BoundSemanticSnapshot(SnapshotDto Snapshot, IReadOnlyDictionary<string, ISemanticActionTarget> Targets);
 
 internal sealed class BridgeException : Exception
 {

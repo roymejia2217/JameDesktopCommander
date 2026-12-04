@@ -47,7 +47,7 @@ const ScreenshotSchema = z.object({
     height: z.number().int().positive().max(4320),
 });
 
-const SnapshotSchema = z.object({
+export const SnapshotSchema = z.object({
     snapshotId: z.string().regex(/^[a-f0-9]{32}$/),
     capturedAt: z.string().datetime({ offset: true }),
     sessionId: z.number().int().positive(),

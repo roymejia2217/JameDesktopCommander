@@ -25,12 +25,12 @@ try {
     return n;
   });
   assert.notEqual(control, port);
-  const { createJdcServer } = await import('../../../dist/server.js');
+  const runtime = await import('../../../dist/server.js');
   const pki = { ca: read('ca.pem'), host: { cert: read('host.pem') },
     server: { cert: read('server.pem'), key: read('server.key') } };
   let resolveRead;
   const completed = new Promise(resolve => { resolveRead = resolve; });
-  const endpoint = createManagedFixtureEndpoint(pki, pipe, createJdcServer, resolveRead);
+  const endpoint = createManagedFixtureEndpoint(pki, pipe, runtime, resolveRead);
   let timer;
   try {
     endpoint.server.listen(port, '127.0.0.1');

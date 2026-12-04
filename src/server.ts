@@ -1,4 +1,9 @@
 import path from 'path';
+import { createMcpHttpRequestHandler, createPinnedMcpHttpsServer, type ManagedMcpTls } from './security/managed-mcp-http.js';
+export { createMcpHttpRequestHandler, createPinnedMcpHttpsServer };
+import { readIssuedNativeBytes, createIssuedNativeReadOperation, createIssuedNativeMutationOperation, type IssuedChannel } from './security/issued-native-channel.js';
+export { readIssuedNativeBytes, createIssuedNativeReadOperation, createIssuedNativeMutationOperation };
+export { exchangeIssuedMutation, encodeIssuedMutation } from './security/issued-native-channel.js';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
     CallToolRequestSchema,
@@ -1962,6 +1967,38 @@ export function createManagedJdcServerFactory(options: ManagedOperations): () =>
  */
 export function createJdcServer(options: ManagedOperations = {}): Server {
     return createServerWithDispatchers(resolveManagedDispatchers(options));
+}
+
+/**
+ * Managed HTTPS runtime composition. Both the host credentials and enrolled
+ * broker operations are startup dependencies supplied by a protected launcher.
+ * Does not listen automatically, provision keys or authenticate OS provenance.
+ */
+export function createManagedMcpHttpsEndpoint(pki: ManagedMcpTls, operations: ManagedOperations) {
+    const createSession = createManagedJdcServerFactory(operations);
+    return createPinnedMcpHttpsServer(pki, createMcpHttpRequestHandler(createSession));
+}
+
+/**
+ * Startup-only composition of the protected launcher-issued native channels.
+ * The caller is responsible for endpoint custody, OS admission and recovery.
+ * No request can supply a native socket name or replace an authority.
+ */
+export function createIssuedManagedMcpHttpsEndpoint(pki: ManagedMcpTls, channels: Readonly<{
+    read?: Readonly<{ approvedPath: string; open: IssuedChannel }>;
+    mutation?: Readonly<{ open: IssuedChannel; acknowledge: boolean }>;
+}>) {
+    const read = channels.read;
+    const mutation = channels.mutation;
+    const openRead = read?.open;
+    return createManagedMcpHttpsEndpoint(pki, {
+        managedRead: read && openRead
+            ? createIssuedNativeReadOperation(read.approvedPath, signal => readIssuedNativeBytes(openRead, 7000, signal))
+            : undefined,
+        managedMutation: mutation
+            ? createIssuedNativeMutationOperation(mutation.open, 25000, mutation.acknowledge)
+            : undefined,
+    });
 }
 
 export const server = createJdcServer();

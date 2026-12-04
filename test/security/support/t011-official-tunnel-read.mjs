@@ -3,14 +3,13 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { makeFixturePki, createPinnedFixtureServer, requestFixtureEndpoint } from './t011-pinned-mcp-https.mjs';
+import { makeFixturePki, requestFixtureEndpoint } from './t011-pinned-mcp-https.mjs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createIssuedJdcReadFixture } from './t011-issued-sdk-native-read.mjs';
 
 async function proxyURL(child) {
@@ -44,13 +43,13 @@ async function proxyURL(child) {
   });
 }
 
-export async function verifyPinnedMcpChannel() {
+export async function verifyPinnedMcpChannel(runtime) {
   const dir = await mkdtemp(path.join(tmpdir(), 'jdc-mtls-'));
   let server;
   try {
     const pki = await makeFixturePki(dir);
     let dispatched = 0;
-    server = createPinnedFixtureServer(pki, (_req, res) => { dispatched++; res.writeHead(200).end(); });
+    server = runtime.createPinnedMcpHttpsServer(pki, (_req, res) => { dispatched++; res.writeHead(200).end(); });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const port = server.address().port;
@@ -72,33 +71,28 @@ export async function verifyPinnedMcpChannel() {
 
 // Independent listener: the root-issued Node process must not launch or
 // own the official host. A read result is observed only after HTTP finish.
-export function createManagedFixtureEndpoint(pki, socket, createJdcServer, onRead = () => {}) {
-  const binding = createIssuedJdcReadFixture(socket, 7000);
+export function createManagedFixtureEndpoint(pki, socket, runtime, onRead = () => {}) {
+  const binding = createIssuedJdcReadFixture(socket, runtime, 7000);
   let dispatched = 0;
-  const server = createPinnedFixtureServer(pki, async (req, res) => {
-    dispatched++;
-    if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
+  // Read-only test instrumentation observes the exact response. The shipping
+  // transport module owns TLS verification and the SDK connection lifecycle.
+  const handle = runtime.createMcpHttpRequestHandler(res => {
     let read;
-    const mcp = createJdcServer({ managedRead: async (request, signal) => {
+    res.once('finish', () => { if (read !== undefined) onRead(read); });
+    return runtime.createJdcServer({ managedRead: async (request, signal) => {
       const result = await binding.managedRead(request, signal);
       if (result.status === 'read') read = result.text;
       return result;
     } });
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    res.once('finish', () => { if (read !== undefined) onRead(read); });
-    res.once('close', () => { void mcp.close().catch(() => {}); });
-    try {
-      await mcp.connect(transport);
-      await transport.handleRequest(req, res);
-    } catch {
-      if (!res.headersSent) res.writeHead(500);
-      res.end();
-    }
+  });
+  const server = runtime.createPinnedMcpHttpsServer(pki, (req, res) => {
+    dispatched++;
+    handle(req, res);
   });
   return { server, binding, get dispatched() { return dispatched; } };
 }
 
-export async function exerciseOfficialTunnelRead(binary, socket, createJdcServer) {
+export async function exerciseOfficialTunnelRead(binary, socket, runtime) {
   assert.ok(binary && path.isAbsolute(binary), 'verified pinned tunnel-client binary required');
   assert.match(execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }),
     /^0\.0\.19\+01d67bb4da0d8359b808b4761f8db171ab682cd7/);
@@ -107,7 +101,7 @@ export async function exerciseOfficialTunnelRead(binary, socket, createJdcServer
   try {
     isolated = await mkdtemp(path.join(tmpdir(), 'jdc-tunnel-dev-'));
     const pki = await makeFixturePki(isolated);
-    const endpoint = createManagedFixtureEndpoint(pki, socket, createJdcServer);
+    const endpoint = createManagedFixtureEndpoint(pki, socket, runtime);
     const { binding } = endpoint;
     http = endpoint.server;
     http.listen(0, '127.0.0.1');

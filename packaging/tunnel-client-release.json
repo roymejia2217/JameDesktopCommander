@@ -1,14 +1,14 @@
 {
   "source": "openai/tunnel-client",
-  "version": "0.0.19",
+  "version": "0.0.21",
   "targets": {
     "win32-x64": {
-      "archive": "tunnel-client-v0.0.19-windows-amd64.zip",
-      "sha256": "1d0ecc3a54f2a51e27a635ac155f40fbb95df58c52cdeddf6c75532cc0bbeb25"
+      "archive": "tunnel-client-v0.0.21-windows-amd64.zip",
+      "sha256": "2faf80ae62b58485fcef534cd3f78cd8b82e71cb04d14c2a5c73dbb4eb6c575a"
     },
     "linux-x64": {
-      "archive": "tunnel-client-v0.0.19-linux-amd64.zip",
-      "sha256": "9ee9448592345a9dd1517fb79791ab54d24f051142eb92bcbe8cd355effc9142"
+      "archive": "tunnel-client-v0.0.21-linux-amd64.zip",
+      "sha256": "9e91a539e3ae1c436d499f216a1d7514b3c86cc7779032f41b2a05821d74b03a"
     }
   }
 }

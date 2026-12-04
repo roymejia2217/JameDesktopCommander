@@ -13,7 +13,7 @@ test('official tunnel health exit 2 preserves observed degradation and exit 0 pr
   const binary = process.env.JDC_T011_OFFICIAL_TUNNEL_BIN;
   assert.ok(binary && path.isAbsolute(binary), 'verified pinned official client required');
   assert.match(execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }),
-    /^0\.0\.19\+01d67bb4da0d8359b808b4761f8db171ab682cd7/);
+    /^0\.0\.21\+714f2d67844b660af25754f1d19b0360b346b13b/);
   const dir = await mkdtemp(path.join(tmpdir(), 'jdc-official-health-'));
   let poll = 0;
   const requests = [];

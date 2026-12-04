@@ -278,7 +278,7 @@ jobs:
       - name: Set up pinned Go for managed official host acceptance
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
           cache: false
 
       - name: Prepare exact official host and control-plane acceptance
@@ -291,17 +291,17 @@ jobs:
           test ! -e "$root"
           test ! -L "$root"
           mkdir "$root"
-          archive="$root/tunnel-client-v0.0.19-linux-amd64.zip"
-          curl --fail --location --retry 3 --max-time 120 --output "$archive" 'https://github.com/openai/tunnel-client/releases/download/v0.0.19/tunnel-client-v0.0.19-linux-amd64.zip'
+          archive="$root/tunnel-client-v0.0.21-linux-amd64.zip"
+          curl --fail --location --retry 3 --max-time 120 --output "$archive" 'https://github.com/openai/tunnel-client/releases/download/v0.0.21/tunnel-client-v0.0.21-linux-amd64.zip'
           node scripts/verify-tunnel-client-release.mjs linux-x64 "$archive"
           unzip -q "$archive" -d "$root"
           chmod 0755 "$root/tunnel-client"
-          "$root/tunnel-client" --version | grep '^0\.0\.19'
+          "$root/tunnel-client" --version | grep '^0\.0\.21'
           upstream="$root/upstream"
           git init "$upstream"
-          git -C "$upstream" fetch --depth=1 https://github.com/openai/tunnel-client.git 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          git -C "$upstream" fetch --depth=1 https://github.com/openai/tunnel-client.git 714f2d67844b660af25754f1d19b0360b346b13b
           git -C "$upstream" checkout --detach FETCH_HEAD
-          test "$(git -C "$upstream" rev-parse HEAD)" = 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          test "$(git -C "$upstream" rev-parse HEAD)" = 714f2d67844b660af25754f1d19b0360b346b13b
           mkdir "$upstream/testsupport/jdcmanagedacceptance"
           cp test/security/managed_tunnel_plane_test.go test/security/managed_tunnel_e2e_test.go test/security/managed_tunnel_native_read_test.go "$upstream/testsupport/jdcmanagedacceptance/"
           (
@@ -357,8 +357,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'jdc-t011-official-tunnel-client'
           New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
-          $archive = Join-Path $root 'tunnel-client-v0.0.19-windows-amd64.zip'
-          Invoke-WebRequest -Uri 'https://github.com/openai/tunnel-client/releases/download/v0.0.19/tunnel-client-v0.0.19-windows-amd64.zip' -OutFile $archive
+          $archive = Join-Path $root 'tunnel-client-v0.0.21-windows-amd64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/openai/tunnel-client/releases/download/v0.0.21/tunnel-client-v0.0.21-windows-amd64.zip' -OutFile $archive
           node scripts/verify-tunnel-client-release.mjs win32-x64 $archive
           if ($LASTEXITCODE -ne 0) { throw 'Official Windows tunnel archive rejected' }
           Expand-Archive -LiteralPath $archive -DestinationPath $root
@@ -415,10 +415,10 @@ jobs:
           if (Test-Path -LiteralPath $upstream) { throw 'Upstream fixture preexists' }
           git init $upstream
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C $upstream fetch --depth=1 https://github.com/openai/tunnel-client.git 01d67bb4da0d8359b808b4761f8db171ab682cd7
+          git -C $upstream fetch --depth=1 https://github.com/openai/tunnel-client.git 714f2d67844b660af25754f1d19b0360b346b13b
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $upstream checkout --detach FETCH_HEAD
-          if ($LASTEXITCODE -ne 0 -or (git -C $upstream rev-parse HEAD) -ne '01d67bb4da0d8359b808b4761f8db171ab682cd7') { throw 'Wrong upstream source' }
+          if ($LASTEXITCODE -ne 0 -or (git -C $upstream rev-parse HEAD) -ne '714f2d67844b660af25754f1d19b0360b346b13b') { throw 'Wrong upstream source' }
           $target = Join-Path $upstream 'testsupport/jdcmanagedacceptance'
           New-Item -ItemType Directory -Path $target | Out-Null
           Copy-Item test/security/managed_tunnel_plane_test.go,test/security/managed_tunnel_windows_read_test.go $target

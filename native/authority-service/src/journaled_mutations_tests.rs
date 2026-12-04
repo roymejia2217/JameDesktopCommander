@@ -1227,54 +1227,110 @@ fn local_real_jdc_sdk_to_journaled_native_mutations() {
         process::Command,
     };
 
-    let f = Fixture::new();
-    let domain = f.open();
-    let socket = f.0.join("proof.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let home = f.0.join("client-state");
-    fs::create_dir(&home).unwrap();
-    let node = PathBuf::from(std::env::var_os("JDC_T011_NODE").expect("absolute Node executable"));
-    assert!(node.is_absolute());
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test/security/support/t011-issued-sdk-native-mutations.mjs")
-        .canonicalize()
+    for session in [false, true] {
+        let f = Fixture::new();
+        let domain = if session {
+            use crate::managed_policy::{NativeRootIdentity, RootSpec};
+            use jdc_authority_store::policy_bytes::PolicyBytesStore;
+            let root = f.0.join("objects");
+            let held = open_policy_fixture_root(&root).unwrap();
+            let root_ref = "0123456789abcdef0123456789abcdef";
+            let policy = ManagedPolicy::new(vec![RootSpec::new(
+                root_ref.into(),
+                root.to_str().unwrap().into(),
+                NativeRootIdentity::observe(&held).unwrap(),
+                vec![
+                    Grant::ReadRegular,
+                    Grant::Create,
+                    Grant::Append,
+                    Grant::Rewrite,
+                    Grant::Rename,
+                ],
+            )
+            .unwrap()])
+            .unwrap();
+            let image = PolicyBytesStore::compile_serialized(1, &policy.encode().unwrap()).unwrap();
+            let snapshot = PolicyBytesStore::read_verified_serialized(&image).unwrap();
+            JournaledDomain::open_policy_fixture(
+                &root,
+                &f.0.join("policy.sqlite3"),
+                ID,
+                BoundMutationPolicy::from_snapshot(&snapshot, root_ref).unwrap(),
+            )
+            .unwrap()
+        } else {
+            f.open()
+        }
+        .into_ready()
         .unwrap();
-    let mut child = LocalIssuedChild(
-        Command::new(node)
-            .arg(script)
-            .arg(&socket)
-            .arg(&home)
-            .spawn()
-            .unwrap(),
-    );
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id() as libc::pid_t, 0u32) };
-    assert!(raw >= 0 && raw <= i64::from(i32::MAX));
-    let pinned = unsafe { OwnedFd::from_raw_fd(raw as i32) };
-    exercise_sdk_mutation_plan(
-        &domain,
-        &f.0.join("objects"),
-        &f.0.join("policy.sqlite3"),
-        &listener,
-        &pinned,
-        crate::peer_policy::KernelPeer {
-            pid: child.0.id() as i32,
-            uid: unsafe { libc::geteuid() },
-            gid: unsafe { libc::getegid() },
-        },
-        false,
-    );
-    assert!(
-        sdk_ready(pinned.as_raw_fd(), libc::POLLIN, 10000),
-        "issued SDK did not finish"
-    );
-    assert!(child.0.wait().unwrap().success());
-    assert!(
-        !sdk_ready(listener.as_raw_fd(), libc::POLLIN, 0),
-        "unexpected retry"
-    );
-    assert!(!f.0.join("objects/report.txt").exists());
-    assert_eq!(f.bytes("final.txt"), b"REWRITE-LOST");
-    assert_eq!(f.state().sequence, 5);
+        let socket = f.0.join("proof.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let home = f.0.join("client-state");
+        fs::create_dir(&home).unwrap();
+        let node =
+            PathBuf::from(std::env::var_os("JDC_T011_NODE").expect("absolute Node executable"));
+        assert!(node.is_absolute());
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/security/support/t011-issued-sdk-native-mutations.mjs")
+            .canonicalize()
+            .unwrap();
+        let mut command = Command::new(node);
+        command.arg(script).arg(&socket).arg(&home);
+        if session {
+            command.arg("--local-domain-session");
+        }
+        let mut child = LocalIssuedChild(command.spawn().unwrap());
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id() as libc::pid_t, 0u32) };
+        assert!(raw >= 0 && raw <= i64::from(i32::MAX));
+        let pinned = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        if session {
+            let peer = crate::peer_policy::KernelPeer {
+                pid: child.0.id() as i32,
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+            };
+            for _ in 0..9 {
+                assert!(sdk_ready(listener.as_raw_fd(), libc::POLLIN, 10000));
+                let conn = listener.accept().unwrap().0;
+                domain
+                    .serve_unix_request(conn, peer, |conn| linux_sdk_commit_allowed(conn, &pinned))
+                    .unwrap();
+            }
+            assert!(sdk_ready(pinned.as_raw_fd(), libc::POLLIN, 10000));
+            assert!(child.0.wait().unwrap().success());
+            assert!(!sdk_ready(listener.as_raw_fd(), libc::POLLIN, 0));
+            assert_eq!(f.bytes("session-final.txt"), b"REVISED");
+            assert!(!f.0.join("objects/session-2026.txt").exists());
+            assert_eq!(f.state().sequence, 5);
+            assert_eq!(f.state().phase, Phase::Committed);
+            continue;
+        }
+        exercise_sdk_mutation_plan(
+            &domain,
+            &f.0.join("objects"),
+            &f.0.join("policy.sqlite3"),
+            &listener,
+            &pinned,
+            crate::peer_policy::KernelPeer {
+                pid: child.0.id() as i32,
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+            },
+            false,
+        );
+        assert!(
+            sdk_ready(pinned.as_raw_fd(), libc::POLLIN, 10000),
+            "issued SDK did not finish"
+        );
+        assert!(child.0.wait().unwrap().success());
+        assert!(
+            !sdk_ready(listener.as_raw_fd(), libc::POLLIN, 0),
+            "unexpected retry"
+        );
+        assert!(!f.0.join("objects/report.txt").exists());
+        assert_eq!(f.bytes("final.txt"), b"REWRITE-LOST");
+        assert_eq!(f.state().sequence, 5);
+    }
     println!("T011_LINUX_LOCAL_SDK_NATIVE_JOURNAL_EXACT_BYTES_PASS_NONRELEASE");
 }
 
@@ -1655,7 +1711,7 @@ fn hosted_peer_gate(
 }
 #[cfg(target_os = "linux")]
 fn exercise_sdk_mutation_plan(
-    domain: &JournaledDomain,
+    domain: &ReadyDomain,
     root: &Path,
     db: &Path,
     listener: &std::os::unix::net::UnixListener,
@@ -1670,14 +1726,16 @@ fn exercise_sdk_mutation_plan(
     } else {
         None
     };
-    let mut receive = || {
-        let mut conn = first.take().unwrap_or_else(|| {
+    let mut accept = || {
+        first.take().unwrap_or_else(|| {
             assert!(
                 sdk_ready(listener.as_raw_fd(), libc::POLLIN, 10000),
                 "issued SDK request missing"
             );
             listener.accept().unwrap().0
-        });
+        })
+    };
+    let receive = |mut conn: std::os::unix::net::UnixStream| {
         let peer = observe_kernel_peer(&conn).unwrap();
         assert_eq!(peer, expected_peer);
         assert!(sdk_alive(pinned));
@@ -1697,36 +1755,18 @@ fn exercise_sdk_mutation_plan(
             if hosted && (2..=5).contains(&index) {
                 let before = Journal::open_existing(db, ID).unwrap().snapshot().unwrap();
                 for _ in 0..if index == 5 { 2 } else { 1 } {
-                    let (conn, payload) = receive();
-                    assert!(linux_sdk_commit_allowed(&conn, pinned));
-                    serve_domain_read(
-                        domain,
-                        &payload,
-                        |bytes| {
-                            if !linux_sdk_commit_allowed(&conn, pinned) {
-                                return Err(crate::IdentityDenied);
-                            }
-                            crate::linux_read_disclosure::disclose_bounded(
-                                &conn,
-                                bytes,
-                                Duration::from_secs(3),
-                            )
-                        },
-                        || {
-                            if !linux_sdk_commit_allowed(&conn, pinned) {
-                                return Err(crate::IdentityDenied);
-                            }
-                            (&conn).write_all(b"D").map_err(|_| crate::IdentityDenied)
-                        },
-                    )
-                    .unwrap();
+                    domain
+                        .serve_unix_request(accept(), expected_peer, |conn| {
+                            linux_sdk_commit_allowed(conn, pinned)
+                        })
+                        .unwrap();
                     assert_eq!(
                         Journal::open_existing(db, ID).unwrap().snapshot().unwrap(),
                         before
                     );
                 }
             }
-            receive()
+            receive(accept())
         },
         |conn, byte| conn.write_all(&[byte]).unwrap(),
         || sdk_alive(pinned),
@@ -2250,7 +2290,12 @@ fn local_windows_real_sdk_fresh_protected_mutation_channel() {
     assert!(node.is_absolute() && node.is_file() && script.is_file());
     let sid = observe_process_sid().unwrap();
     let system = std::env::var("SystemRoot").unwrap();
-    for (wrong_connector, bound_read) in [(false, false), (false, true), (true, false)] {
+    for (wrong_connector, bound_read, session) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
         let f = Fixture::new();
         let domain = if bound_read {
             use crate::managed_policy::{NativeRootIdentity, RootSpec};
@@ -2304,7 +2349,9 @@ fn local_windows_real_sdk_fresh_protected_mutation_channel() {
             script.display(),
             name,
             home.display(),
-            if bound_read {
+            if session {
+                "--fresh-domain-session"
+            } else if bound_read {
                 "--fresh-domain-read"
             } else {
                 "--fresh-channel"
@@ -2346,6 +2393,27 @@ fn local_windows_real_sdk_fresh_protected_mutation_channel() {
             assert!(!f.0.join("objects/report.txt").exists());
             assert!(!f.0.join("objects/final.txt").exists());
             assert!(!f.0.join("objects/ungranted.txt").exists());
+            continue;
+        }
+        let domain = domain.into_ready().unwrap();
+        if session {
+            // Bounded test-owned request budget; no expected name, content
+            // or operation ordering in the native session dispatcher.
+            for _ in 0..9 {
+                domain
+                    .serve_pipe_request(&pipe, child.process_handle(), &sid, || unsafe {
+                        WaitForSingleObject(child.process_handle().as_raw_handle(), 0)
+                            == WAIT_TIMEOUT
+                    })
+                    .unwrap();
+            }
+            drop(pipe);
+            child.wait_for_exit(Duration::from_secs(10)).unwrap();
+            assert_eq!(child.exit_code(), Ok(0));
+            assert_eq!(f.bytes("session-final.txt"), b"REVISED");
+            assert!(!f.0.join("objects/session-2026.txt").exists());
+            assert_eq!(f.state().sequence, 5);
+            assert_eq!(f.state().phase, Phase::Committed);
             continue;
         }
         super::serve_fresh_sdk_mutations(
@@ -2960,12 +3028,98 @@ fn domain_mutation_wire_dispatches_real_requests_with_server_owned_sequence() {
     assert_eq!(f.bytes("parallel-a.txt"), b"A");
     assert_eq!(f.bytes("parallel-b.txt"), b"B");
     assert_eq!(f.state().sequence, 7);
+    let reply_count = Cell::new(0);
+    let create = sdk_mutation_payload(4, b"/managed/session.txt", b"SESSION");
+    domain
+        .serve_request(
+            &create,
+            || true,
+            |reply| {
+                reply_count.set(reply_count.get() + 1);
+                assert_eq!(reply, DomainReply::Committed);
+                assert_eq!(f.state().sequence, 8);
+                assert_eq!(f.state().phase, Phase::Committed);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let read = |path: &[u8]| {
+        let mut frame = vec![5, 1];
+        frame.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        frame.extend_from_slice(path);
+        frame
+    };
+    let committed = f.state();
+    domain
+        .serve_request(
+            &read(b"/managed/session.txt"),
+            || true,
+            |reply| {
+                reply_count.set(reply_count.get() + 1);
+                assert_eq!(reply, DomainReply::Read(b"SESSION"));
+                Ok(())
+            },
+        )
+        .unwrap();
+    for bad in [
+        read(b"/managed/missing.txt"),
+        vec![99],
+        read(b"/outside.txt"),
+    ] {
+        domain
+            .serve_request(
+                &bad,
+                || true,
+                |reply| {
+                    reply_count.set(reply_count.get() + 1);
+                    assert_eq!(reply, DomainReply::Denied);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(f.state(), committed);
+    assert_eq!(reply_count.get(), 5);
+    assert!(domain
+        .serve_request(&create, || false, |_| panic!("lost peer received reply"))
+        .is_err());
+    assert_eq!(f.state(), committed);
+    let failed = Cell::new(0);
+    assert!(domain
+        .serve_request(
+            &read(b"/managed/session.txt"),
+            || true,
+            |_| {
+                failed.set(failed.get() + 1);
+                Err(crate::IdentityDenied)
+            }
+        )
+        .is_err());
+    assert_eq!(
+        failed.get(),
+        1,
+        "partial disclosure must never be followed by another reply"
+    );
     domain.state.lock().unwrap().uncertain = true;
+    assert!(domain
+        .serve_request(
+            &read(b"/managed/session.txt"),
+            || true,
+            |_| panic!("uncertain owner disclosed bytes")
+        )
+        .is_err());
+    assert!(domain
+        .serve_request(
+            &create,
+            || true,
+            |_| panic!("uncertain owner acknowledged mutation")
+        )
+        .is_err());
     assert_eq!(
         domain.execute_domain_mutation(&cancelled, || true),
         Err(MutationError::RecoveryRequired)
     );
-    assert_eq!(f.state().sequence, 7);
+    assert_eq!(f.state().sequence, 8);
     assert!(!root.join("cancelled.txt").exists());
     let unbound = Fixture::new();
     assert_eq!(

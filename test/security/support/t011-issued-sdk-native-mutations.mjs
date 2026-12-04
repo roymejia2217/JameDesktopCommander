@@ -22,14 +22,15 @@ const windowsCancellation = freshCancellation ||
    /^\\\\\.\\pipe\\JDC-T011-MUTATION-\d+-\d+-completion$/.test(completionPath ?? ''));
 const localCancellation = scenario === '--cancel-before-commit' && !hosted &&
   ((process.platform === 'linux' && !inherited) || windowsCancellation);
-const fresh = freshPath && ((['--fresh-channel', '--fresh-domain-read'].includes(scenario) && process.argv.length === 5) || freshCancellation);
+const fresh = freshPath && ((['--fresh-channel', '--fresh-domain-read', '--fresh-domain-session'].includes(scenario) && process.argv.length === 5) || freshCancellation);
 const cancelBeforeCommit = hostedCancellation || localCancellation;
-if (scenario && !localCancellation && !fresh) throw Error('E_MUTATION_FIXTURE_SCENARIO');
+const localDomainSession = process.platform === 'linux' && !hosted && !inherited && scenario === '--local-domain-session' && process.argv.length === 5;
+if (scenario && !localCancellation && !fresh && !localDomainSession) throw Error('E_MUTATION_FIXTURE_SCENARIO');
 if (inherited && (process.platform !== 'win32' || hosted)) throw Error('E_INHERITED_FIXTURE_PLATFORM');
 if (!['linux', 'win32'].includes(process.platform) || !socketPath ||
     (hosted ? (process.platform !== 'linux' || process.getuid?.() === 0 ||
         process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted')
-      : (!localHome || process.argv.length !== (windowsCancellation ? 6 : (localCancellation || fresh) ? 5 : 4)))) {
+      : (!localHome || process.argv.length !== (windowsCancellation ? 6 : (localCancellation || fresh || localDomainSession) ? 5 : 4)))) {
   throw Error('E_MUTATION_FIXTURE_ARGS');
 }
 const home = hosted ? fileURLToPath(new URL('../../../client-state/', import.meta.url)) : localHome;
@@ -169,8 +170,8 @@ async function mutate(request, signal) {
 }
 // Only independently admitted storage fixtures exercise the new read wire.
 // The original same-token local and cancellation scenarios stay unchanged.
-const admittedRead = !cancelBeforeCommit && (hosted ||
-  (fresh && (scenario === '--fresh-domain-read' || /\\JDC-T011-MUTATION-SCM-[0-9a-f]{32}-fresh$/.test(socketPath))));
+const admittedRead = !cancelBeforeCommit && (hosted || localDomainSession ||
+  (fresh && (['--fresh-domain-read', '--fresh-domain-session'].includes(scenario) || /\\JDC-T011-MUTATION-SCM-[0-9a-f]{32}-fresh$/.test(socketPath))));
 const { createIssuedDomainReadOperation, encodeIssuedDomainRead, readIssuedDomainBytes,
   readIssuedReadReply } = await import('../../../dist/security/issued-native-channel.js');
 let readSubmitted = 0;
@@ -244,6 +245,27 @@ try {
     } finally {
       completion.destroy();
     }
+  } else if (scenario === '--fresh-domain-session' || localDomainSession) {
+    // The issuer has no fixed operation/name/content plan. The independent
+    // test owner checks exact native bytes and the terminal journal.
+    const read = path => sdk.callTool({ name: 'read_file', arguments: { path } });
+    const a = '/managed/session-2026.txt';
+    const b = '/managed/session-final.txt';
+    assert.equal(text(await write('/outside.txt', 'never')), 'E_NATIVE_MUTATION_UNSUPPORTED');
+    assert.equal(submitted, 0);
+    assert.equal(text(await write(a, 'ONE')), 'NATIVE_MUTATION_COMMITTED');
+    assert.equal(text(await read(a)), 'ONE');
+    assert.equal(text(await write(a, 'COLLISION')), 'E_NATIVE_MUTATION_DENIED');
+    assert.equal(text(await write(a, '-TWO', 'append')), 'NATIVE_MUTATION_COMMITTED');
+    assert.equal(text(await read(a)), 'ONE-TWO');
+    assert.equal(text(await write(a, 'REVISED', 'rewrite')), 'NATIVE_MUTATION_COMMITTED');
+    assert.equal(text(await sdk.callTool({ name: 'move_file', arguments: { source: a, destination: b } })), 'NATIVE_MUTATION_COMMITTED');
+    assert.equal(text(await read(a)), 'E_NATIVE_READ_DENIED');
+    assert.equal(text(await read(b)), 'REVISED');
+    assert.equal(text(await read('/outside.txt')), 'E_NATIVE_READ_DENIED');
+    assert.equal(submitted, 5);
+    assert.equal(readSubmitted, 4);
+    console.error('T011_' + (localDomainSession ? 'LINUX' : 'WINDOWS') + '_LOCAL_DOMAIN_SESSION_SDK_PASS_NONRELEASE');
   } else {
   assert.equal(text(await write('/outside.txt', 'never')), 'E_NATIVE_MUTATION_UNSUPPORTED');
   assert.equal(submitted, 0);

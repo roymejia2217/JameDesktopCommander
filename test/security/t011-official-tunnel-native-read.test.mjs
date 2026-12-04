@@ -71,6 +71,133 @@ test('pinned endpoint terminates even with an authenticated active event stream'
   }
 });
 
+test('runtime owns loopback listener readiness, port conflicts and complete shutdown', { timeout: 20000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'jdc-runtime-lifecycle-'));
+  let owner, blocked, client;
+  try {
+    const pki = await makeFixturePki(dir);
+    assert.equal(typeof runtime.startManagedMcpListener, 'function');
+    let dispatch = 0;
+    const create = () => runtime.createPinnedMcpHttpsServer(pki, (_req, res) => {
+      dispatch++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: active\n\n');
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    const cancelled = create();
+    await assert.rejects(runtime.startManagedMcpListener(cancelled, 0, aborted.signal));
+    assert.equal(cancelled.listening, false);
+    const invalid = create();
+    await assert.rejects(runtime.startManagedMcpListener(invalid, -1));
+    assert.equal(invalid.listening, false);
+    const during = new AbortController();
+    const starting = create();
+    const pending = runtime.startManagedMcpListener(starting, 0, during.signal);
+    during.abort();
+    await assert.rejects(pending);
+    assert.equal(starting.listening, false);
+    const listener = create();
+    owner = await runtime.startManagedMcpListener(listener, 0);
+    assert.equal(listener.address().address, '127.0.0.1');
+    assert.equal(owner.port, listener.address().port);
+    blocked = create();
+    await assert.rejects(runtime.startManagedMcpListener(blocked, owner.port));
+    assert.equal(blocked.listening, false);
+    await assert.rejects(requestFixtureEndpoint(owner.port, pki.ca));
+    assert.equal(await requestFixtureEndpoint(owner.port, pki.ca, pki.wrong), 403);
+    assert.equal(dispatch, 0);
+    // Hold a raw TCP connection during the TLS handshake and a genuine
+    // authenticated active response. Stop must close both, not just HTTP.
+    client = connect({ host: '127.0.0.1', port: owner.port });
+    await once(client, 'connect');
+    client.on('error', error => assert.equal(error.code, 'ECONNRESET'));
+    const rawClosed = new Promise(resolve => client.once('close', resolve));
+    const req = request({ hostname: '127.0.0.1', port: owner.port, path: '/mcp',
+      ca: pki.ca, ...pki.host, agent: false });
+    const response = once(req, 'response');
+    req.end();
+    const [res] = await response;
+    const [chunk] = await once(res, 'data');
+    assert.equal(chunk.toString(), 'data: active\n\n');
+    assert.equal(dispatch, 1);
+    res.on('error', error => assert.equal(error.code, 'ECONNRESET'));
+    const closed = new Promise(resolve => res.once('close', resolve));
+    const first = owner.close();
+    assert.equal(owner.close(), first);
+    await first;
+    await Promise.all([rawClosed, closed]);
+    assert.equal(listener.listening, false);
+    await assert.rejects(runtime.startManagedMcpListener(listener, 0));
+    await assert.rejects(requestFixtureEndpoint(owner.port, pki.ca, pki.host));
+  } finally {
+    client?.destroy();
+    await owner?.close();
+    await closePinnedFixtureServer(blocked);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test('managed listener shutdown cancels an active issued mutation without another submission', { timeout: 20000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'jdc-runtime-stop-native-'));
+  const socketPath = process.platform === 'win32'
+    ? '\\\\.\\pipe\\jdc-stop-native-' + randomUUID()
+    : path.join(dir, 'native.sock');
+  let owner, req, peerSocket;
+  let submitted = 0;
+  let received, nativeClosed;
+  const entered = new Promise(resolve => { received = resolve; });
+  const disconnected = new Promise(resolve => { nativeClosed = resolve; });
+  const native = createServer(conn => {
+    peerSocket = conn;
+    submitted++;
+    conn.on('error', error => assert.equal(error.code, 'ECONNRESET'));
+    conn.once('close', nativeClosed);
+    let frame = Buffer.alloc(0);
+    conn.write('C');
+    const onData = chunk => {
+      frame = Buffer.concat([frame, chunk]);
+      if (frame.length < 4 || frame.length < 4 + frame.readUInt32BE(0)) return;
+      conn.off('data', onData);
+      assert.equal(frame.length, 4 + frame.readUInt32BE(0));
+      assert.equal(frame[4], 4);
+      // The native peer deliberately does not acknowledge the mutation.
+      received();
+    };
+    conn.on('data', onData);
+  });
+  try {
+    const pki = await makeFixturePki(dir);
+    native.listen(socketPath);
+    await once(native, 'listening');
+    owner = await runtime.startIssuedManagedMcpHttpsEndpoint(pki, {
+      mutation: { open: signal => connect({ path: socketPath, signal }), acknowledge: false },
+    }, 0);
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'write_file', arguments: { path: '/managed/stop.txt', content: 'pending' } } });
+    const terminal = new Promise((resolve, reject) => {
+      req = request({ hostname: '127.0.0.1', port: owner.port, path: '/mcp', method: 'POST',
+        ca: pki.ca, ...pki.host, rejectUnauthorized: true, agent: false,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+          'Content-Length': Buffer.byteLength(body) } });
+      req.once('response', res => { res.resume(); reject(Error('E_UNEXPECTED_MUTATION_ACK')); });
+      req.once('error', error => error.code === 'ECONNRESET' ? resolve() : reject(error));
+      req.end(body);
+    });
+    // Propagate an early HTTP failure instead of waiting for an impossible frame.
+    await Promise.race([entered, terminal.then(() => { throw Error('E_EARLY_HTTP_CLOSE'); })]);
+    assert.equal(submitted, 1);
+    await owner.close();
+    await Promise.all([terminal, disconnected]);
+    assert.equal(submitted, 1);
+    await assert.rejects(requestFixtureEndpoint(owner.port, pki.ca, pki.host));
+  } finally {
+    req?.destroy();
+    await owner?.close();
+    peerSocket?.destroy();
+    if (native.listening) await new Promise(resolve => native.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test('pinned MCP HTTPS endpoint rejects missing and wrong certificates before dispatch', { timeout: 20000 }, async () => {
   assert.equal(typeof transportFixture.verifyPinnedMcpChannel, 'function',
     'authenticated channel must be exercised before native read');
@@ -209,7 +336,7 @@ test('issued Windows SDK publishes readiness only for a live pinned TLS listener
 });
 
 for (const domainRead of [false, true]) test('runtime managed HTTPS endpoint pins the host and retains recovery across HTTP requests (' + (domainRead ? 'domain read' : 'fixed read') + ')', { timeout: 30000 }, async () => {
-  const { createIssuedManagedMcpHttpsEndpoint } = await import('../../dist/server.js');
+  const { createIssuedManagedMcpHttpsEndpoint, startIssuedManagedMcpHttpsEndpoint } = await import('../../dist/server.js');
   const dir = await mkdtemp(path.join(tmpdir(), 'jdc-managed-runtime-'));
   const socketName = suffix => process.platform === 'win32'
     ? '\\\\.\\pipe\\rdc-runtime-' + randomUUID() + suffix
@@ -265,15 +392,13 @@ for (const domainRead of [false, true]) test('runtime managed HTTPS endpoint pin
     await once(readPeer, 'listening');
     mutationPeer.listen(mutationSocket);
     await once(mutationPeer, 'listening');
-    endpoint = createIssuedManagedMcpHttpsEndpoint(pki, {
+    endpoint = await startIssuedManagedMcpHttpsEndpoint(pki, {
       read: domainRead
         ? { kind: 'domain-v1', open: signal => connect({ path: readSocket, signal }), acknowledge: false }
         : { approvedPath: '/managed/report.txt', open: signal => connect({ path: readSocket, signal }) },
       mutation: { open: signal => connect({ path: mutationSocket, signal }), acknowledge: false },
-    });
-    endpoint.listen(0, '127.0.0.1');
-    await once(endpoint, 'listening');
-    const port = endpoint.address().port;
+    }, 0);
+    const port = endpoint.port;
     const rpc = (method, params, id, pair = pki.host, url = '/mcp') => new Promise((resolve, reject) => {
       const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
       const req = request({
@@ -323,7 +448,7 @@ for (const domainRead of [false, true]) test('runtime managed HTTPS endpoint pin
     assert.equal(denied.body.result.isError, true);
     assert.match(denied.body.result.content[0].text, /E_NATIVE_AUTHORITY_UNAVAILABLE/);
   } finally {
-    await closePinnedFixtureServer(endpoint);
+    await endpoint?.close();
     for (const peer of [readPeer, mutationPeer]) {
       if (peer.listening) await new Promise(resolve => peer.close(resolve));
     }

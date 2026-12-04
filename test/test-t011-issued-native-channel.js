@@ -168,3 +168,52 @@ test('domain read acknowledges a complete frame before waiting for EOF on a one-
     });
   }
 });
+
+test('persistent issued domain serializes reads and mutations and never reconnects after uncertainty', async () => {
+  const { createIssuedPersistentDomainOperations, encodeIssuedDomainRead, encodeIssuedMutation } = await import('../dist/security/issued-native-channel.js');
+  const signal = new AbortController().signal;
+  const path = '/managed/report.txt';
+  const read = { path, offset: 0, length: 1000 };
+  const write = { kind: 'write', path, mode: 'create', content: 'abc' };
+  let entered, release;
+  const reading = new Promise(resolve => { entered = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  let peerDone;
+  await withChannel(socket => {
+    peerDone = (async () => {
+      const reader = socket[Symbol.asyncIterator]();
+      const expect = async bytes => assert.deepEqual((await reader.next()).value, bytes);
+      await expect(Buffer.from('R'));
+      socket.write('C');
+      await expect(encodeIssuedDomainRead(path));
+      entered(); await resume;
+      socket.write(Buffer.from([0x41, 0, 0, 0, 3, 97, 98, 99]));
+      await expect(Buffer.from('K'));
+      socket.write('C');
+      await expect(encodeIssuedMutation(write));
+      socket.write('D');
+      await expect(Buffer.from('K'));
+      socket.write('C');
+      await expect(encodeIssuedMutation(write));
+      socket.end(); // submitted, but no authoritative result
+    })();
+  }, async (open, count) => {
+    const owner = createIssuedPersistentDomainOperations(open, 3000);
+    try {
+      assert.deepEqual(await owner.managedRead({ ...read, path: '/outside.txt' }, signal), { status: 'denied' });
+      assert.equal(count(), 0);
+      const pending = owner.managedRead(read, signal);
+      await reading;
+      assert.deepEqual(await owner.managedMutation(write, signal), { status: 'denied' });
+      assert.deepEqual(await owner.managedRead(read, signal), { status: 'denied' });
+      release();
+      assert.deepEqual(await pending, { status: 'read', text: 'abc' });
+      assert.deepEqual(await owner.managedMutation(write, signal), { status: 'denied' });
+      assert.deepEqual(await owner.managedMutation(write, signal), { status: 'recovery-required' });
+      assert.deepEqual(await owner.managedRead(read, signal), { status: 'denied' });
+      assert.deepEqual(await owner.managedMutation(write, signal), { status: 'recovery-required' });
+      assert.equal(count(), 1);
+      await peerDone;
+    } finally { release(); owner.close(); }
+  });
+});

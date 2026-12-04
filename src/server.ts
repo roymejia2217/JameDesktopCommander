@@ -1,7 +1,7 @@
 import path from 'path';
-import { createMcpHttpRequestHandler, createPinnedMcpHttpsServer, type ManagedMcpTls } from './security/managed-mcp-http.js';
-export { createMcpHttpRequestHandler, createPinnedMcpHttpsServer };
-import { readIssuedNativeBytes, createIssuedNativeReadOperation, readIssuedDomainBytes, createIssuedDomainReadOperation, createIssuedNativeMutationOperation, type IssuedChannel } from './security/issued-native-channel.js';
+import { createMcpHttpRequestHandler, createPinnedMcpHttpsServer, startManagedMcpListener, type ManagedMcpTls } from './security/managed-mcp-http.js';
+export { createMcpHttpRequestHandler, createPinnedMcpHttpsServer, startManagedMcpListener };
+import { readIssuedNativeBytes, createIssuedNativeReadOperation, readIssuedDomainBytes, createIssuedDomainReadOperation, createIssuedNativeMutationOperation, createIssuedPersistentDomainOperations, type IssuedChannel } from './security/issued-native-channel.js';
 export { readIssuedNativeBytes, createIssuedNativeReadOperation, createIssuedNativeMutationOperation };
 export { exchangeIssuedMutation, encodeIssuedMutation } from './security/issued-native-channel.js';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -2003,4 +2003,33 @@ export function createIssuedManagedMcpHttpsEndpoint(pki: ManagedMcpTls, channels
     });
 }
 
+/** Protected launcher owns the endpoint from composition to shutdown.
+ * No configuration, credential or channel is obtained from an MCP request.
+ */
+export function startIssuedManagedMcpHttpsEndpoint(
+    pki: ManagedMcpTls,
+    channels: Parameters<typeof createIssuedManagedMcpHttpsEndpoint>[1],
+    port: number,
+    signal?: AbortSignal,
+) {
+    return startManagedMcpListener(createIssuedManagedMcpHttpsEndpoint(pki, channels), port, signal);
+}
+/** Windows duplex composition: share the issued session across all HTTP
+ * requests. Neither a tool call nor reconnect can replace that authority. */
+export async function startIssuedPersistentManagedMcpHttpsEndpoint(
+    pki: ManagedMcpTls, open: IssuedChannel, port: number, signal?: AbortSignal,
+) {
+    const session = createIssuedPersistentDomainOperations(open, 25000);
+    try {
+        const owner = await startManagedMcpListener(createManagedMcpHttpsEndpoint(pki, session), port, signal);
+        let closing: Promise<void> | undefined;
+        return Object.freeze({ port: owner.port, close: () => closing ??= (async () => {
+            session.close();
+            await owner.close();
+        })() });
+    } catch (error) {
+        session.close();
+        throw error;
+    }
+}
 export const server = createJdcServer();

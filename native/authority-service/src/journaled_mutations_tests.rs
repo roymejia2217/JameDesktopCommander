@@ -3128,3 +3128,131 @@ fn domain_mutation_wire_dispatches_real_requests_with_server_owned_sequence() {
     );
     assert_eq!(unbound.state().sequence, 0);
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires built runtime, pinned official tunnel and OpenSSL executables"]
+fn local_windows_official_tunnel_domain_session() {
+    use crate::{
+        managed_policy::{NativeRootIdentity, RootSpec},
+        windows_issued_client::IssuedClient,
+        windows_mutation_pipe::MutationPipe,
+        windows_pipe_peer::observe_process_sid,
+    };
+    use jdc_authority_store::policy_bytes::PolicyBytesStore;
+    use std::{ffi::OsStr, os::windows::io::AsRawHandle, time::Duration};
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+    let f = Fixture::new();
+    let root = f.0.join("objects");
+    let held = open_policy_fixture_root(&root).unwrap();
+    let root_ref = "0123456789abcdef0123456789abcdef";
+    let policy = ManagedPolicy::new(vec![RootSpec::new(
+        root_ref.into(),
+        root.to_str().unwrap().into(),
+        NativeRootIdentity::observe(&held).unwrap(),
+        vec![
+            Grant::ReadRegular,
+            Grant::Create,
+            Grant::Append,
+            Grant::Rewrite,
+            Grant::Rename,
+        ],
+    )
+    .unwrap()])
+    .unwrap();
+    let serialized = PolicyBytesStore::compile_serialized(1, &policy.encode().unwrap()).unwrap();
+    let snapshot = PolicyBytesStore::read_verified_serialized(&serialized).unwrap();
+    let domain = JournaledDomain::open_policy_fixture(
+        &root,
+        &f.0.join("policy.sqlite3"),
+        ID,
+        BoundMutationPolicy::from_snapshot(&snapshot, root_ref).unwrap(),
+    )
+    .unwrap()
+    .into_ready()
+    .unwrap();
+    let sentinel = f.0.join("outside-sentinel");
+    fs::write(&sentinel, b"OUTSIDE-UNCHANGED").unwrap();
+    let home = f.0.join("client-state");
+    fs::create_dir(&home).unwrap();
+    let executable = |name: &str| {
+        let path = PathBuf::from(std::env::var_os(name).unwrap());
+        assert!(path.is_absolute() && path.is_file());
+        path
+    };
+    let node = executable("JDC_T011_NODE_BINARY");
+    let tunnel = executable("JDC_T011_OFFICIAL_TUNNEL_BIN");
+    let openssl = executable("JDC_T011_OPENSSL_BIN");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test/security/support/t011-windows-local-tunnel-client.mjs");
+    assert!(script.is_file());
+    let sid = observe_process_sid().unwrap();
+    let system = std::env::var("SystemRoot").unwrap();
+    let name = format!(
+        r"\\.\pipe\JDC-T011-MUTATION-{}-{}-fresh",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let pipe = MutationPipe::create_limited_local(&name).unwrap();
+    let command = format!(
+        r#""{}" "{}" "{}" --domain-session"#,
+        node.display(),
+        script.display(),
+        name
+    );
+    let state = home.to_str().unwrap();
+    let mut child = IssuedClient::launch_suspended(
+        &node,
+        OsStr::new(&command),
+        &[
+            ("SystemRoot", &system),
+            ("HOME", state),
+            ("USERPROFILE", state),
+            ("TEMP", state),
+            ("TMP", state),
+            ("DESKTOP_COMMANDER_CONFIG_DIR", state),
+            ("DESKTOP_COMMANDER_DISABLE_TELEMETRY", "1"),
+            ("DC_FLAG_URL", "http://127.0.0.1:9/"),
+            ("JDC_T011_OFFICIAL_TUNNEL_BIN", tunnel.to_str().unwrap()),
+            ("JDC_T011_OPENSSL_BIN", openssl.to_str().unwrap()),
+        ],
+    )
+    .unwrap();
+    child.resume().unwrap();
+    // One protected instance for the whole SDK session. Only the test
+    // owns the request budget; the dispatcher sees arbitrary frames.
+    pipe.connect(Duration::from_secs(30)).unwrap_or_else(|_| {
+        panic!(
+            "domain session connect: child={:?}; verdict={:?}",
+            child.exit_code(),
+            fs::read_to_string(home.join("domain-verdict"))
+        )
+    });
+    pipe.await_ready(child.process_handle(), &sid).unwrap();
+    for index in 0..9 {
+        domain
+            .serve_pipe_request(&pipe, child.process_handle(), &sid, || unsafe {
+                WaitForSingleObject(child.process_handle().as_raw_handle(), 0) == WAIT_TIMEOUT
+            })
+            .unwrap_or_else(|_| {
+                panic!(
+                    "domain session request {index}: child={:?}; verdict={:?}; journal={:?}",
+                    child.exit_code(),
+                    fs::read_to_string(home.join("domain-verdict")),
+                    f.state()
+                )
+            });
+    }
+    drop(pipe);
+    child.wait_for_exit(Duration::from_secs(10)).unwrap();
+    assert_eq!(child.exit_code(), Ok(20));
+    assert_eq!(f.bytes("tunnel-final.txt"), b"REVISED");
+    assert!(!root.join("tunnel-session.txt").exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"OUTSIDE-UNCHANGED");
+    assert_eq!(f.state().sequence, 5);
+    assert_eq!(f.state().phase, Phase::Committed);
+    println!("T011_WINDOWS_OFFICIAL_TUNNEL_DOMAIN_SESSION_PASS_NONRELEASE");
+}

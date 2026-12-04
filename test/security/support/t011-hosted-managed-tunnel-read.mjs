@@ -2,11 +2,9 @@
 // The official tunnel is separately started by systemd, never by this process.
 import assert from 'node:assert/strict';
 import { writeSync, writeFileSync, readFileSync } from 'node:fs';
-import { once } from 'node:events';
 import { addAbortSignal } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { awaitIssuerRelease } from './t011-issued-sdk-native-read.mjs';
-import { closePinnedFixtureServer } from './t011-pinned-mcp-https.mjs';
 
 assert.equal(process.platform, 'linux');
 assert.notEqual(process.getuid(), 0);
@@ -33,12 +31,10 @@ const pki = {
 let resolveRead;
 const completed = new Promise(resolve => { resolveRead = resolve; });
 const endpoint = createManagedFixtureEndpoint(pki, process.argv[2], runtime, resolveRead);
-const server = endpoint.server;
-let timer;
+let timer, owner;
 try {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  console.error('T011_MANAGED_ENDPOINT_READY:' + server.address().port);
+  owner = await runtime.startManagedMcpListener(endpoint.server, 0);
+  console.error('T011_MANAGED_ENDPOINT_READY:' + owner.port);
   const bytes = await Promise.race([completed, new Promise((_, reject) => {
     timer = setTimeout(() => reject(Error('E_MANAGED_TUNNEL_READ_TIMEOUT')), 45000);
   })]);
@@ -47,5 +43,5 @@ try {
   console.error('T011_LINUX_MANAGED_TUNNEL_EXACT_BYTES_NONRELEASE');
 } finally {
   clearTimeout(timer);
-  await closePinnedFixtureServer(server);
+  await owner?.close();
 }

@@ -269,3 +269,75 @@ export function createIssuedNativeMutationOperation(
         return { status };
     };
 }
+
+/** One launcher-issued duplex session. Reads and mutations share one
+ * serialization gate and one fail-stop lifetime. Never reopen on failure.
+ * The native owner persists a mutation before A and consumes K before
+ * issuing another challenge; EOF is not a per-request boundary here.
+ */
+export function createIssuedPersistentDomainOperations(open: IssuedChannel, timeoutMs: number) {
+    const lifetime = new AbortController();
+    let socket: Socket | undefined;
+    let reader: AsyncIterator<Buffer> | undefined;
+    let busy = false;
+    const close = () => {
+        if (!lifetime.signal.aborted) lifetime.abort();
+        socket?.destroy();
+    };
+    async function exchange<T>(frame: Buffer, signal: AbortSignal, receive: (reader: AsyncIterator<Buffer>, bounded: AbortSignal) => Promise<T>): Promise<T> {
+        const bounded = deadline(timeoutMs, signal);
+        bounded.throwIfAborted();
+        lifetime.signal.throwIfAborted();
+        if (busy) throw Error('E_NATIVE_SESSION_BUSY');
+        busy = true;
+        const cancel = addAbortListener(bounded, close);
+        try {
+            if (!socket) {
+                socket = open(lifetime.signal);
+                socket.on('error', close);
+                socket.once('close', close);
+                reader = socket[Symbol.asyncIterator]();
+                await send(socket, 'R');
+            }
+            const active = socket;
+            const input = reader!;
+            const challenge = await input.next();
+            bounded.throwIfAborted();
+            lifetime.signal.throwIfAborted();
+            if (challenge.done || !Buffer.isBuffer(challenge.value) || !challenge.value.equals(Buffer.from('C'))) throw Error('E_NATIVE_SESSION_PROTOCOL');
+            await send(active, frame);
+            const result = await receive(input, bounded);
+            bounded.throwIfAborted();
+            lifetime.signal.throwIfAborted();
+            await send(active, 'K');
+            bounded.throwIfAborted();
+            lifetime.signal.throwIfAborted();
+            return result;
+        } catch (error) {
+            close();
+            throw error;
+        } finally {
+            cancel[Symbol.dispose]();
+            busy = false;
+        }
+    }
+    const managedRead = createIssuedDomainReadOperation(async (path, signal) => {
+        if (busy || lifetime.signal.aborted) return null;
+        return exchange(encodeIssuedDomainRead(path), signal, (input, bounded) => readIssuedReadReply(input, bounded, false));
+    });
+    const managedMutation: ManagedMutationOperation = async (request, signal) => {
+        if (lifetime.signal.aborted) return { status: 'recovery-required' };
+        if (busy) return { status: 'denied' }; // never submitted
+        try {
+            const status = await exchange(encodeIssuedMutation(request), signal, async input => {
+                const reply = await input.next();
+                if (reply.done || !Buffer.isBuffer(reply.value) || reply.value.length !== 1 || ![0x41, 0x44].includes(reply.value[0])) throw Error('E_NATIVE_SESSION_PROTOCOL');
+                return reply.value[0] === 0x41 ? 'committed' as const : 'denied' as const;
+            });
+            return { status };
+        } catch {
+            return { status: 'recovery-required' };
+        }
+    };
+    return Object.freeze({ managedRead, managedMutation, close });
+}

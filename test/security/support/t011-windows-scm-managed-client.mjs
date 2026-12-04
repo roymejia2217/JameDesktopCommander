@@ -2,10 +2,8 @@
 // independently managed service; this restricted child never launches a process.
 import assert from 'node:assert/strict';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { once } from 'node:events';
 import path from 'node:path';
 import { createManagedFixtureEndpoint } from './t011-official-tunnel-read.mjs';
-import { closePinnedFixtureServer } from './t011-pinned-mcp-https.mjs';
 
 try {
   const pipe = process.argv[2];
@@ -31,10 +29,9 @@ try {
   let resolveRead;
   const completed = new Promise(resolve => { resolveRead = resolve; });
   const endpoint = createManagedFixtureEndpoint(pki, pipe, runtime, resolveRead);
-  let timer;
+  let timer, owner;
   try {
-    endpoint.server.listen(port, '127.0.0.1');
-    await once(endpoint.server, 'listening');
+    owner = await runtime.startManagedMcpListener(endpoint.server, port);
     // Publish readiness only after the real TLS listener has bound. This
     // marker orders service startup; it does not authenticate a request.
     const pending = path.join(state, 'host-ready.pending');
@@ -47,7 +44,7 @@ try {
     assert.equal(endpoint.binding.operations, 1);
   } finally {
     clearTimeout(timer);
-    await closePinnedFixtureServer(endpoint.server);
+    await owner?.close();
   }
   process.exit(21);
 } catch {

@@ -84,7 +84,7 @@ fn send_all_before(
     Ok(())
 }
 
-fn disclose_bounded(
+pub(crate) fn disclose_bounded(
     socket: &UnixStream,
     bytes: &[u8],
     timeout: Duration,

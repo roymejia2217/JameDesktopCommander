@@ -1,6 +1,7 @@
 import { addAbortListener } from 'node:events';
 import type { Socket } from 'node:net';
 import type { ManagedReadOperation } from '../handlers/managed-read.js';
+import { isManagedTextPath } from '../handlers/managed-mutation.js';
 import type { ManagedMutationOperation, ManagedMutationRequest, ManagedMutationResult } from '../handlers/managed-mutation.js';
 
 // Current native wire contract: one admitted read or mutation per fresh
@@ -81,6 +82,110 @@ export function createIssuedNativeReadOperation(
         try {
             const bytes = await readBytes(signal);
             if (signal.aborted || bytes.length > LIMIT) return { status: 'denied' };
+            return { status: 'read', text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) };
+        } catch {
+            return { status: 'denied' };
+        }
+    };
+}
+
+/** V1 data-only request in the admitted flat text namespace. The broker
+ * independently validates the same name; this is not authorization. */
+export function encodeIssuedDomainRead(path: string): Buffer {
+    if (!isManagedTextPath(path)) throw Error('E_NATIVE_READ_DENIED');
+    const data = Buffer.from(path, 'utf8');
+    const frame = Buffer.alloc(10 + data.length);
+    frame.writeUInt32BE(frame.length - 4);
+    frame[4] = 5;
+    frame[5] = 1;
+    frame.writeUInt32BE(data.length, 6);
+    data.copy(frame, 10);
+    return frame;
+}
+
+/** Read one complete reply from a trusted issued stream. A persistent
+ * fixture has a per-response acknowledgment; a one-shot peer must end. */
+export async function readIssuedReadReply(
+    reader: AsyncIterator<Buffer>, signal: AbortSignal, requireEof: boolean,
+): Promise<Buffer | null> {
+    const header = Buffer.alloc(5);
+    let headerSize = 0;
+    let result: Buffer | null | undefined;
+    let received = 0;
+    const denied = () => Error('E_NATIVE_READ_DENIED');
+    for (;;) {
+        signal.throwIfAborted();
+        const next = await reader.next();
+        signal.throwIfAborted();
+        if (next.done) {
+            if (requireEof && result !== undefined && (result === null || received === result.length)) return result;
+            throw denied();
+        }
+        const chunk = next.value;
+        if (!Buffer.isBuffer(chunk) || chunk.length === 0) throw denied();
+        if (result === null || (result !== undefined && received === result.length)) throw denied();
+        let offset = 0;
+        if (headerSize === 0 && chunk[0] === 0x44) {
+            if (chunk.length !== 1) throw denied();
+            result = null;
+        } else {
+            if (result === undefined) {
+                const count = Math.min(5 - headerSize, chunk.length);
+                chunk.copy(header, headerSize, 0, count);
+                headerSize += count;
+                offset = count;
+                if (headerSize !== 5) continue;
+                const length = header.readUInt32BE(1);
+                if (header[0] !== 0x41 || length > LIMIT) throw denied();
+                result = Buffer.alloc(length);
+            }
+            const count = chunk.length - offset;
+            if (count > result.length - received) throw denied();
+            chunk.copy(result, received, offset);
+            received += count;
+        }
+        if (!requireEof && (result === null || (result !== undefined && received === result.length))) return result;
+    }
+}
+
+export async function readIssuedDomainBytes(
+    open: IssuedChannel, path: string, timeoutMs: number, signal?: AbortSignal, acknowledge = false,
+): Promise<Buffer | null> {
+    const frame = encodeIssuedDomainRead(path);
+    const bounded = deadline(timeoutMs, signal);
+    bounded.throwIfAborted();
+    const socket = open(bounded);
+    const cancel = addAbortListener(bounded, () => socket.destroy(Error('E_NATIVE_READ_CANCELLED')));
+    try {
+        const reader = socket[Symbol.asyncIterator]();
+        const challenge = await reader.next();
+        bounded.throwIfAborted();
+        if (challenge.done || !Buffer.isBuffer(challenge.value) || challenge.value.length !== 1 || challenge.value[0] !== 0x43) throw Error('E_NATIVE_READ_DENIED');
+        await send(socket, frame);
+        const reply = await readIssuedReadReply(reader, bounded, !acknowledge);
+        if (acknowledge) {
+            await send(socket, 'K');
+            const terminal = await reader.next();
+            bounded.throwIfAborted();
+            if (!terminal.done) throw Error('E_NATIVE_READ_DENIED');
+        }
+        return reply;
+    } finally {
+        cancel[Symbol.dispose]();
+        socket.destroy();
+    }
+}
+
+export function createIssuedDomainReadOperation(
+    read: (path: string, signal: AbortSignal) => Promise<Buffer | null>,
+): ManagedReadOperation {
+    return async (request, signal) => {
+        try {
+            encodeIssuedDomainRead(request.path);
+            if (request.offset !== 0 || request.length !== 1000) return { status: 'unsupported' };
+            signal.throwIfAborted();
+            const bytes = await read(request.path, signal);
+            if (signal.aborted || bytes === null || bytes.length > LIMIT) return { status: 'denied' };
             return { status: 'read', text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) };
         } catch {
             return { status: 'denied' };

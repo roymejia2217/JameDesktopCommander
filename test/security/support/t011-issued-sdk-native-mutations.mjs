@@ -22,7 +22,7 @@ const windowsCancellation = freshCancellation ||
    /^\\\\\.\\pipe\\JDC-T011-MUTATION-\d+-\d+-completion$/.test(completionPath ?? ''));
 const localCancellation = scenario === '--cancel-before-commit' && !hosted &&
   ((process.platform === 'linux' && !inherited) || windowsCancellation);
-const fresh = freshPath && ((scenario === '--fresh-channel' && process.argv.length === 5) || freshCancellation);
+const fresh = freshPath && ((['--fresh-channel', '--fresh-domain-read'].includes(scenario) && process.argv.length === 5) || freshCancellation);
 const cancelBeforeCommit = hostedCancellation || localCancellation;
 if (scenario && !localCancellation && !fresh) throw Error('E_MUTATION_FIXTURE_SCENARIO');
 if (inherited && (process.platform !== 'win32' || hosted)) throw Error('E_INHERITED_FIXTURE_PLATFORM');
@@ -167,7 +167,39 @@ async function mutate(request, signal) {
     channel.destroy();
   }
 }
-const server = createJdcServer({ managedMutation: mutate });
+// Only independently admitted storage fixtures exercise the new read wire.
+// The original same-token local and cancellation scenarios stay unchanged.
+const admittedRead = !cancelBeforeCommit && (hosted ||
+  (fresh && (scenario === '--fresh-domain-read' || /\\JDC-T011-MUTATION-SCM-[0-9a-f]{32}-fresh$/.test(socketPath))));
+const { createIssuedDomainReadOperation, encodeIssuedDomainRead, readIssuedDomainBytes,
+  readIssuedReadReply } = await import('../../../dist/security/issued-native-channel.js');
+let readSubmitted = 0;
+async function readDomain(path, signal) {
+  readSubmitted++;
+  if (!fresh) return readIssuedDomainBytes(
+    bounded => connect({ path: socketPath, signal: bounded }), path, 12000, signal);
+  const bounded = AbortSignal.any([signal, AbortSignal.timeout(25000)]);
+  const cancel = addAbortListener(bounded, () => issuedChannel?.destroy(new Error('E_READ_CANCELLED')));
+  try {
+    bounded.throwIfAborted();
+    if (!issuedChannel || !issuedReady) throw Error('E_READ_CHANNEL_NOT_READY');
+    const challenge = await issuedReader.next();
+    if (challenge.done || challenge.value.length !== 1 || challenge.value[0] !== 0x43)
+      throw Error('E_READ_CHALLENGE');
+    await new Promise((resolve, reject) => issuedChannel.write(encodeIssuedDomainRead(path), error => error ? reject(error) : resolve()));
+    const reply = await readIssuedReadReply(issuedReader, bounded, false);
+    await new Promise((resolve, reject) => issuedChannel.write('K', error => error ? reject(error) : resolve()));
+    bounded.throwIfAborted();
+    return reply;
+  } catch (error) {
+    issuedChannel?.destroy();
+    throw error;
+  } finally {
+    cancel[Symbol.dispose]();
+  }
+}
+const server = createJdcServer({ managedMutation: mutate,
+  ...(admittedRead ? { managedRead: createIssuedDomainReadOperation(readDomain) } : {}) });
 const sdk = new Client({ name: 'desktop-commander-app', version: '1.0.0' });
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 const write = (path, content, mode) =>
@@ -216,15 +248,29 @@ try {
   assert.equal(text(await write('/outside.txt', 'never')), 'E_NATIVE_MUTATION_UNSUPPORTED');
   assert.equal(submitted, 0);
   assert.equal(text(await write('/managed/ungranted.txt', 'never')), 'E_NATIVE_MUTATION_DENIED');
-  for (const reply of [
-    await write('/managed/report.txt', 'BEGIN'),
-    await write('/managed/report.txt', '-APPEND', 'append'),
-    await write('/managed/report.txt', 'REWRITE', 'rewrite'),
-    await sdk.callTool({ name: 'move_file', arguments: { source: '/managed/report.txt', destination: '/managed/final.txt' } }),
+  const read = (path, options = {}) => sdk.callTool({ name: 'read_file', arguments: { path, ...options } });
+  if (admittedRead) {
+    assert.equal(text(await read('/outside.txt')), 'E_NATIVE_READ_DENIED');
+    assert.equal(text(await read('/managed/report.txt', { offset: 1 })), 'E_NATIVE_READ_UNSUPPORTED');
+    assert.equal(readSubmitted, 0);
+  }
+  for (const [mutate, name, expected] of [
+    [() => write('/managed/report.txt', 'BEGIN'), 'report.txt', 'BEGIN'],
+    [() => write('/managed/report.txt', '-APPEND', 'append'), 'report.txt', 'BEGIN-APPEND'],
+    [() => write('/managed/report.txt', 'REWRITE', 'rewrite'), 'report.txt', 'REWRITE'],
+    [() => sdk.callTool({ name: 'move_file', arguments: { source: '/managed/report.txt', destination: '/managed/final.txt' } }), 'final.txt', 'REWRITE'],
   ]) {
+    const reply = await mutate();
     assert.equal(reply.isError, false);
     assert.equal(text(reply), 'NATIVE_MUTATION_COMMITTED');
+    if (admittedRead) {
+      const observed = await read('/managed/' + name);
+      assert.equal(observed.isError, false);
+      assert.equal(text(observed), expected);
+      if (name === 'final.txt') assert.equal(text(await read('/managed/report.txt')), 'E_NATIVE_READ_DENIED');
+    }
   }
+  if (admittedRead) assert.equal(readSubmitted, 5);
   assert.equal(text(await write('/managed/final.txt', '-LOST', 'append')), 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN');
   assert.equal(lostAckObserved, true, 'must observe actual EOF without acknowledgment, not a timeout');
   assert.equal(text(await write('/managed/final.txt', '-RETRY', 'append')), 'E_NATIVE_MUTATION_OUTCOME_UNKNOWN');

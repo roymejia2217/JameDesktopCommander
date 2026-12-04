@@ -98,3 +98,73 @@ test('issued native mutation preserves exact frames and distinguishes denial fro
     });
   }
 });
+
+test('domain read uses a bounded versioned request and exact terminal bytes', async () => {
+  const { createIssuedDomainReadOperation, encodeIssuedDomainRead, readIssuedDomainBytes } = await import('../dist/security/issued-native-channel.js');
+  const name = '/managed/report.txt';
+  const pathBytes = Buffer.from(name);
+  const wire = Buffer.alloc(10 + pathBytes.length);
+  wire.writeUInt32BE(wire.length - 4);
+  wire[4] = 5; wire[5] = 1;
+  wire.writeUInt32BE(pathBytes.length, 6); pathBytes.copy(wire, 10);
+  assert.deepEqual(encodeIssuedDomainRead(name), wire);
+  for (const path of ['/outside.txt', '/managed/../report.txt', '/managed/CON.txt', '/managed/.jdc-state', '/managed/a.bin', '/managed/a.txt:stream', '/managed/_hidden.txt', '/managed/-hidden.txt', '/managed/report.txt\n', '/managed/report.TXT']) {
+    assert.throws(() => encodeIssuedDomainRead(path));
+  }
+  for (const [reply, expected] of [
+    [Buffer.from([0x41, 0, 0, 0, 3, 0x61, 0x62, 0x63]), { status: 'read', text: 'abc' }],
+    [Buffer.from('D'), { status: 'denied' }],
+    [Buffer.from([0x41, 0, 0, 0, 3, 0x61]), { status: 'denied' }],
+    [Buffer.from([0x41, 0, 0, 0, 0, 0x61]), { status: 'denied' }],
+    [Buffer.from([0x41, 0, 0, 0, 1, 0xff]), { status: 'denied' }],
+  ]) {
+    await withChannel(socket => {
+      socket.write('C');
+      let received = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        received = Buffer.concat([received, chunk]);
+        if (received.length >= wire.length) {
+          assert.deepEqual(received, wire);
+          socket.write(reply.subarray(0, 1));
+          socket.end(reply.subarray(1));
+        }
+      });
+    }, async (open, count) => {
+      const read = createIssuedDomainReadOperation((path, signal) => readIssuedDomainBytes(open, path, 3000, signal));
+      const signal = new AbortController().signal;
+      assert.deepEqual(await read({ path: '/outside.txt', offset: 0, length: 1000 }, signal), { status: 'denied' });
+      assert.deepEqual(await read({ path: name, offset: 1, length: 1000 }, signal), { status: 'unsupported' });
+      assert.equal(count(), 0);
+      assert.deepEqual(await read({ path: name, offset: 0, length: 1000 }, signal), expected);
+      assert.equal(count(), 1);
+    });
+  }
+});
+
+test('domain read acknowledges a complete frame before waiting for EOF on a one-shot pipe', async () => {
+  const { readIssuedDomainBytes, encodeIssuedDomainRead } = await import('../dist/security/issued-native-channel.js');
+  const path = '/managed/ack.txt';
+  for (const extra of [false, true]) {
+    await withChannel(socket => {
+      socket.write('C');
+      let request = Buffer.alloc(0);
+      const expected = encodeIssuedDomainRead(path);
+      function receive(chunk) {
+        request = Buffer.concat([request, chunk]);
+        if (request.length < expected.length) return;
+        socket.off('data', receive);
+        assert.deepEqual(request, expected);
+        socket.once('data', ack => {
+          assert.deepEqual(ack, Buffer.from('K'));
+          socket.end(extra ? 'X' : '');
+        });
+        socket.write(Buffer.from([0x41, 0, 0, 0, 2, 0x6f, 0x6b]));
+      }
+      socket.on('data', receive);
+    }, async open => {
+      const pending = readIssuedDomainBytes(open, path, 1500, undefined, true);
+      if (extra) await assert.rejects(pending, /E_NATIVE_READ_DENIED/);
+      else assert.deepEqual(await pending, Buffer.from('ok'));
+    });
+  }
+});

@@ -437,14 +437,29 @@ impl Domain {
         name: &str,
         disclose: impl FnOnce(&[u8]) -> Result<(), MutationError>,
     ) -> Result<(), MutationError> {
-        self.policy.prepare_and_commit_once(ticket, || {
-            if !valid_name(name) { return Err(MutationError::Denied); }
-            let file = relative_open(&self.root, name, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_OPEN)
-                .map_err(|_| MutationError::Denied)?;
-            regular(&self.root, &file)?;
-            require_long_leaf(&file, name)?;
-            crate::windows_opened_read::read_opened_regular(file).map_err(|_| MutationError::Denied)
-        }, |bytes| disclose(&bytes)).map_err(|_| MutationError::Denied)?
+        self.policy
+            .prepare_and_commit_once(
+                ticket,
+                || {
+                    if !valid_name(name) {
+                        return Err(MutationError::Denied);
+                    }
+                    let file = relative_open(
+                        &self.root,
+                        name,
+                        FILE_GENERIC_READ,
+                        FILE_SHARE_READ,
+                        FILE_OPEN,
+                    )
+                    .map_err(|_| MutationError::Denied)?;
+                    regular(&self.root, &file)?;
+                    require_long_leaf(&file, name)?;
+                    crate::windows_opened_read::read_opened_regular(file)
+                        .map_err(|_| MutationError::Denied)
+                },
+                |bytes| disclose(&bytes),
+            )
+            .map_err(|_| MutationError::Denied)?
     }
 
     pub(super) fn require_clear_stage(&self) -> Result<(), MutationError> {

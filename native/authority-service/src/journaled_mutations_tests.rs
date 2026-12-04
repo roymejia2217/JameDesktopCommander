@@ -823,14 +823,22 @@ fn hosted_verified_mount_executes_journaled_native_mutations() {
         4
     );
     let before = Journal::open_existing(&db, ID).unwrap().snapshot().unwrap();
-    reopened.disclose_read(1, "admission-final.bin", &AtomicBool::new(false), |bytes| {
-        assert_eq!(bytes, b"REWRITE");
-        Ok(())
-    }).unwrap();
-    assert_eq!(Journal::open_existing(&db, ID).unwrap().snapshot().unwrap(), before);
-    assert_eq!(reopened.disclose_read(1, "admission-proof.bin", &AtomicBool::new(false), |_| {
-        panic!("renamed source disclosed bytes")
-    }), Err(MutationError::Denied));
+    reopened
+        .disclose_read(1, "admission-final.bin", &AtomicBool::new(false), |bytes| {
+            assert_eq!(bytes, b"REWRITE");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        Journal::open_existing(&db, ID).unwrap().snapshot().unwrap(),
+        before
+    );
+    assert_eq!(
+        reopened.disclose_read(1, "admission-proof.bin", &AtomicBool::new(false), |_| {
+            panic!("renamed source disclosed bytes")
+        }),
+        Err(MutationError::Denied)
+    );
     println!("\nT011_LINUX_ADMITTED_JOURNALED_MUTATIONS_PASS_NONRELEASE");
 }
 
@@ -2611,35 +2619,59 @@ fn policy_bound_native_mutations_enforce_root_operation_and_durable_epoch() {
     assert_eq!(f.bytes("allowed"), b"ONE-TWO");
     let cancelled = AtomicBool::new(false);
     let never = |_: &[u8]| -> Result<(), MutationError> { panic!("denied read disclosed bytes") };
-    assert_eq!(domain.disclose_read(7, "allowed", &cancelled, never), Err(MutationError::Denied));
+    assert_eq!(
+        domain.disclose_read(7, "allowed", &cancelled, never),
+        Err(MutationError::Denied)
+    );
     drop(domain);
     let read_policy = ManagedPolicy::new(vec![RootSpec::new(
-        REF.to_owned(), root.to_str().unwrap().to_owned(),
-        NativeRootIdentity::observe(&held).unwrap(), vec![Grant::ReadRegular, Grant::Create],
-    ).unwrap()]).unwrap();
+        REF.to_owned(),
+        root.to_str().unwrap().to_owned(),
+        NativeRootIdentity::observe(&held).unwrap(),
+        vec![Grant::ReadRegular, Grant::Create],
+    )
+    .unwrap()])
+    .unwrap();
     let read_generation = verified(9, &read_policy);
     let domain = open(&read_generation).unwrap();
     let before = f.state();
-    domain.disclose_read(9, "allowed", &cancelled, |bytes| {
-        assert_eq!(bytes, b"ONE-TWO");
-        Ok(())
-    }).unwrap();
+    domain
+        .disclose_read(9, "allowed", &cancelled, |bytes| {
+            assert_eq!(bytes, b"ONE-TWO");
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(f.state(), before);
     for name in ["../outside", ".jdc-stage", "missing", "allowed:stream"] {
-        assert_eq!(domain.disclose_read(9, name, &cancelled, never), Err(MutationError::Denied));
+        assert_eq!(
+            domain.disclose_read(9, name, &cancelled, never),
+            Err(MutationError::Denied)
+        );
     }
-    assert_eq!(domain.disclose_read(7, "allowed", &cancelled, never), Err(MutationError::Denied));
+    assert_eq!(
+        domain.disclose_read(7, "allowed", &cancelled, never),
+        Err(MutationError::Denied)
+    );
     let outside = f.0.join("outside");
     fs::write(&outside, b"OUTSIDE").unwrap();
     fs::hard_link(&outside, root.join("alias")).unwrap();
-    assert_eq!(domain.disclose_read(9, "alias", &cancelled, never), Err(MutationError::Denied));
+    assert_eq!(
+        domain.disclose_read(9, "alias", &cancelled, never),
+        Err(MutationError::Denied)
+    );
     assert_eq!(fs::read(&outside).unwrap(), b"OUTSIDE");
     cancelled.store(true, Ordering::Release);
-    assert_eq!(domain.disclose_read(9, "allowed", &cancelled, never), Err(MutationError::Denied));
+    assert_eq!(
+        domain.disclose_read(9, "allowed", &cancelled, never),
+        Err(MutationError::Denied)
+    );
     assert_eq!(f.state(), before);
     cancelled.store(false, Ordering::Release);
     domain.state.lock().unwrap().uncertain = true;
-    assert_eq!(domain.disclose_read(9, "allowed", &cancelled, never), Err(MutationError::RecoveryRequired));
+    assert_eq!(
+        domain.disclose_read(9, "allowed", &cancelled, never),
+        Err(MutationError::RecoveryRequired)
+    );
 }
 
 #[cfg(target_os = "linux")]

@@ -512,20 +512,33 @@ impl JournaledDomain {
         cancelled: &AtomicBool,
         disclose: impl FnOnce(&[u8]) -> Result<(), MutationError>,
     ) -> Result<(), MutationError> {
-        let mut state = self.state.lock().map_err(|_| MutationError::RecoveryRequired)?;
-        if state.uncertain { return Err(MutationError::RecoveryRequired); }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if state.uncertain {
+            return Err(MutationError::RecoveryRequired);
+        }
         if self.revalidate_recovery_domain().is_err() {
             state.uncertain = true;
             return Err(MutationError::RecoveryRequired);
         }
-        let snapshot = state.journal.snapshot().map_err(|_| MutationError::RecoveryRequired)?;
-        if snapshot.phase == Phase::Pending || snapshot.epoch != self.epoch
-            || !self.matches_generation(&snapshot) {
+        let snapshot = state
+            .journal
+            .snapshot()
+            .map_err(|_| MutationError::RecoveryRequired)?;
+        if snapshot.phase == Phase::Pending
+            || snapshot.epoch != self.epoch
+            || !self.matches_generation(&snapshot)
+        {
             return Err(MutationError::RecoveryRequired);
         }
         let binding = self.binding.as_ref().ok_or(MutationError::Denied)?;
-        if epoch != self.epoch || !valid_name(name) || cancelled.load(Ordering::Acquire)
-            || !binding.permits(self.native.retained_root(), Grant::ReadRegular) {
+        if epoch != self.epoch
+            || !valid_name(name)
+            || cancelled.load(Ordering::Acquire)
+            || !binding.permits(self.native.retained_root(), Grant::ReadRegular)
+        {
             return Err(MutationError::Denied);
         }
         self.native.require_clear_stage()?;
@@ -536,7 +549,8 @@ impl JournaledDomain {
                 return Err(MutationError::RecoveryRequired);
             }
             if cancelled.load(Ordering::Acquire)
-                || !binding.permits(self.native.retained_root(), Grant::ReadRegular) {
+                || !binding.permits(self.native.retained_root(), Grant::ReadRegular)
+            {
                 return Err(MutationError::Denied);
             }
             disclose(bytes)
@@ -735,12 +749,14 @@ fn serve_fresh_sdk_mutations(
                 _ => return Err(IdentityDenied),
             };
             if domain.binding.is_some() {
-                domain.disclose_read(domain.epoch, name, &AtomicBool::new(false), |observed| {
-                    if !custody() || !pipe.commit_allowed(child, sid) || observed != bytes {
-                        return Err(MutationError::Denied);
-                    }
-                    Ok(())
-                }).map_err(|_| IdentityDenied)?;
+                domain
+                    .disclose_read(domain.epoch, name, &AtomicBool::new(false), |observed| {
+                        if !custody() || !pipe.commit_allowed(child, sid) || observed != bytes {
+                            return Err(MutationError::Denied);
+                        }
+                        Ok(())
+                    })
+                    .map_err(|_| IdentityDenied)?;
             }
             if fs::read(root.join(name)).map_err(|_| IdentityDenied)? != bytes {
                 return Err(IdentityDenied);

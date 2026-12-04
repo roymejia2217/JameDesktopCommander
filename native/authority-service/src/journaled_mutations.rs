@@ -677,6 +677,51 @@ impl JournaledDomain {
     }
 }
 
+// Version 1 read request: tag 5, version 1, big-endian path length,
+// exact UTF-8 logical path. This decodes data, never establishes authority.
+fn decode_domain_read_request(payload: &[u8]) -> Option<&str> {
+    if payload.get(..2)? != [5, 1] {
+        return None;
+    }
+    let length = u32::from_be_bytes(payload.get(2..6)?.try_into().ok()?) as usize;
+    let path = payload.get(6..)?;
+    if path.len() != length || length > 264 {
+        return None;
+    }
+    let name = std::str::from_utf8(path).ok()?.strip_prefix("/managed/")?;
+    if !valid_name(name)
+        || !name.as_bytes().first()?.is_ascii_alphanumeric()
+        || !name.ends_with(".txt")
+    {
+        return None;
+    }
+    Some(name)
+}
+
+// The transport owns the authenticated peer and bounded send. Never return
+// the bytes to the caller after releasing the domain's policy/journal fence.
+fn serve_domain_read(
+    domain: &JournaledDomain,
+    payload: &[u8],
+    send: impl FnOnce(&[u8]) -> Result<(), crate::IdentityDenied>,
+    deny: impl FnOnce() -> Result<(), crate::IdentityDenied>,
+) -> Result<(), crate::IdentityDenied> {
+    let Some(name) = decode_domain_read_request(payload) else {
+        return deny();
+    };
+    let mut started = false;
+    let result = domain.disclose_read(domain.epoch, name, &AtomicBool::new(false), |bytes| {
+        started = true;
+        send(bytes).map_err(|_| MutationError::Denied)
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(MutationError::Denied) if !started => deny(),
+        // Never append a denial to a possibly partial disclosure.
+        Err(_) => Err(crate::IdentityDenied),
+    }
+}
+
 // Fixed, nonshipping request plan shared by the local SDK regression and
 // the independently admitted SCM fixture. Never decode a caller's path
 // into a native mutation capability.
@@ -766,6 +811,38 @@ fn serve_fresh_sdk_mutations(
                     return Err(IdentityDenied);
                 }
                 pipe.reply(child, sid, b'A')?;
+                if domain.binding.is_some() {
+                    for _ in 0..if index == 4 { 2 } else { 1 } {
+                        if !custody() {
+                            return Err(IdentityDenied);
+                        }
+                        pipe.challenge(child)?;
+                        let request = pipe.receive(child, sid, 270, Duration::from_secs(5))?;
+                        if !custody() || !pipe.commit_allowed(child, sid) {
+                            return Err(IdentityDenied);
+                        }
+                        let gate = || custody() && pipe.commit_allowed(child, sid);
+                        serve_domain_read(
+                            domain,
+                            &request,
+                            |bytes| {
+                                if !gate() {
+                                    return Err(IdentityDenied);
+                                }
+                                pipe.reply_read(child, sid, bytes)
+                            },
+                            || {
+                                if !gate() {
+                                    return Err(IdentityDenied);
+                                }
+                                pipe.reply(child, sid, b'D')
+                            },
+                        )?;
+                        if snapshot()? != state {
+                            return Err(IdentityDenied);
+                        }
+                    }
+                }
             }
         } else {
             if snapshot()? != initial

@@ -1670,29 +1670,63 @@ fn exercise_sdk_mutation_plan(
     } else {
         None
     };
+    let mut receive = || {
+        let mut conn = first.take().unwrap_or_else(|| {
+            assert!(
+                sdk_ready(listener.as_raw_fd(), libc::POLLIN, 10000),
+                "issued SDK request missing"
+            );
+            listener.accept().unwrap().0
+        });
+        let peer = observe_kernel_peer(&conn).unwrap();
+        assert_eq!(peer, expected_peer);
+        assert!(sdk_alive(pinned));
+        enable_writer_credentials(&conn).unwrap();
+        conn.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        conn.write_all(b"C").unwrap();
+        let observed = receive_attested_frame(&conn, peer, 4096, Duration::from_secs(5)).unwrap();
+        assert!(sdk_alive(pinned));
+        (conn, observed)
+    };
     exercise_sdk_mutation_plan_with_commit_gate(
         domain,
         root,
         db,
-        |_| {
-            let mut conn = first.take().unwrap_or_else(|| {
-                assert!(
-                    sdk_ready(listener.as_raw_fd(), libc::POLLIN, 10000),
-                    "issued SDK request missing"
-                );
-                listener.accept().unwrap().0
-            });
-            let peer = observe_kernel_peer(&conn).unwrap();
-            assert_eq!(peer, expected_peer);
-            assert!(sdk_alive(pinned));
-            enable_writer_credentials(&conn).unwrap();
-            conn.set_write_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            conn.write_all(b"C").unwrap();
-            let observed =
-                receive_attested_frame(&conn, peer, 4096, Duration::from_secs(5)).unwrap();
-            assert!(sdk_alive(pinned));
-            (conn, observed)
+        |index| {
+            if hosted && (2..=5).contains(&index) {
+                let before = Journal::open_existing(db, ID).unwrap().snapshot().unwrap();
+                for _ in 0..if index == 5 { 2 } else { 1 } {
+                    let (conn, payload) = receive();
+                    assert!(linux_sdk_commit_allowed(&conn, pinned));
+                    serve_domain_read(
+                        domain,
+                        &payload,
+                        |bytes| {
+                            if !linux_sdk_commit_allowed(&conn, pinned) {
+                                return Err(crate::IdentityDenied);
+                            }
+                            crate::linux_read_disclosure::disclose_bounded(
+                                &conn,
+                                bytes,
+                                Duration::from_secs(3),
+                            )
+                        },
+                        || {
+                            if !linux_sdk_commit_allowed(&conn, pinned) {
+                                return Err(crate::IdentityDenied);
+                            }
+                            (&conn).write_all(b"D").map_err(|_| crate::IdentityDenied)
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        Journal::open_existing(db, ID).unwrap().snapshot().unwrap(),
+                        before
+                    );
+                }
+            }
+            receive()
         },
         |conn, byte| conn.write_all(&[byte]).unwrap(),
         || sdk_alive(pinned),
@@ -2201,10 +2235,42 @@ fn local_windows_real_sdk_fresh_protected_mutation_channel() {
     assert!(node.is_absolute() && node.is_file() && script.is_file());
     let sid = observe_process_sid().unwrap();
     let system = std::env::var("SystemRoot").unwrap();
-    for wrong_connector in [false, true] {
+    for (wrong_connector, bound_read) in [(false, false), (false, true), (true, false)] {
         let f = Fixture::new();
+        let domain = if bound_read {
+            use crate::managed_policy::{NativeRootIdentity, RootSpec};
+            use jdc_authority_store::policy_bytes::PolicyBytesStore;
+            let root = f.0.join("objects");
+            let held = open_policy_fixture_root(&root).unwrap();
+            let root_ref = "0123456789abcdef0123456789abcdef";
+            let policy = ManagedPolicy::new(vec![RootSpec::new(
+                root_ref.into(),
+                root.to_str().unwrap().into(),
+                NativeRootIdentity::observe(&held).unwrap(),
+                vec![
+                    Grant::ReadRegular,
+                    Grant::Create,
+                    Grant::Append,
+                    Grant::Rewrite,
+                    Grant::Rename,
+                ],
+            )
+            .unwrap()])
+            .unwrap();
+            let serialized =
+                PolicyBytesStore::compile_serialized(1, &policy.encode().unwrap()).unwrap();
+            let snapshot = PolicyBytesStore::read_verified_serialized(&serialized).unwrap();
+            JournaledDomain::open_policy_fixture(
+                &root,
+                &f.0.join("policy.sqlite3"),
+                ID,
+                BoundMutationPolicy::from_snapshot(&snapshot, root_ref).unwrap(),
+            )
+            .unwrap()
+        } else {
+            f.open()
+        };
         let initial = f.state();
-        let domain = f.open();
         let home = f.0.join("client-state");
         fs::create_dir(&home).unwrap();
         let name = format!(
@@ -2218,11 +2284,16 @@ fn local_windows_real_sdk_fresh_protected_mutation_channel() {
         // One fresh, restricted instance throughout the complete SDK plan.
         let pipe = MutationPipe::create_limited_local(&name).unwrap();
         let cmd = format!(
-            r#""{}" "{}" "{}" "{}" --fresh-channel"#,
+            r#""{}" "{}" "{}" "{}" {}"#,
             node.display(),
             script.display(),
             name,
-            home.display()
+            home.display(),
+            if bound_read {
+                "--fresh-domain-read"
+            } else {
+                "--fresh-channel"
+            }
         );
         let home_text = home.to_str().unwrap();
         let mut child = IssuedClient::launch_suspended(
@@ -2702,4 +2773,39 @@ fn hosted_revoked_policy_denies_mutation_admission() {
     );
     assert!(!root.join(".jdc-stage").exists());
     println!("T011_LINUX_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE");
+}
+
+#[test]
+fn domain_read_wire_accepts_only_the_versioned_exact_managed_text_name() {
+    let mut request = vec![5, 1];
+    let path = b"/managed/report.txt";
+    request.extend_from_slice(&(path.len() as u32).to_be_bytes());
+    request.extend_from_slice(path);
+    assert_eq!(decode_domain_read_request(&request), Some("report.txt"));
+    for size in 0..request.len() {
+        assert_eq!(decode_domain_read_request(&request[..size]), None);
+    }
+    let mut trailing = request.clone();
+    trailing.push(0);
+    assert_eq!(decode_domain_read_request(&trailing), None);
+    let mut wrong_version = request.clone();
+    wrong_version[1] = 2;
+    assert_eq!(decode_domain_read_request(&wrong_version), None);
+    for path in [
+        "/outside.txt",
+        "/managed/../report.txt",
+        "/managed/CON.txt",
+        "/managed/.jdc-state",
+        "/managed/a.bin",
+        "/managed/a.txt:stream",
+        "/managed/_hidden.txt",
+        "/managed/-hidden.txt",
+        "/managed/report.txt\n",
+        "/managed/report.TXT",
+    ] {
+        let mut bad = vec![5, 1];
+        bad.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        bad.extend_from_slice(path.as_bytes());
+        assert_eq!(decode_domain_read_request(&bad), None, "{path}");
+    }
 }

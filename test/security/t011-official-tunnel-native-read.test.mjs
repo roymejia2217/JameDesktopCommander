@@ -208,7 +208,7 @@ test('issued Windows SDK publishes readiness only for a live pinned TLS listener
   }
 });
 
-test('runtime managed HTTPS endpoint pins the host and retains recovery across HTTP requests', { timeout: 30000 }, async () => {
+for (const domainRead of [false, true]) test('runtime managed HTTPS endpoint pins the host and retains recovery across HTTP requests (' + (domainRead ? 'domain read' : 'fixed read') + ')', { timeout: 30000 }, async () => {
   const { createIssuedManagedMcpHttpsEndpoint } = await import('../../dist/server.js');
   const dir = await mkdtemp(path.join(tmpdir(), 'jdc-managed-runtime-'));
   const socketName = suffix => process.platform === 'win32'
@@ -222,14 +222,22 @@ test('runtime managed HTTPS endpoint pins the host and retains recovery across H
   const readPeer = createServer(socket => {
     reads++;
     socket.write('C');
-    socket.once('data', request => {
-      assert.deepEqual(request, Buffer.from('R'));
+    const expected = domainRead
+      ? Buffer.concat([Buffer.from([0, 0, 0, 25, 5, 1, 0, 0, 0, 19]), Buffer.from('/managed/report.txt')])
+      : Buffer.from('R');
+    let request = Buffer.alloc(0);
+    const receive = chunk => {
+      request = Buffer.concat([request, chunk]);
+      if (request.length < expected.length) return;
+      socket.off('data', receive);
+      assert.deepEqual(request, expected);
       const bytes = Buffer.from('MANAGED_RUNTIME_BYTES');
       const header = Buffer.alloc(5);
       header[0] = 0x41;
       header.writeUInt32BE(bytes.length, 1);
       socket.end(Buffer.concat([header, bytes]));
-    });
+    };
+    socket.on('data', receive);
   });
   const mutationPeer = createServer(socket => {
     mutations++;
@@ -258,7 +266,9 @@ test('runtime managed HTTPS endpoint pins the host and retains recovery across H
     mutationPeer.listen(mutationSocket);
     await once(mutationPeer, 'listening');
     endpoint = createIssuedManagedMcpHttpsEndpoint(pki, {
-      read: { approvedPath: '/managed/report.txt', open: signal => connect({ path: readSocket, signal }) },
+      read: domainRead
+        ? { kind: 'domain-v1', open: signal => connect({ path: readSocket, signal }), acknowledge: false }
+        : { approvedPath: '/managed/report.txt', open: signal => connect({ path: readSocket, signal }) },
       mutation: { open: signal => connect({ path: mutationSocket, signal }), acknowledge: false },
     });
     endpoint.listen(0, '127.0.0.1');
@@ -305,6 +315,9 @@ test('runtime managed HTTPS endpoint pins the host and retains recovery across H
     assert.equal(mutations, 2);
     const read = await rpc('tools/call', { name: 'read_file', arguments: { path: '/managed/report.txt' } }, 6);
     assert.equal(read.body.result.content[0].text, 'MANAGED_RUNTIME_BYTES');
+    assert.equal(reads, 1);
+    const outside = await rpc('tools/call', { name: 'read_file', arguments: { path: '/outside.txt' } }, 9);
+    assert.equal(outside.body.result.content[0].text, 'E_NATIVE_READ_DENIED');
     assert.equal(reads, 1);
     const denied = await rpc('tools/call', { name: 'start_process', arguments: { command: 'must not execute' } }, 7);
     assert.equal(denied.body.result.isError, true);

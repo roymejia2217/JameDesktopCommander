@@ -357,6 +357,34 @@ impl MutationPipe {
         Ok(())
     }
 
+    pub(super) fn reply_read(
+        &self,
+        issued: BorrowedHandle<'_>,
+        sid: &[u8],
+        bytes: &[u8],
+    ) -> Result<(), IdentityDenied> {
+        if bytes.len() > 1024 * 1024 || !self.commit_allowed(issued, sid) {
+            return Err(IdentityDenied);
+        }
+        crate::windows_pipe_disclosure::disclose_bounded(
+            self.0.as_handle(),
+            bytes,
+            Duration::from_secs(3),
+        )?;
+        let mut ack = [0u8; 1];
+        self.read_attested(
+            issued,
+            sid,
+            &mut ack,
+            deadline(Duration::from_secs(3))?,
+            &mut |_| {},
+        )?;
+        if ack != *b"K" {
+            return Err(IdentityDenied);
+        }
+        Ok(())
+    }
+
     pub(super) fn reply(
         &self,
         issued: BorrowedHandle<'_>,

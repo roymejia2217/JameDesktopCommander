@@ -1,7 +1,7 @@
 import path from 'path';
 import { createMcpHttpRequestHandler, createPinnedMcpHttpsServer, type ManagedMcpTls } from './security/managed-mcp-http.js';
 export { createMcpHttpRequestHandler, createPinnedMcpHttpsServer };
-import { readIssuedNativeBytes, createIssuedNativeReadOperation, createIssuedNativeMutationOperation, type IssuedChannel } from './security/issued-native-channel.js';
+import { readIssuedNativeBytes, createIssuedNativeReadOperation, readIssuedDomainBytes, createIssuedDomainReadOperation, createIssuedNativeMutationOperation, type IssuedChannel } from './security/issued-native-channel.js';
 export { readIssuedNativeBytes, createIssuedNativeReadOperation, createIssuedNativeMutationOperation };
 export { exchangeIssuedMutation, encodeIssuedMutation } from './security/issued-native-channel.js';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -1985,7 +1985,7 @@ export function createManagedMcpHttpsEndpoint(pki: ManagedMcpTls, operations: Ma
  * No request can supply a native socket name or replace an authority.
  */
 export function createIssuedManagedMcpHttpsEndpoint(pki: ManagedMcpTls, channels: Readonly<{
-    read?: Readonly<{ approvedPath: string; open: IssuedChannel }>;
+    read?: Readonly<{ approvedPath: string; open: IssuedChannel }> | Readonly<{ kind: "domain-v1"; open: IssuedChannel; acknowledge: boolean }>;
     mutation?: Readonly<{ open: IssuedChannel; acknowledge: boolean }>;
 }>) {
     const read = channels.read;
@@ -1993,7 +1993,9 @@ export function createIssuedManagedMcpHttpsEndpoint(pki: ManagedMcpTls, channels
     const openRead = read?.open;
     return createManagedMcpHttpsEndpoint(pki, {
         managedRead: read && openRead
-            ? createIssuedNativeReadOperation(read.approvedPath, signal => readIssuedNativeBytes(openRead, 7000, signal))
+            ? 'kind' in read
+                ? createIssuedDomainReadOperation((path, signal) => readIssuedDomainBytes(openRead, path, 7000, signal, read.acknowledge))
+                : createIssuedNativeReadOperation(read.approvedPath, signal => readIssuedNativeBytes(openRead, 7000, signal))
             : undefined,
         managedMutation: mutation
             ? createIssuedNativeMutationOperation(mutation.open, 25000, mutation.acknowledge)

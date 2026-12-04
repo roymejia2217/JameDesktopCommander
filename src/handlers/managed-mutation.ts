@@ -6,12 +6,13 @@ import type { ServerResult } from '../types.js';
 // Narrow nonrelease text namespace. Do not silently reinterpret document,
 // spreadsheet, script, or arbitrary-root legacy operations as plain text.
 const MAX_BYTES = 1024 * 1024;
-const pathSchema = z.string().refine(value => {
+export function isManagedTextPath(value: string): boolean {
     if (!value.startsWith('/managed/')) return false;
     const name = value.slice('/managed/'.length);
     return name.length <= 255 && name.endsWith('.txt') && /^[A-Za-z0-9][A-Za-z0-9._-]*\.txt$/u.test(name)
         && !/^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)/iu.test(name);
-});
+}
+const pathSchema = z.string().refine(isManagedTextPath);
 const writeSchema = z.object({
     path: pathSchema,
     content: z.string().refine(value =>

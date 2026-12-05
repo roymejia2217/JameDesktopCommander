@@ -40,29 +40,42 @@ fn apply_control(
     ServiceControlHandlerResult::NoError
 }
 
+// Fixed service-specific codes. No identity, path, token or request data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum LifecycleFailure {
+    Status = 30,
+    Identity = 31,
+    Selection = 32,
+    Revoked = 33,
+    WorkerStart = 34,
+    Serve = 35,
+    Cleanup = 36,
+}
+
 fn own_worker_scope<T>(
     revocation: &SessionRevocation,
     start: impl FnOnce() -> Result<T, IdentityDenied>,
     serve: impl FnOnce(&mut T) -> Result<(), IdentityDenied>,
     stop: impl FnOnce(T) -> Result<(), IdentityDenied>,
-) -> Result<(), IdentityDenied> {
+) -> Result<(), LifecycleFailure> {
     if revocation.is_revoked() {
-        return Err(IdentityDenied);
+        return Err(LifecycleFailure::Revoked);
     }
     let mut worker = match start() {
         Ok(worker) => worker,
-        Err(error) => {
+        Err(_) => {
             revocation.revoke();
-            return Err(error);
+            return Err(LifecycleFailure::WorkerStart);
         }
     };
     let result = if revocation.is_revoked() {
-        Err(IdentityDenied)
+        Err(LifecycleFailure::Revoked)
     } else {
-        serve(&mut worker)
+        serve(&mut worker).map_err(|_| LifecycleFailure::Serve)
     };
     revocation.revoke();
-    let cleanup = stop(worker);
+    let cleanup = stop(worker).map_err(|_| LifecycleFailure::Cleanup);
     result.and(cleanup)
 }
 
@@ -111,20 +124,22 @@ pub fn run_authorized_session(
         apply_control(&controls, control)
     })
     .map_err(|_| IdentityDenied)?;
-    let result = (|| {
+    let result: Result<(), LifecycleFailure> = (|| {
         handler
             .set_service_status(status(
                 ServiceState::StartPending,
                 ServiceExitCode::Win32(0),
             ))
-            .map_err(|_| IdentityDenied)?;
+            .map_err(|_| LifecycleFailure::Status)?;
         crate::windows_token::require_interaction_launcher_identity()
-            .map_err(|_| IdentityDenied)?;
-        lease.check()?;
-        lease.check_worker(std::os::windows::io::AsHandle::as_handle(&selected))?;
+            .map_err(|_| LifecycleFailure::Identity)?;
+        lease.check().map_err(|_| LifecycleFailure::Selection)?;
+        lease
+            .check_worker(std::os::windows::io::AsHandle::as_handle(&selected))
+            .map_err(|_| LifecycleFailure::Selection)?;
         handler
             .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
-            .map_err(|_| IdentityDenied)?;
+            .map_err(|_| LifecycleFailure::Status)?;
         own_worker_scope(
             &revocation,
             || CrossSessionInteractionWorker::start(lease, channel_id, selected, window),
@@ -146,14 +161,13 @@ pub fn run_authorized_session(
     let terminal = handler
         .set_service_status(status(
             ServiceState::Stopped,
-            if result.is_ok() {
-                ServiceExitCode::Win32(0)
-            } else {
-                ServiceExitCode::ServiceSpecific(1)
+            match result {
+                Ok(()) => ServiceExitCode::Win32(0),
+                Err(failure) => ServiceExitCode::ServiceSpecific(failure as u32),
             },
         ))
         .map_err(|_| IdentityDenied);
-    result.and(terminal)
+    result.map_err(|_| IdentityDenied).and(terminal)
 }
 
 #[cfg(test)]

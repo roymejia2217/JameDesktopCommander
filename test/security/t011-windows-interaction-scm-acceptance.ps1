@@ -166,7 +166,13 @@ try {
   $sddl = 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LC;;;' + $identity.User.Value + ')'
   Invoke-Sc @('sdset',$name,$sddl)
   Invoke-Sc @('start',$name,[string]$selection.session,[string]$selection.pid,[string]$selection.hwnd,[string]$selection.created,$id)
-  if (!$clicked.WaitOne([TimeSpan]::FromSeconds(40))) { throw 'E_INTERACTION_REAL_BUTTON_NOT_INVOKED' }
+  if (!$clicked.WaitOne([TimeSpan]::FromSeconds(40))) {
+    $state = Get-CimInstance Win32_Service -Filter "Name='$name'"
+    $task = Get-ScheduledTask -TaskName $taskName
+    $info = Get-ScheduledTaskInfo -TaskName $taskName
+    Write-Output ('INTERACTION_ACTION_FAILURE serviceState={0} win32Exit={1} specificExit={2} taskState={3} taskResult={4}' -f $state.State,$state.ExitCode,$state.ServiceSpecificExitCode,$task.State,$info.LastTaskResult)
+    throw 'E_INTERACTION_REAL_BUTTON_NOT_INVOKED'
+  }
   if (!$applied.WaitOne([TimeSpan]::FromSeconds(10))) { throw 'E_INTERACTION_SERVICE_APPLIED_WITNESS_MISSING' }
   Invoke-Sc @('stop',$name)
   $controller = Get-Service -Name $name

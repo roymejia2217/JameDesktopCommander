@@ -61,6 +61,20 @@ impl FixtureSelection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum PreparationFailure {
+    Arguments = 10,
+    Session = 11,
+    Token = 12,
+    StagePath = 13,
+    PayloadCustody = 14,
+    TargetHandle = 15,
+    TargetImage = 16,
+    TargetCreation = 17,
+    TargetToken = 18,
+}
+
 fn prepare(
     args: &[OsString],
 ) -> Result<
@@ -70,34 +84,40 @@ fn prepare(
         OwnedHandle,
         Vec<std::fs::File>,
     ),
-    IdentityDenied,
+    PreparationFailure,
 > {
-    let selection = FixtureSelection::parse(args)?;
-    let lease = SessionLease::admit(selection.session, Duration::from_secs(60))?;
-    let token = InteractiveWorkerToken::acquire(&lease).map_err(|_| IdentityDenied)?;
-    let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
-    let root = image.parent().ok_or(IdentityDenied)?;
-    let program_files = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(IdentityDenied)?);
+    use PreparationFailure as F;
+    let selection = FixtureSelection::parse(args).map_err(|_| F::Arguments)?;
+    let lease =
+        SessionLease::admit(selection.session, Duration::from_secs(60)).map_err(|_| F::Session)?;
+    let token = InteractiveWorkerToken::acquire(&lease).map_err(|_| F::Token)?;
+    let image = std::env::current_exe().map_err(|_| F::StagePath)?;
+    let root = image.parent().ok_or(F::StagePath)?;
+    let program_files = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(F::StagePath)?);
     let leaf = root
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or(IdentityDenied)?;
+        .ok_or(F::StagePath)?;
     let suffix = leaf
         .strip_prefix("RDC-410-Interaction-")
-        .ok_or(IdentityDenied)?;
-    crate::windows_interaction_pipe::channel_name(suffix)?;
+        .ok_or(F::StagePath)?;
+    crate::windows_interaction_pipe::channel_name(suffix).map_err(|_| F::StagePath)?;
     if image.file_name().and_then(|n| n.to_str()) != Some("jdc-interaction-scm-proof.exe")
         || root.parent() != Some(program_files.as_path())
     {
-        return Err(IdentityDenied);
+        return Err(F::StagePath);
     }
     let fixture_directory = root.join("interaction-fixture");
     let fixture = fixture_directory.join("RDesktopCommander.InteractionFixture.exe");
     let pins = vec![
-        CrossSessionInteractionWorker::open_payload(root, true, token.user_sid())?,
-        CrossSessionInteractionWorker::open_payload(&image, false, token.user_sid())?,
-        CrossSessionInteractionWorker::open_payload(&fixture_directory, true, token.user_sid())?,
-        CrossSessionInteractionWorker::open_payload(&fixture, false, token.user_sid())?,
+        CrossSessionInteractionWorker::open_payload(root, true, token.user_sid())
+            .map_err(|_| F::PayloadCustody)?,
+        CrossSessionInteractionWorker::open_payload(&image, false, token.user_sid())
+            .map_err(|_| F::PayloadCustody)?,
+        CrossSessionInteractionWorker::open_payload(&fixture_directory, true, token.user_sid())
+            .map_err(|_| F::PayloadCustody)?,
+        CrossSessionInteractionWorker::open_payload(&fixture, false, token.user_sid())
+            .map_err(|_| F::PayloadCustody)?,
     ];
     let raw = unsafe {
         OpenProcess(
@@ -107,7 +127,7 @@ fn prepare(
         )
     };
     if raw.is_null() {
-        return Err(IdentityDenied);
+        return Err(F::TargetHandle);
     }
     let selected = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut buffer = vec![0u16; 32768];
@@ -118,13 +138,13 @@ fn prepare(
         || len == 0
         || len as usize >= buffer.len()
     {
-        return Err(IdentityDenied);
+        return Err(F::TargetImage);
     }
     let actual = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
-    if std::fs::canonicalize(actual).map_err(|_| IdentityDenied)?
-        != std::fs::canonicalize(&fixture).map_err(|_| IdentityDenied)?
+    if std::fs::canonicalize(actual).map_err(|_| F::TargetImage)?
+        != std::fs::canonicalize(&fixture).map_err(|_| F::TargetImage)?
     {
-        return Err(IdentityDenied);
+        return Err(F::TargetImage);
     }
     let (mut created, mut exited, mut kernel, mut user) = (
         FILETIME::default(),
@@ -142,15 +162,15 @@ fn prepare(
         )
     } == 0
     {
-        return Err(IdentityDenied);
+        return Err(F::TargetCreation);
     }
     let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
     if ticks != selection.created as u64 {
-        return Err(IdentityDenied);
+        return Err(F::TargetCreation);
     }
     token
         .verify_worker(selected.as_handle(), &lease)
-        .map_err(|_| IdentityDenied)?;
+        .map_err(|_| F::TargetToken)?;
     Ok((selection, lease, selected, pins))
 }
 
@@ -167,10 +187,10 @@ pub fn run_fixture(args: Vec<OsString>) -> Result<(), IdentityDenied> {
             handler
                 .set_service_status(status(
                     ServiceState::Stopped,
-                    ServiceExitCode::ServiceSpecific(1),
+                    ServiceExitCode::ServiceSpecific(error as u32),
                 ))
                 .map_err(|_| IdentityDenied)?;
-            return Err(error);
+            return Err(IdentityDenied);
         }
     };
     run_authorized_session(
@@ -258,6 +278,10 @@ mod tests {
         .collect();
         assert!(FixtureSelection::parse(&args).is_ok());
         assert!(FixtureSelection::parse(&args[..5]).is_err());
+        assert_eq!(
+            prepare(&args[..5]).err(),
+            Some(PreparationFailure::Arguments)
+        );
         for (index, value) in [
             (0, "other"),
             (1, "0"),

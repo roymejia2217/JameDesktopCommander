@@ -113,3 +113,34 @@ fn revocation_during_start_prevents_entry_but_reaps_worker() {
     );
     assert!(result.is_err());
 }
+
+#[test]
+fn lifecycle_failure_stage_preserves_first_failure_and_cleanup() {
+    let revocation = SessionRevocation::new(7).unwrap();
+    let result = own_worker_scope(
+        &revocation,
+        || Ok(()),
+        |_| Err(IdentityDenied),
+        |_| {
+            assert!(revocation.is_revoked());
+            Err(IdentityDenied)
+        },
+    );
+    assert_eq!(result.err(), Some(LifecycleFailure::Serve));
+    let revocation = SessionRevocation::new(7).unwrap();
+    assert_eq!(
+        own_worker_scope(
+            &revocation,
+            || Err::<(), _>(IdentityDenied),
+            |_| Ok(()),
+            |_| Ok(())
+        )
+        .err(),
+        Some(LifecycleFailure::WorkerStart)
+    );
+    let revocation = SessionRevocation::new(7).unwrap();
+    assert_eq!(
+        own_worker_scope(&revocation, || Ok(()), |_| Ok(()), |_| Err(IdentityDenied)).err(),
+        Some(LifecycleFailure::Cleanup)
+    );
+}

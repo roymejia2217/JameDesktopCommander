@@ -95,11 +95,11 @@ function validateIsolatedInteractionJob(job) {
   }
   const ids = ['scm_interaction_checkout', 'scm_interaction_rust',
     'scm_interaction_dotnet', 'scm_interaction_build',
-    'scm_interaction_publish', 'windows_scm_interaction_acceptance'];
+    'windows_scm_operator_account_acceptance', 'scm_interaction_publish', 'windows_scm_interaction_acceptance'];
   if (job.steps.map(step => step.id).join(',') !== ids.join(',')) {
     reject('isolated interaction step inventory changed');
   }
-  const [checkout, rust, dotnet, build, publish, acceptance] = job.steps;
+  const [checkout, rust, dotnet, build, operator, publish, acceptance] = job.steps;
   for (const step of job.steps) {
     const allowed = step === checkout || step === dotnet
       ? ['id', 'name', 'uses', 'with']
@@ -134,6 +134,18 @@ function validateIsolatedInteractionJob(job) {
     checkExit,
     '',
   ].join('\n');
+  const expectedOperator = [
+    "$ErrorActionPreference = 'Stop'",
+    '$result = @(pwsh -NoProfile -File test/security/t011-windows-operator-account-acceptance.ps1)',
+    '$code = $LASTEXITCODE',
+    '$result | Write-Output',
+    'if ($code -ne 0) { exit $code }',
+    "if ($result -cnotcontains 'T011_WINDOWS_OPERATOR_DISTINCT_ACCOUNT_PASS_NONRELEASE' -or",
+    "    $result -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE') {",
+    "  throw 'E_OPERATOR_ACCOUNT_ACCEPTANCE_VERDICT_MISSING'",
+    '}',
+    '',
+  ].join('\n');
   const expectedPublish = [
     "$ErrorActionPreference = 'Stop'",
     'foreach ($item in @(',
@@ -161,9 +173,9 @@ function validateIsolatedInteractionJob(job) {
     '}',
     '',
   ].join('\n');
-  if (build.shell !== 'pwsh' || publish.shell !== 'pwsh' || acceptance.shell !== 'pwsh' ||
+  if (build.shell !== 'pwsh' || operator.shell !== 'pwsh' || publish.shell !== 'pwsh' || acceptance.shell !== 'pwsh' ||
       publish['working-directory'] !== 'companion/windows-ui' ||
-      build.run !== expectedBuild || publish.run !== expectedPublish ||
+      build.run !== expectedBuild || operator.run !== expectedOperator || publish.run !== expectedPublish ||
       acceptance.run !== expectedAcceptance) {
     reject('mandatory isolated interaction acceptance changed');
   }

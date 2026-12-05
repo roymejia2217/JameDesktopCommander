@@ -5,10 +5,24 @@ mod proof {
     use windows_service::{define_windows_service, service_dispatcher};
     define_windows_service!(ffi_service_main, service_main);
     fn service_main(args: Vec<OsString>) {
-        let _ = jdc_authority_service::windows_interaction_lifecycle::fixture::run_fixture(args);
+        use jdc_authority_service::windows_interaction_lifecycle::fixture;
+        if args.get(1).is_some_and(|arg| arg == "operator-identity") {
+            let _ = fixture::run_operator_identity_fixture(args);
+        } else {
+            let _ = fixture::run_fixture(args);
+        }
     }
     pub fn run() -> ExitCode {
-        if std::env::args_os().len() != 1 {
+        let args: Vec<_> = std::env::args_os().collect();
+        if args
+            .get(1)
+            .is_some_and(|arg| arg == "--operator-identity-client")
+        {
+            return if jdc_authority_service::windows_interaction_lifecycle::fixture::run_operator_identity_client(&args).is_ok() {
+                ExitCode::SUCCESS
+            } else { ExitCode::FAILURE };
+        }
+        if args.len() != 1 {
             return ExitCode::FAILURE;
         }
         match service_dispatcher::start("RDesktopCommanderInteractionLauncher", ffi_service_main) {

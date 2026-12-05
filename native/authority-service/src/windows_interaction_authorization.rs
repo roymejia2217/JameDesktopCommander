@@ -35,7 +35,7 @@ const ADMINS: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
 
 // Windows local/domain account SIDs only. Groups, built-in service identities,
 // ambiguous spellings and cloud-only account formats are not accepted.
-fn parse_account_sid(text: &str) -> Result<Vec<u8>, IdentityDenied> {
+pub(super) fn parse_account_sid(text: &str) -> Result<Vec<u8>, IdentityDenied> {
     let tail = text.strip_prefix("S-1-5-21-").ok_or(IdentityDenied)?;
     let mut values = tail.split('-');
     let mut sid = vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0];
@@ -197,6 +197,100 @@ fn receive_authenticated_request(
     // The listener is consumed after this request. Later bytes cannot grant
     // another selection or extend the authorized session.
     OperatorRequest::decode(&frame)
+}
+
+// Nonshipping account admission proof: exercise the exact protected pipe
+// ACL and last-writer verifier, but never select a real target or issue a worker.
+#[cfg(feature = "scm-interaction-proof")]
+pub(super) fn prove_operator_identity(
+    operator: &[u8],
+    worker: &[u8],
+    channel: &str,
+    cancellation: &SessionRevocation,
+    ready: impl FnOnce() -> Result<(), IdentityDenied>,
+) -> Result<(), IdentityDenied> {
+    require_operator(operator, worker, operator)?;
+    let mut pipe = InteractionPipe::create(channel, operator)?;
+    pipe.bind_revocation(cancellation.clone());
+    ready()?;
+    let end = crate::windows_bounded_pipe_io::deadline(Duration::from_secs(30))?;
+    let request = receive_authenticated_request(&pipe, cancellation, end, operator, worker)?;
+    if request.session != 1
+        || request.pid != 42
+        || request.window != 123
+        || request.created != 456
+        || request.seconds != 60
+        || request.channel != channel
+    {
+        return Err(IdentityDenied);
+    }
+    pipe.write(b"A", end)?;
+    let mut receipt = [0u8; 1];
+    crate::windows_bounded_pipe_io::read_checked_cancellable(
+        pipe.handle(),
+        &mut receipt,
+        end,
+        Some(cancellation.event()),
+        &mut |_| {},
+        || {
+            let peer = crate::windows_pipe_peer::observe_client_sid_after_read(pipe.handle())?;
+            require_operator(operator, worker, &peer)
+        },
+    )?;
+    if receipt != *b"B" {
+        return Err(IdentityDenied);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "scm-interaction-proof")]
+pub(super) fn operator_identity_client(
+    sid: &str,
+    channel: &str,
+    expect_denied: bool,
+) -> Result<(), IdentityDenied> {
+    use std::io::Write;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+    };
+    let sid = parse_account_sid(sid)?;
+    if crate::windows_pipe_peer::observe_process_sid()? != sid {
+        return Err(IdentityDenied);
+    }
+    let name = channel_name(channel)?;
+    let opened = OpenOptions::new()
+        .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(name);
+    if expect_denied {
+        return match opened {
+            Err(e) if e.raw_os_error() == Some(5) => Ok(()),
+            _ => Err(IdentityDenied),
+        };
+    }
+    let mut pipe = opened.map_err(|_| IdentityDenied)?;
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&channel[i * 2..i * 2 + 2], 16).map_err(|_| IdentityDenied)?;
+    }
+    let selection = OperatorWindowSelection {
+        session_id: 1,
+        process_id: 42,
+        window: 123,
+        process_creation_time: 456,
+        duration_seconds: 60,
+        channel: id,
+    };
+    pipe.write_all(&selection.encode()?)
+        .map_err(|_| IdentityDenied)?;
+    let mut ack = [0u8; 1];
+    pipe.read_exact(&mut ack).map_err(|_| IdentityDenied)?;
+    if ack != *b"A" {
+        return Err(IdentityDenied);
+    }
+    pipe.write_all(b"B").map_err(|_| IdentityDenied)?;
+    Ok(())
 }
 
 /// Retain the administrator-owned policy and installation handles for the

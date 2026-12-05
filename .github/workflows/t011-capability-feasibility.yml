@@ -662,6 +662,20 @@ jobs:
           cargo +1.91.1 build --locked --manifest-path native/authority-service/Cargo.toml --features scm-interaction-proof --bin jdc-interaction-scm-proof
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Require independent operator and worker account isolation
+        id: windows_scm_operator_account_acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $result = @(pwsh -NoProfile -File test/security/t011-windows-operator-account-acceptance.ps1)
+          $code = $LASTEXITCODE
+          $result | Write-Output
+          if ($code -ne 0) { exit $code }
+          if ($result -cnotcontains 'T011_WINDOWS_OPERATOR_DISTINCT_ACCOUNT_PASS_NONRELEASE' -or
+              $result -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE') {
+            throw 'E_OPERATOR_ACCOUNT_ACCEPTANCE_VERDICT_MISSING'
+          }
+
       - name: Publish locked worker and disposable UI fixture
         id: scm_interaction_publish
         shell: pwsh

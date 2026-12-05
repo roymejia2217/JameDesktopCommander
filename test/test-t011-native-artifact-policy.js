@@ -138,6 +138,13 @@ test('SCM interaction proof has a mandatory separate artifact-free boundary', ()
   assert.equal(validateNativeArtifactPolicy(workflow), true);
   assert.ok(interaction(workflow).steps.every(s => !/upload-artifact|download-artifact|actions\/cache/i.test(s.uses ?? '')));
 });
+rejectChange('rejects omission of independent operator account acceptance', (_job, doc) => {
+  interaction(doc).steps = interaction(doc).steps.filter(s => s.id !== 'windows_scm_operator_account_acceptance');
+});
+rejectChange('rejects SCM operator account acceptance without cleanup evidence', (_job, doc) => {
+  const step = interaction(doc).steps.find(s => s.id === 'windows_scm_operator_account_acceptance');
+  if (step) step.run = step.run.replace(" -or\n    $result -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE'", '');
+});
 rejectChange('rejects omission of SCM interaction proof', (_job, doc) => {
   delete doc.jobs['scm-interaction-nonrelease'];
 });

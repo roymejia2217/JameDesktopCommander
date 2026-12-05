@@ -28,6 +28,81 @@ use windows_sys::Win32::{
     },
 };
 
+// This mode only tests account authentication. It cannot launch a worker,
+// accept an actual window selection, or expose a remote endpoint.
+fn parse_operator_proof(args: &[OsString]) -> Result<(Vec<u8>, Vec<u8>, String), IdentityDenied> {
+    use crate::windows_interaction_authorization::parse_account_sid;
+    if args.len() != 5 || args[0] != SERVICE_NAME || args[1] != "operator-identity" {
+        return Err(IdentityDenied);
+    }
+    let text = |i: usize| args[i].to_str().ok_or(IdentityDenied);
+    let operator = parse_account_sid(text(2)?)?;
+    let worker = parse_account_sid(text(3)?)?;
+    if operator == worker {
+        return Err(IdentityDenied);
+    }
+    let channel = text(4)?.to_owned();
+    crate::windows_interaction_pipe::channel_name(&channel)?;
+    Ok((operator, worker, channel))
+}
+
+pub fn run_operator_identity_fixture(args: Vec<OsString>) -> Result<(), IdentityDenied> {
+    use crate::windows_interaction_authorization::prove_operator_identity;
+    use crate::windows_interaction_session::SessionRevocation;
+    let cancellation = SessionRevocation::new(0)?;
+    let controls = cancellation.clone();
+    let handler = service_control_handler::register(SERVICE_NAME, move |control| match control {
+        ServiceControl::Stop | ServiceControl::Shutdown => {
+            controls.revoke();
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        _ => ServiceControlHandlerResult::NotImplemented,
+    })
+    .map_err(|_| IdentityDenied)?;
+    let result = (|| {
+        handler
+            .set_service_status(status(
+                ServiceState::StartPending,
+                ServiceExitCode::Win32(0),
+            ))
+            .map_err(|_| IdentityDenied)?;
+        crate::windows_token::require_interaction_launcher_identity()
+            .map_err(|_| IdentityDenied)?;
+        let (operator, worker, channel) = parse_operator_proof(&args)?;
+        prove_operator_identity(&operator, &worker, &channel, &cancellation, || {
+            handler
+                .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
+                .map_err(|_| IdentityDenied)
+        })
+    })();
+    cancellation.revoke();
+    handler
+        .set_service_status(status(
+            ServiceState::Stopped,
+            if result.is_ok() {
+                ServiceExitCode::Win32(0)
+            } else {
+                ServiceExitCode::ServiceSpecific(124)
+            },
+        ))
+        .map_err(|_| IdentityDenied)?;
+    result
+}
+
+pub fn run_operator_identity_client(args: &[OsString]) -> Result<(), IdentityDenied> {
+    if args.len() != 5 || args[1] != "--operator-identity-client" {
+        return Err(IdentityDenied);
+    }
+    let text = |i: usize| args[i].to_str().ok_or(IdentityDenied);
+    let denied = match text(4)? {
+        "allow" => false,
+        "deny" => true,
+        _ => return Err(IdentityDenied),
+    };
+    crate::windows_interaction_authorization::operator_identity_client(text(2)?, text(3)?, denied)
+}
+
 struct FixtureSelection {
     session: u32,
     pid: u32,
@@ -271,6 +346,28 @@ pub fn run_fixture(args: Vec<OsString>) -> Result<(), IdentityDenied> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn operator_identity_proof_requires_two_distinct_accounts_and_canonical_channel() {
+        let good: Vec<OsString> = [
+            SERVICE_NAME,
+            "operator-identity",
+            "S-1-5-21-11-22-33-1001",
+            "S-1-5-21-11-22-33-1002",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        assert!(parse_operator_proof(&good).is_ok());
+        assert!(parse_operator_proof(&good[..4]).is_err());
+        let mut bad = good.clone();
+        bad[3] = bad[2].clone();
+        assert!(parse_operator_proof(&bad).is_err());
+        bad = good;
+        bad[4] = "0".repeat(32).into();
+        assert!(parse_operator_proof(&bad).is_err());
+    }
+
     #[test]
     fn proof_selection_is_exact_and_nonzero() {
         let args: Vec<OsString> = [

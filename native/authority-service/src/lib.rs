@@ -94,6 +94,9 @@ pub mod windows_process_custody;
 pub mod windows_creation_custody;
 
 #[cfg(windows)]
+pub mod windows_interaction_session;
+
+#[cfg(windows)]
 pub mod windows_pipe_peer;
 
 #[cfg(windows)]

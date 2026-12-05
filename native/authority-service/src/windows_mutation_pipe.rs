@@ -19,8 +19,7 @@ use windows_sys::Win32::{
     },
 };
 pub(super) struct MutationPipe(OwnedHandle);
-#[path = "windows_bounded_pipe_io.rs"]
-mod bounded_io;
+use crate::windows_bounded_pipe_io as bounded_io;
 use bounded_io::{deadline, Progress};
 #[cfg(test)]
 use bounded_io::{event, finish};

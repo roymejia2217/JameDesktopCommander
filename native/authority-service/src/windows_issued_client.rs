@@ -269,6 +269,7 @@ pub struct CrossSessionInteractionWorker {
     job: crate::windows_sdk_job::SdkJob,
     peer: IssuedInteractionPeer,
     token: crate::windows_token::InteractiveWorkerToken,
+    pipe: crate::windows_interaction_pipe::InteractionPipe,
     _directory: File,
     _image: File,
 }
@@ -374,21 +375,77 @@ impl CrossSessionInteractionWorker {
         Ok(file)
     }
 
+    /// Start only after independently authenticated selection and consent.
+    /// The retained target handle is supplied by that trusted control plane.
+    /// Never construct it from an MCP argument or ambient foreground window.
+    pub fn start(
+        lease: crate::windows_interaction_session::SessionLease,
+        channel_id: &str,
+        selected: OwnedHandle,
+        window: u64,
+    ) -> Result<AdmittedInteractionWorker, IdentityDenied> {
+        use crate::windows_interaction_pipe::grant_bytes;
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetProcessId, GetProcessTimes},
+        };
+        lease.check_worker(selected.as_handle())?;
+        let pid = unsafe { GetProcessId(selected.as_raw_handle()) };
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if unsafe {
+            GetProcessTimes(
+                selected.as_raw_handle(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return Err(IdentityDenied);
+        }
+        let creation = i64::try_from(
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
+        )
+        .map_err(|_| IdentityDenied)?;
+        // Reject malformed selection before starting a worker.
+        grant_bytes(pid, window, creation, 1)?;
+        let mut owner = Self::launch(lease, channel_id)?;
+        owner.resume()?;
+        // The startup exchange has one five-second deadline. Reserve that
+        // interval so the worker cannot extend the issuer's lease.
+        let seconds = owner
+            .peer
+            .lease
+            .remaining_seconds()?
+            .checked_sub(5)
+            .ok_or(IdentityDenied)?;
+        let grant = grant_bytes(pid, window, creation, seconds)?;
+        owner.pipe.exchange(
+            &grant,
+            || owner.verify_after_read(owner.pipe.handle()),
+            || {
+                owner.peer.lease.check_worker(selected.as_handle())?;
+                owner.check_live()
+            },
+        )?;
+        Ok(AdmittedInteractionWorker { owner, selected })
+    }
+
     /// Launch only the fixed dedicated worker beside the protected launcher.
     /// The opaque channel id identifies a precreated protected pipe; it is
     /// not a grant or secret. No handles are inherited across sessions.
     /// Not called by the existing deny-only SCM or public v1 bridge.
-    pub fn launch(
+    fn launch(
         lease: crate::windows_interaction_session::SessionLease,
         channel_id: &str,
     ) -> Result<Self, IdentityDenied> {
-        if channel_id.len() != 32
-            || !channel_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(IdentityDenied);
-        }
+        crate::windows_interaction_pipe::channel_name(channel_id)?;
         let token = crate::windows_token::InteractiveWorkerToken::acquire(&lease)
             .map_err(|_| IdentityDenied)?;
         let launcher = std::env::current_exe().map_err(|_| IdentityDenied)?;
@@ -400,6 +457,8 @@ impl CrossSessionInteractionWorker {
         Self::validate_image_path(&image)?;
         let directory_pin = Self::open_payload(&directory, true, token.user_sid())?;
         let image_pin = Self::open_payload(&image, false, token.user_sid())?;
+        let pipe =
+            crate::windows_interaction_pipe::InteractionPipe::create(channel_id, token.user_sid())?;
         let job = crate::windows_sdk_job::SdkJob::new_local()?;
         let child = Self::create_suspended(&token, &image, channel_id, &job)?;
         token
@@ -411,6 +470,7 @@ impl CrossSessionInteractionWorker {
             job,
             peer,
             token,
+            pipe,
             _directory: directory_pin,
             _image: image_pin,
         })
@@ -561,16 +621,43 @@ impl CrossSessionInteractionWorker {
             job,
             peer,
             token: _token,
+            pipe,
             _directory,
             _image,
         } = self;
         peer.revoke();
+        drop(pipe);
         job.terminate()?;
         peer.wait_for_exit(Duration::from_secs(5))?;
         // A signaled process is not yet necessarily accounted as zero
         // active processes until the retained process/thread handles close.
         drop(peer);
         job.verify_finished()
+    }
+}
+
+/// Ready only after the actual issued worker acknowledges its bound window.
+/// This is a startup/ownership contract, not a public MCP dispatch surface.
+pub struct AdmittedInteractionWorker {
+    owner: CrossSessionInteractionWorker,
+    selected: OwnedHandle,
+}
+impl AdmittedInteractionWorker {
+    pub fn check_live(&self) -> Result<(), IdentityDenied> {
+        self.owner
+            .peer
+            .lease
+            .check_worker(self.selected.as_handle())?;
+        self.owner.check_live()
+    }
+    pub fn session_changed(&self, id: u32) {
+        self.owner.session_changed(id);
+    }
+    pub fn revoke(&self) {
+        self.owner.revoke();
+    }
+    pub fn stop(self) -> Result<(), IdentityDenied> {
+        self.owner.stop()
     }
 }
 

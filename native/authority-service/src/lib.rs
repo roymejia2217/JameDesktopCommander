@@ -97,6 +97,12 @@ pub mod windows_creation_custody;
 pub mod windows_interaction_session;
 
 #[cfg(windows)]
+mod windows_interaction_pipe;
+
+#[cfg(windows)]
+mod windows_bounded_pipe_io;
+
+#[cfg(windows)]
 pub mod windows_pipe_peer;
 
 #[cfg(windows)]

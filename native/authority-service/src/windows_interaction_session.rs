@@ -134,6 +134,15 @@ impl SessionLease {
         self.original.id
     }
 
+    pub(crate) fn remaining_seconds(&self) -> Result<u32, IdentityDenied> {
+        self.check()?;
+        let remaining = self
+            .expires
+            .checked_duration_since(Instant::now())
+            .ok_or(IdentityDenied)?;
+        u32::try_from(remaining.as_secs()).map_err(|_| IdentityDenied)
+    }
+
     pub fn check(&self) -> Result<(), IdentityDenied> {
         if self.revoked.load(Ordering::Acquire) {
             return Err(IdentityDenied);

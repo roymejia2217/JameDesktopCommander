@@ -274,6 +274,22 @@ pub struct CrossSessionInteractionWorker {
     _image: File,
 }
 
+// Fixed local SCM diagnostics. No identity, paths, request data or Win32
+// error strings are disclosed. Each failure still retires the owned worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum WorkerStartupFailure {
+    Selection = 140,
+    Token = 141,
+    Payload = 142,
+    Pipe = 143,
+    Job = 144,
+    Creation = 145,
+    Verification = 146,
+    Resume = 147,
+    Handshake = 148,
+}
+
 impl CrossSessionInteractionWorker {
     const IMAGE: &'static str = "RDesktopCommander.InteractionWorker.exe";
 
@@ -387,13 +403,16 @@ impl CrossSessionInteractionWorker {
         channel_id: &str,
         selected: OwnedHandle,
         window: u64,
-    ) -> Result<AdmittedInteractionWorker, IdentityDenied> {
+    ) -> Result<AdmittedInteractionWorker, WorkerStartupFailure> {
         use crate::windows_interaction_pipe::grant_bytes;
         use windows_sys::Win32::{
             Foundation::FILETIME,
             System::Threading::{GetProcessId, GetProcessTimes},
         };
-        lease.check_worker(selected.as_handle())?;
+        use WorkerStartupFailure as F;
+        lease
+            .check_worker(selected.as_handle())
+            .map_err(|_| F::Selection)?;
         let pid = unsafe { GetProcessId(selected.as_raw_handle()) };
         let (mut creation, mut exit, mut kernel, mut user) = (
             FILETIME::default(),
@@ -411,33 +430,37 @@ impl CrossSessionInteractionWorker {
             )
         } == 0
         {
-            return Err(IdentityDenied);
+            return Err(F::Selection);
         }
         let creation = i64::try_from(
             (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
         )
-        .map_err(|_| IdentityDenied)?;
+        .map_err(|_| F::Selection)?;
         // Reject malformed selection before starting a worker.
-        grant_bytes(pid, window, creation, 1)?;
+        grant_bytes(pid, window, creation, 1).map_err(|_| F::Selection)?;
         let mut owner = Self::launch(lease, channel_id)?;
-        owner.resume()?;
+        owner.resume().map_err(|_| F::Resume)?;
         // The startup exchange has one five-second deadline. Reserve that
         // interval so the worker cannot extend the issuer's lease.
         let seconds = owner
             .peer
             .lease
-            .remaining_seconds()?
+            .remaining_seconds()
+            .map_err(|_| F::Handshake)?
             .checked_sub(5)
-            .ok_or(IdentityDenied)?;
-        let grant = grant_bytes(pid, window, creation, seconds)?;
-        owner.pipe.exchange(
-            &grant,
-            || owner.verify_after_read(owner.pipe.handle()),
-            || {
-                owner.peer.lease.check_worker(selected.as_handle())?;
-                owner.check_live()
-            },
-        )?;
+            .ok_or(F::Handshake)?;
+        let grant = grant_bytes(pid, window, creation, seconds).map_err(|_| F::Handshake)?;
+        owner
+            .pipe
+            .exchange(
+                &grant,
+                || owner.verify_after_read(owner.pipe.handle()),
+                || {
+                    owner.peer.lease.check_worker(selected.as_handle())?;
+                    owner.check_live()
+                },
+            )
+            .map_err(|_| F::Handshake)?;
         Ok(AdmittedInteractionWorker { owner, selected })
     }
 
@@ -448,29 +471,35 @@ impl CrossSessionInteractionWorker {
     fn launch(
         lease: crate::windows_interaction_session::SessionLease,
         channel_id: &str,
-    ) -> Result<Self, IdentityDenied> {
-        crate::windows_interaction_pipe::channel_name(channel_id)?;
-        let token = crate::windows_token::InteractiveWorkerToken::acquire(&lease)
-            .map_err(|_| IdentityDenied)?;
-        let launcher = std::env::current_exe().map_err(|_| IdentityDenied)?;
+    ) -> Result<Self, WorkerStartupFailure> {
+        use WorkerStartupFailure as F;
+        crate::windows_interaction_pipe::channel_name(channel_id).map_err(|_| F::Pipe)?;
+        let token =
+            crate::windows_token::InteractiveWorkerToken::acquire(&lease).map_err(|_| F::Token)?;
+        let launcher = std::env::current_exe().map_err(|_| F::Payload)?;
         let directory = launcher
             .parent()
-            .ok_or(IdentityDenied)?
+            .ok_or(F::Payload)?
             .join("interaction-worker");
         let image = directory.join(Self::IMAGE);
-        Self::validate_image_path(&image)?;
-        let directory_pin = Self::open_payload(&directory, true, token.user_sid())?;
-        let image_pin = Self::open_payload(&image, false, token.user_sid())?;
+        Self::validate_image_path(&image).map_err(|_| F::Payload)?;
+        let directory_pin =
+            Self::open_payload(&directory, true, token.user_sid()).map_err(|_| F::Payload)?;
+        let image_pin =
+            Self::open_payload(&image, false, token.user_sid()).map_err(|_| F::Payload)?;
         let mut pipe =
-            crate::windows_interaction_pipe::InteractionPipe::create(channel_id, token.user_sid())?;
+            crate::windows_interaction_pipe::InteractionPipe::create(channel_id, token.user_sid())
+                .map_err(|_| F::Pipe)?;
         pipe.bind_revocation(lease.revocation());
-        let job = crate::windows_sdk_job::SdkJob::new_local()?;
-        let child = Self::create_suspended(&token, &image, channel_id, &job)?;
+        let job = crate::windows_sdk_job::SdkJob::new_local().map_err(|_| F::Job)?;
+        let child =
+            Self::create_suspended(&token, &image, channel_id, &job).map_err(|_| F::Creation)?;
         token
             .verify_worker(child.process_handle(), &lease)
-            .map_err(|_| IdentityDenied)?;
-        job.verify_member(child.process_handle())?;
-        let peer = IssuedInteractionPeer::bind(lease, child)?;
+            .map_err(|_| F::Verification)?;
+        job.verify_member(child.process_handle())
+            .map_err(|_| F::Verification)?;
+        let peer = IssuedInteractionPeer::bind(lease, child).map_err(|_| F::Verification)?;
         Ok(Self {
             job,
             peer,

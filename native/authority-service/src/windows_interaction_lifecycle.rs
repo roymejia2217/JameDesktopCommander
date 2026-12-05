@@ -6,7 +6,9 @@ pub use crate::windows_interaction_authorization::{
 };
 use crate::{
     windows_interaction_session::{SessionLease, SessionRevocation},
-    windows_issued_client::{AdmittedInteractionWorker, CrossSessionInteractionWorker},
+    windows_issued_client::{
+        AdmittedInteractionWorker, CrossSessionInteractionWorker, WorkerStartupFailure,
+    },
     IdentityDenied,
 };
 use std::{
@@ -49,22 +51,37 @@ fn apply_control(
 
 // Fixed service-specific codes. No identity, path, token or request data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 enum LifecycleFailure {
-    Status = 30,
-    Identity = 31,
-    Selection = 32,
-    Revoked = 33,
-    WorkerStart = 34,
-    Serve = 35,
-    Cleanup = 36,
-    OperatorPolicy = 37,
-    OperatorAdmission = 38,
+    Status,
+    Identity,
+    Selection,
+    Revoked,
+    WorkerStart(WorkerStartupFailure),
+    Serve,
+    Cleanup,
+    OperatorPolicy,
+    OperatorAdmission,
+}
+
+impl LifecycleFailure {
+    fn code(self) -> u32 {
+        match self {
+            Self::Status => 30,
+            Self::Identity => 31,
+            Self::Selection => 32,
+            Self::Revoked => 33,
+            Self::WorkerStart(stage) => stage as u32,
+            Self::Serve => 35,
+            Self::Cleanup => 36,
+            Self::OperatorPolicy => 37,
+            Self::OperatorAdmission => 38,
+        }
+    }
 }
 
 fn own_worker_scope<T>(
     revocation: &SessionRevocation,
-    start: impl FnOnce() -> Result<T, IdentityDenied>,
+    start: impl FnOnce() -> Result<T, LifecycleFailure>,
     serve: impl FnOnce(&mut T) -> Result<(), IdentityDenied>,
     stop: impl FnOnce(T) -> Result<(), IdentityDenied>,
 ) -> Result<(), LifecycleFailure> {
@@ -73,9 +90,9 @@ fn own_worker_scope<T>(
     }
     let mut worker = match start() {
         Ok(worker) => worker,
-        Err(_) => {
+        Err(failure) => {
             revocation.revoke();
-            return Err(LifecycleFailure::WorkerStart);
+            return Err(failure);
         }
     };
     let result = if revocation.is_revoked() {
@@ -132,7 +149,10 @@ fn execute_selection(
             .map_err(|_| LifecycleFailure::Selection)?;
         own_worker_scope(
             &revocation,
-            || CrossSessionInteractionWorker::start(lease, channel_id, selected, window),
+            || {
+                CrossSessionInteractionWorker::start(lease, channel_id, selected, window)
+                    .map_err(LifecycleFailure::WorkerStart)
+            },
             |worker| serve(worker, &revocation),
             |worker| {
                 let pending = handler
@@ -160,7 +180,7 @@ fn terminal_status(
             ServiceState::Stopped,
             match result {
                 Ok(()) => ServiceExitCode::Win32(0),
-                Err(failure) => ServiceExitCode::ServiceSpecific(failure as u32),
+                Err(failure) => ServiceExitCode::ServiceSpecific(failure.code()),
             },
         ))
         .map_err(|_| IdentityDenied);

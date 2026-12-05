@@ -132,7 +132,7 @@ pub fn run_host_relay_fixture(args: Vec<OsString>) -> Result<(), IdentityDenied>
             return Err(IdentityDenied);
         }
         let sid = crate::windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?;
-        configure_launcher_process_observation(&operator, Some(&sid))?;
+        configure_launcher_process_observation(Some(&operator), Some(&sid), None)?;
         handler
             .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
             .map_err(|_| IdentityDenied)?;
@@ -223,6 +223,7 @@ enum PreparationFailure {
     TargetImage = 16,
     TargetCreation = 17,
     TargetToken = 18,
+    LauncherObservation = 19,
     TokenIssuer = 120,
     TokenSession = 121,
     TokenQuery = 122,
@@ -348,6 +349,14 @@ fn prepare(
     token
         .verify_worker(selected.as_handle(), &lease)
         .map_err(|_| F::TargetToken)?;
+    // Fixed nonrelease fixture uses the same independently checked worker
+    // observation rights as the protected launcher, with no operator grant.
+    crate::windows_interaction_authorization::configure_launcher_process_observation(
+        None,
+        None,
+        Some(token.user_sid()),
+    )
+    .map_err(|_| F::LauncherObservation)?;
     Ok((selection, lease, selected, pins))
 }
 

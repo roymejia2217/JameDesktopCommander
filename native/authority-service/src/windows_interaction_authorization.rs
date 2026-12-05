@@ -215,14 +215,51 @@ fn launcher_token_observation_sddl(operator: &[u8]) -> Result<String, IdentityDe
     Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0008;;;{sid})"))
 }
 
+fn launcher_observation_descriptors(
+    operator: Option<&[u8]>,
+    host: Option<&[u8]>,
+    worker: Option<&[u8]>,
+) -> Result<(String, String), IdentityDenied> {
+    const BASE: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+    let (mut process_sddl, mut token_sddl) = match operator {
+        Some(operator) => (
+            launcher_observation_sddl(operator)?,
+            launcher_token_observation_sddl(operator)?,
+        ),
+        None => (BASE.into(), BASE.into()),
+    };
+    if let Some(host) = host {
+        let sid = crate::windows_interaction_pipe::sid_string(host)?;
+        if host != crate::windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?
+            || Some(host) == operator
+            || Some(host) == worker
+        {
+            return Err(IdentityDenied);
+        }
+        token_sddl.push_str(&format!("(A;;0x0008;;;{sid})"));
+        process_sddl.push_str(&format!("(A;;0x00101000;;;{sid})"));
+    }
+    if let Some(worker) = worker {
+        if Some(worker) == operator {
+            return Err(IdentityDenied);
+        }
+        let sid = crate::windows_interaction_pipe::sid_string(worker)?;
+        parse_account_sid(&sid)?;
+        // The worker verifies the SCM PID and liveness; no token access.
+        process_sddl.push_str(&format!("(A;;0x00101000;;;{sid})"));
+    }
+    Ok((process_sddl, token_sddl))
+}
+
 #[cfg(feature = "scm-interaction-proof")]
 fn configure_operator_process_observation(operator: &[u8]) -> Result<(), IdentityDenied> {
-    configure_launcher_process_observation(operator, None)
+    configure_launcher_process_observation(Some(operator), None, None)
 }
 
 pub(super) fn configure_launcher_process_observation(
-    operator: &[u8],
+    operator: Option<&[u8]>,
     host: Option<&[u8]>,
+    worker: Option<&[u8]>,
 ) -> Result<(), IdentityDenied> {
     use std::ptr;
     use windows_sys::Win32::{
@@ -240,18 +277,7 @@ pub(super) fn configure_launcher_process_observation(
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
     // Only the dedicated service's own verified token: query, never
     // duplicate/impersonate/assign/adjust. No other token is selected.
-    let mut token_sddl = launcher_token_observation_sddl(operator)?;
-    let mut process_sddl = launcher_observation_sddl(operator)?;
-    if let Some(host) = host {
-        let sid = crate::windows_interaction_pipe::sid_string(host)?;
-        if host != crate::windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?
-            || host == operator
-        {
-            return Err(IdentityDenied);
-        }
-        token_sddl.push_str(&format!("(A;;0x0008;;;{sid})"));
-        process_sddl.push_str(&format!("(A;;0x00101000;;;{sid})"));
-    }
+    let (process_sddl, token_sddl) = launcher_observation_descriptors(operator, host, worker)?;
     set_observation_dacl(token.as_raw_handle(), &token_sddl)?;
     set_observation_dacl(current, &process_sddl)
 }
@@ -583,7 +609,11 @@ impl OperatorPolicy {
         cancellation: SessionRevocation,
     ) -> Result<InteractionPipe, IdentityDenied> {
         let host = crate::windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?;
-        configure_launcher_process_observation(&self.operator, Some(&host))?;
+        configure_launcher_process_observation(
+            Some(&self.operator),
+            Some(&host),
+            Some(&self.worker),
+        )?;
         let mut pipe = InteractionPipe::create_operator(&self.operator)?;
         pipe.bind_revocation(cancellation);
         Ok(pipe)
@@ -940,6 +970,28 @@ mod tests {
         );
         assert!(launcher_token_observation_sddl(SYSTEM).is_err());
         assert!(launcher_token_observation_sddl(ADMINS).is_err());
+    }
+
+    #[test]
+    fn worker_observes_only_launcher_process_not_its_token() {
+        let operator = sid(1001);
+        let worker = sid(1002);
+        let (process, token) =
+            launcher_observation_descriptors(Some(&operator), None, Some(&worker)).unwrap();
+        assert_eq!(process, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00101000;;;S-1-5-21-11-22-33-1001)(A;;0x00101000;;;S-1-5-21-11-22-33-1002)");
+        assert_eq!(
+            token,
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0008;;;S-1-5-21-11-22-33-1001)"
+        );
+        let (process, token) = launcher_observation_descriptors(None, None, Some(&worker)).unwrap();
+        assert_eq!(
+            process,
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00101000;;;S-1-5-21-11-22-33-1002)"
+        );
+        assert_eq!(token, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        assert!(launcher_observation_descriptors(Some(&operator), None, Some(&operator)).is_err());
+        assert!(launcher_observation_descriptors(None, None, Some(SYSTEM)).is_err());
+        assert!(launcher_observation_descriptors(None, None, Some(ADMINS)).is_err());
     }
 
     #[test]

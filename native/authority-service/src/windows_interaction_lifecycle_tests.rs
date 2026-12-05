@@ -62,7 +62,7 @@ fn lifecycle_never_serves_after_start_failure_or_skips_owned_cleanup() {
                 if start_ok {
                     Ok(())
                 } else {
-                    Err(IdentityDenied)
+                    Err(LifecycleFailure::WorkerStart(WorkerStartupFailure::Payload))
                 }
             },
             |_| {
@@ -157,16 +157,50 @@ fn lifecycle_failure_stage_preserves_first_failure_and_cleanup() {
     assert_eq!(
         own_worker_scope(
             &revocation,
-            || Err::<(), _>(IdentityDenied),
+            || Err::<(), _>(LifecycleFailure::WorkerStart(
+                WorkerStartupFailure::Handshake
+            )),
             |_| Ok(()),
             |_| Ok(())
         )
         .err(),
-        Some(LifecycleFailure::WorkerStart)
+        Some(LifecycleFailure::WorkerStart(
+            WorkerStartupFailure::Handshake
+        ))
     );
     let revocation = SessionRevocation::new(7).unwrap();
     assert_eq!(
         own_worker_scope(&revocation, || Ok(()), |_| Ok(()), |_| Err(IdentityDenied)).err(),
         Some(LifecycleFailure::Cleanup)
     );
+}
+
+#[test]
+fn worker_start_codes_are_distinct_and_do_not_mask_revocation() {
+    let codes = [
+        WorkerStartupFailure::Selection,
+        WorkerStartupFailure::Token,
+        WorkerStartupFailure::Payload,
+        WorkerStartupFailure::Pipe,
+        WorkerStartupFailure::Job,
+        WorkerStartupFailure::Creation,
+        WorkerStartupFailure::Verification,
+        WorkerStartupFailure::Resume,
+        WorkerStartupFailure::Handshake,
+    ];
+    for (index, code) in codes.into_iter().enumerate() {
+        let revocation = SessionRevocation::new(7).unwrap();
+        let failure = LifecycleFailure::WorkerStart(code);
+        assert_eq!(failure.code(), 140 + index as u32);
+        assert_eq!(
+            own_worker_scope(
+                &revocation,
+                || Err::<(), _>(failure),
+                |_| panic!("failed worker must not serve"),
+                |_| panic!("no worker to stop")
+            ),
+            Err(failure)
+        );
+        assert!(revocation.is_revoked());
+    }
 }

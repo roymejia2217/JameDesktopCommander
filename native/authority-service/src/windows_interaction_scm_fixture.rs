@@ -90,6 +90,82 @@ pub fn run_operator_identity_fixture(args: Vec<OsString>) -> Result<(), Identity
     result
 }
 
+/// Non-release only: actual restricted SCM host, never a desktop grant.
+pub fn run_host_relay_fixture(args: Vec<OsString>) -> Result<(), IdentityDenied> {
+    use crate::{
+        windows_interaction_authorization::{
+            configure_launcher_process_observation, parse_account_sid,
+        },
+        windows_interaction_session::SessionRevocation,
+    };
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    let cancellation = SessionRevocation::new(0)?;
+    let controls = cancellation.clone();
+    let handler = service_control_handler::register(SERVICE_NAME, move |control| match control {
+        ServiceControl::Stop | ServiceControl::Shutdown => {
+            controls.revoke();
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        _ => ServiceControlHandlerResult::NotImplemented,
+    })
+    .map_err(|_| IdentityDenied)?;
+    let result = (|| {
+        handler
+            .set_service_status(status(
+                ServiceState::StartPending,
+                ServiceExitCode::Win32(0),
+            ))
+            .map_err(|_| IdentityDenied)?;
+        crate::windows_token::require_interaction_launcher_identity()
+            .map_err(|_| IdentityDenied)?;
+        if args.len() != 4 || args[0] != SERVICE_NAME || args[1] != "host-relay" {
+            return Err(IdentityDenied);
+        }
+        let operator = parse_account_sid(args[2].to_str().ok_or(IdentityDenied)?)?;
+        let channel = args[3].to_str().ok_or(IdentityDenied)?;
+        crate::windows_interaction_pipe::channel_name(channel)?;
+        let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
+        let root = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(IdentityDenied)?)
+            .join("RDesktopCommander Managed Candidate");
+        if image != root.join("jdc-interaction-scm-proof.exe") {
+            return Err(IdentityDenied);
+        }
+        let sid = crate::windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?;
+        configure_launcher_process_observation(&operator, Some(&sid))?;
+        handler
+            .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
+            .map_err(|_| IdentityDenied)?;
+        crate::windows_interaction_host_relay::serve_denial_fixture(&cancellation, || {
+            let name: Vec<u16> = format!(r"Global\RDC-410-{channel}-host-ready")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+            if raw.is_null() {
+                return Err(IdentityDenied);
+            }
+            let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+            if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+                return Err(IdentityDenied);
+            }
+            Ok(())
+        })
+    })();
+    cancellation.revoke();
+    handler
+        .set_service_status(status(
+            ServiceState::Stopped,
+            if result.is_ok() {
+                ServiceExitCode::Win32(0)
+            } else {
+                ServiceExitCode::ServiceSpecific(134)
+            },
+        ))
+        .map_err(|_| IdentityDenied)?;
+    result
+}
+
 pub fn run_operator_identity_client(args: &[OsString]) -> Result<(), u8> {
     if args.len() != 5 || args[1] != "--operator-identity-client" {
         return Err(1);

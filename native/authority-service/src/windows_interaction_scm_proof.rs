@@ -8,6 +8,8 @@ mod proof {
         use jdc_authority_service::windows_interaction_lifecycle::fixture;
         if args.get(1).is_some_and(|arg| arg == "operator-identity") {
             let _ = fixture::run_operator_identity_fixture(args);
+        } else if args.get(1).is_some_and(|arg| arg == "host-relay") {
+            let _ = fixture::run_host_relay_fixture(args);
         } else {
             let _ = fixture::run_fixture(args);
         }

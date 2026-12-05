@@ -221,7 +221,11 @@ impl AdmissionControls {
 /// authenticated, distinct operator account determine the selection, not SCM
 /// arguments or an MCP request. The independently issued host transport is
 /// supplied by the protected launcher; no general listener is exposed here.
-pub fn run_operator_authorized_session(
+pub fn run_protected_host_session() -> Result<(), IdentityDenied> {
+    run_operator_authorized_session(crate::windows_interaction_host_relay::serve)
+}
+
+fn run_operator_authorized_session(
     serve: impl FnOnce(&mut AdmittedInteractionWorker, &SessionRevocation) -> Result<(), IdentityDenied>,
 ) -> Result<(), IdentityDenied> {
     use crate::windows_interaction_authorization::OperatorPolicy;

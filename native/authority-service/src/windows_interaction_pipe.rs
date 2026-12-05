@@ -91,6 +91,10 @@ impl InteractionPipe {
         Self::create_named(r"\\.\pipe\RDesktopCommander.Operator.v1", operator_sid)
     }
 
+    pub(super) fn create_host(host_sid: &[u8]) -> Result<Self, IdentityDenied> {
+        Self::create_named(r"\\.\pipe\RDesktopCommander.InteractionHost.v1", host_sid)
+    }
+
     fn create_named(name: &str, peer_sid: &[u8]) -> Result<Self, IdentityDenied> {
         let sid = sid_string(peer_sid)?;
         // Explicit duplex data + read attributes + synchronize, no
@@ -166,7 +170,7 @@ impl InteractionPipe {
         self.revocation.as_ref().map(SessionRevocation::event)
     }
 
-    fn read(
+    pub(super) fn read(
         &self,
         bytes: &mut [u8],
         end: Instant,

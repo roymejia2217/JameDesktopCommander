@@ -42,6 +42,16 @@ name = "jdc-interaction-scm-proof"
 path = "src/windows_interaction_scm_proof.rs"
 required-features = ["scm-interaction-proof"]
 
+# Fixed protected interaction service entrypoints. Not registered or packaged
+# until installed custody and independent-host acceptance are proven.
+[[bin]]
+name = "rdc-interaction-launcher"
+path = "src/windows_interaction_launcher_main.rs"
+
+[[bin]]
+name = "rdc-interaction-host"
+path = "src/windows_interaction_host_main.rs"
+
 # Opt-in non-release fixtures.
 [features]
 scm-interaction-proof = []

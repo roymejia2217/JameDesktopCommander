@@ -102,6 +102,10 @@ mod windows_interaction_authorization;
 pub mod windows_interaction_lifecycle;
 
 #[cfg(windows)]
+pub mod windows_interaction_host;
+#[cfg(windows)]
+mod windows_interaction_host_relay;
+#[cfg(windows)]
 mod windows_interaction_pipe;
 
 #[cfg(windows)]

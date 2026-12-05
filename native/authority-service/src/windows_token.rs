@@ -497,10 +497,46 @@ pub(crate) fn verify_scm_fixture_token(
     role: ScmFixtureRole,
     token: HANDLE,
 ) -> Result<(), TokenUnverifiable> {
-    use windows_sys::Win32::Security::LookupPrivilegeValueW;
     let expected = fixture_role_sid(role)?;
-    let user = token_user_matches_service(token, &expected)?.ok_or(TokenUnverifiable)?;
-    let snapshot = verified_snapshot(token, &expected, user)?;
+    verify_restricted_service_token(token, &expected)
+}
+
+/// Fixed independent host service; no arbitrary account may select this role.
+pub(crate) const INTERACTION_HOST_ACCOUNT: &str = r"NT SERVICE\RDesktopCommanderInteractionHost";
+
+pub(crate) fn interaction_host_sid() -> Result<Vec<u8>, TokenUnverifiable> {
+    let sid = lookup_account_sid(INTERACTION_HOST_ACCOUNT)?;
+    Ok(sid.sid(sid.words.as_ptr().cast_mut().cast())?.to_vec())
+}
+
+pub(crate) fn verify_interaction_host_process_identity(
+    process: std::os::windows::io::BorrowedHandle<'_>,
+) -> Result<(), TokenUnverifiable> {
+    use std::os::windows::io::AsRawHandle;
+    let token = open_process_token(process.as_raw_handle())?;
+    verify_interaction_host_token(&token)
+}
+
+pub(crate) fn verify_interaction_host_current_identity() -> Result<(), TokenUnverifiable> {
+    verify_interaction_host_token(&open_current_process_token()?)
+}
+
+fn verify_interaction_host_token(token: &Handle) -> Result<(), TokenUnverifiable> {
+    use windows_sys::Win32::Security::TokenSessionId;
+    if query(token.0, TokenSessionId)?.fixed::<u32>()? != 0 {
+        return Err(TokenUnverifiable);
+    }
+    let expected = lookup_account_sid(INTERACTION_HOST_ACCOUNT)?;
+    verify_restricted_service_token(token.0, &expected)
+}
+
+fn verify_restricted_service_token(
+    token: HANDLE,
+    expected: &RawInfo,
+) -> Result<(), TokenUnverifiable> {
+    use windows_sys::Win32::Security::LookupPrivilegeValueW;
+    let user = token_user_matches_service(token, expected)?.ok_or(TokenUnverifiable)?;
+    let snapshot = verified_snapshot(token, expected, user)?;
     if !matches!(
         snapshot.classify(),
         TokenFinding::ObservedDenyOnly | TokenFinding::PrivilegeBaselineUnreviewed

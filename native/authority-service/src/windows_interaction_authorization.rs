@@ -215,7 +215,15 @@ fn launcher_token_observation_sddl(operator: &[u8]) -> Result<String, IdentityDe
     Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0008;;;{sid})"))
 }
 
+#[cfg(feature = "scm-interaction-proof")]
 fn configure_operator_process_observation(operator: &[u8]) -> Result<(), IdentityDenied> {
+    configure_launcher_process_observation(operator, None)
+}
+
+pub(super) fn configure_launcher_process_observation(
+    operator: &[u8],
+    host: Option<&[u8]>,
+) -> Result<(), IdentityDenied> {
     use std::ptr;
     use windows_sys::Win32::{
         Security::TOKEN_QUERY,
@@ -232,14 +240,23 @@ fn configure_operator_process_observation(operator: &[u8]) -> Result<(), Identit
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
     // Only the dedicated service's own verified token: query, never
     // duplicate/impersonate/assign/adjust. No other token is selected.
-    set_observation_dacl(
-        token.as_raw_handle(),
-        &launcher_token_observation_sddl(operator)?,
-    )?;
-    set_observation_dacl(current, &launcher_observation_sddl(operator)?)
+    let mut token_sddl = launcher_token_observation_sddl(operator)?;
+    let mut process_sddl = launcher_observation_sddl(operator)?;
+    if let Some(host) = host {
+        let sid = crate::windows_interaction_pipe::sid_string(host)?;
+        if host != crate::windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?
+            || host == operator
+        {
+            return Err(IdentityDenied);
+        }
+        token_sddl.push_str(&format!("(A;;0x0008;;;{sid})"));
+        process_sddl.push_str(&format!("(A;;0x00101000;;;{sid})"));
+    }
+    set_observation_dacl(token.as_raw_handle(), &token_sddl)?;
+    set_observation_dacl(current, &process_sddl)
 }
 
-fn set_observation_dacl(
+pub(super) fn set_observation_dacl(
     handle: windows_sys::Win32::Foundation::HANDLE,
     sddl: &str,
 ) -> Result<(), IdentityDenied> {
@@ -565,7 +582,8 @@ impl OperatorPolicy {
         &self,
         cancellation: SessionRevocation,
     ) -> Result<InteractionPipe, IdentityDenied> {
-        configure_operator_process_observation(&self.operator)?;
+        let host = crate::windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?;
+        configure_launcher_process_observation(&self.operator, Some(&host))?;
         let mut pipe = InteractionPipe::create_operator(&self.operator)?;
         pipe.bind_revocation(cancellation);
         Ok(pipe)

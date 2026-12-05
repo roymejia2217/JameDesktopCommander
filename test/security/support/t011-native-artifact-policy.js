@@ -95,13 +95,16 @@ function validateIsolatedInteractionJob(job) {
   }
   const ids = ['scm_interaction_checkout', 'scm_interaction_rust',
     'scm_interaction_dotnet', 'scm_interaction_build',
-    'windows_scm_operator_account_acceptance', 'scm_interaction_publish', 'windows_scm_interaction_acceptance'];
+    'windows_scm_operator_account_acceptance', 'scm_interaction_node',
+    'scm_interaction_dependencies', 'scm_interaction_runtime', 'scm_interaction_host_build',
+    'windows_scm_interaction_host_acceptance', 'scm_interaction_publish', 'windows_scm_interaction_acceptance'];
   if (job.steps.map(step => step.id).join(',') !== ids.join(',')) {
     reject('isolated interaction step inventory changed');
   }
-  const [checkout, rust, dotnet, build, operator, publish, acceptance] = job.steps;
+  const [checkout, rust, dotnet, build, operator, node, dependencies, runtime, hostBuild,
+    hostAcceptance, publish, acceptance] = job.steps;
   for (const step of job.steps) {
-    const allowed = step === checkout || step === dotnet
+    const allowed = step === checkout || step === dotnet || step === node
       ? ['id', 'name', 'uses', 'with']
       : step === publish
         ? ['id', 'name', 'run', 'shell', 'working-directory']
@@ -117,6 +120,12 @@ function validateIsolatedInteractionJob(job) {
       dotnet.uses !== 'actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68' ||
       dotnet.with?.['global-json-file'] !== 'companion/windows-ui/global.json' ||
       Object.keys(dotnet.with).length !== 1 ||
+      node.uses !== 'actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38' ||
+      node.with?.['node-version'] !== 24 || node.with?.['package-manager-cache'] !== false ||
+      Object.keys(node.with).length !== 2 ||
+      dependencies.run !== 'npm ci --ignore-scripts --no-audit --no-fund' ||
+      runtime.run !== 'npm run build' ||
+      hostBuild.run !== 'cargo +1.91.1 build --locked --manifest-path native/authority-service/Cargo.toml --bin rdc-interaction-host' ||
       rust.run !== 'rustup toolchain install 1.91.1 --profile minimal --component clippy' ||
       rust.shell !== undefined) {
     reject('isolated interaction toolchain or source custody changed');
@@ -154,6 +163,18 @@ function validateIsolatedInteractionJob(job) {
     '}',
     '',
   ].join('\n');
+  const expectedHostAcceptance = [
+    "$ErrorActionPreference = 'Stop'",
+    '$result = @(pwsh -NoProfile -File test/security/t011-windows-interaction-host-acceptance.ps1)',
+    '$code = $LASTEXITCODE',
+    '$result | Write-Output',
+    'if ($code -ne 0) { exit $code }',
+    "if ($result -cnotcontains 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_PASS_NONRELEASE' -or",
+    "    $result -cnotcontains 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE') {",
+    "  throw 'E_RESTRICTED_INTERACTION_HOST_VERDICT_MISSING'",
+    '}',
+    '',
+  ].join('\n');
   const expectedPublish = [
     "$ErrorActionPreference = 'Stop'",
     'foreach ($item in @(',
@@ -183,6 +204,7 @@ function validateIsolatedInteractionJob(job) {
   ].join('\n');
   if (build.shell !== 'pwsh' || operator.shell !== 'pwsh' || publish.shell !== 'pwsh' || acceptance.shell !== 'pwsh' ||
       publish['working-directory'] !== 'companion/windows-ui' ||
+      hostAcceptance.shell !== 'pwsh' || hostAcceptance.run !== expectedHostAcceptance ||
       build.run !== expectedBuild || operator.run !== expectedOperator || publish.run !== expectedPublish ||
       acceptance.run !== expectedAcceptance) {
     reject('mandatory isolated interaction acceptance changed');

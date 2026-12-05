@@ -648,6 +648,25 @@ pub struct AdmittedInteractionWorker {
     selected: OwnedHandle,
 }
 impl AdmittedInteractionWorker {
+    pub(super) fn remaining_seconds(&self) -> Result<u32, IdentityDenied> {
+        self.owner.peer.lease.remaining_seconds()
+    }
+
+    pub(super) fn liveness_pins(&self) -> Result<[OwnedHandle; 2], IdentityDenied> {
+        Ok([
+            self.selected
+                .as_handle()
+                .try_clone_to_owned()
+                .map_err(|_| IdentityDenied)?,
+            self.owner
+                .peer
+                .child
+                .process_handle()
+                .try_clone_to_owned()
+                .map_err(|_| IdentityDenied)?,
+        ])
+    }
+
     /// For the protected control plane only. A failed roundtrip after entry
     /// has unknown outcome; revoke and stop the worker, never retry.
     pub fn exchange_semantic(&mut self, request: &[u8]) -> Result<Vec<u8>, IdentityDenied> {
@@ -1206,7 +1225,31 @@ impl IssuedClient {
         )
     }
 
-    #[cfg(test)]
+    pub(crate) fn launch_interaction_host(
+        executable: &Path,
+        command_line: &OsStr,
+        environment: &[(&str, &str)],
+        endpoint: BorrowedHandle<'_>,
+        diagnostics: BorrowedHandle<'_>,
+        job: &crate::windows_sdk_job::SdkJob,
+    ) -> Result<Self, IdentityDenied> {
+        crate::windows_token::verify_interaction_host_current_identity()
+            .map_err(|_| IdentityDenied)?;
+        let child = Self::launch_suspended_with_inherited_channel(
+            executable,
+            command_line,
+            environment,
+            endpoint,
+            diagnostics,
+            None,
+            Some(job.as_handle()),
+        )?;
+        crate::windows_token::verify_interaction_host_process_identity(child.process_handle())
+            .map_err(|_| IdentityDenied)?;
+        job.verify_member(child.process_handle())?;
+        Ok(child)
+    }
+
     fn launch_suspended_with_inherited_channel(
         executable: &Path,
         command_line: &OsStr,

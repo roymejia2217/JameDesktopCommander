@@ -204,6 +204,24 @@ jobs:
         id: issued_sdk_runtime
         run: npm run build
 
+      - name: Verify inherited native interaction transport with real MCP SDK
+        id: windows_inherited_interaction_host
+        if: matrix.target == 'win32-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:JDC_T011_NODE = (Get-Command node.exe -ErrorAction Stop).Source
+          $env:JDC_T011_OPENSSL_BIN = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+          if (-not (Test-Path -LiteralPath $env:JDC_T011_OPENSSL_BIN -PathType Leaf)) { throw 'OpenSSL executable unavailable' }
+          $result = @(cargo +1.91.1 test --locked --manifest-path native/authority-service/Cargo.toml --lib windows_interaction_host_relay::tests::local_inherited_duplex_host_reaches_native_relay_and_retires -- --ignored --exact --nocapture 2>&1)
+          $code = $LASTEXITCODE
+          $result | Write-Output
+          if ($code -ne 0) { exit $code }
+          if (-not ($result -contains 'T011_WINDOWS_INHERITED_INTERACTION_HOST_RELAY_PASS_NONRELEASE') -or
+              -not ($result -match '^test result: ok[.] 1 passed; 0 failed; 0 ignored;')) {
+            throw 'E_INHERITED_INTERACTION_HOST_VERDICT_MISSING'
+          }
+
       # Same-token local prerequisite, not a protected cross-principal or
       # hosted NTFS verdict. Execute the real SDK, not just a compiled test.
       - name: Test Windows inherited SDK mutation channel (local nonrelease)
@@ -682,6 +700,39 @@ jobs:
           if ($rollback -cnotcontains 'T011_WINDOWS_OPERATOR_REGISTRATION_ROLLBACK_PASS_NONRELEASE' -or
               $rollback -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE') {
             throw 'E_OPERATOR_ACCOUNT_ROLLBACK_VERDICT_MISSING'
+          }
+
+      - name: Use official Node 24 for restricted interaction host
+        id: scm_interaction_node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install locked interaction host runtime
+        id: scm_interaction_dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build interaction host runtime
+        id: scm_interaction_runtime
+        run: npm run build
+
+      - name: Build restricted SCM host binary without research features
+        id: scm_interaction_host_build
+        run: cargo +1.91.1 build --locked --manifest-path native/authority-service/Cargo.toml --bin rdc-interaction-host
+
+      - name: Require restricted SCM host SDK transport and cleanup
+        id: windows_scm_interaction_host_acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $result = @(pwsh -NoProfile -File test/security/t011-windows-interaction-host-acceptance.ps1)
+          $code = $LASTEXITCODE
+          $result | Write-Output
+          if ($code -ne 0) { exit $code }
+          if ($result -cnotcontains 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_PASS_NONRELEASE' -or
+              $result -cnotcontains 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE') {
+            throw 'E_RESTRICTED_INTERACTION_HOST_VERDICT_MISSING'
           }
 
       - name: Publish locked worker and disposable UI fixture

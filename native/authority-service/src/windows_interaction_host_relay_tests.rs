@@ -1,0 +1,259 @@
+use super::*;
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::windows::fs::OpenOptionsExt,
+    thread,
+};
+use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+
+#[test]
+fn strict_host_protocol_admits_only_semantic_worker_frames() {
+    for request in [
+        br#"{"method":"inspect","maxDepth":4,"maxElements":50}"#.as_slice(),
+        br#"{"method":"act","snapshotId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","elementId":"e1","kind":"invoke"}"#,
+        br#"{"method":"act","snapshotId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","elementId":"e2","kind":"setValue","value":"fixture"}"#,
+    ] {
+        assert!(validate_request(request).is_ok());
+    }
+    for request in [
+        br#"{"method":"shell","command":"echo fixture"}"#.as_slice(),
+        br#"{"method":"inspect","maxDepth":4,"maxElements":50,"includeScreenshot":true}"#,
+        br#"{"method":"inspect","maxDepth":0,"maxElements":50}"#,
+        br#"{"method":"inspect","maxDepth":4,"maxDepth":5,"maxElements":50}"#,
+        br#"{"method":"act","snapshotId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","elementId":"e1","kind":"invoke","value":null}"#,
+        br#"{"method":"act","snapshotId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","elementId":"e1","kind":"setValue"}"#,
+        br#"{"method":"act","snapshotId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","elementId":"e1","kind":"click"}"#,
+    ] {
+        assert!(validate_request(request).is_err());
+    }
+}
+
+#[test]
+fn actual_relay_refuses_unattested_origin_and_never_replays() {
+    for authorized in [false, true] {
+        let name = format!(
+            r"\\.\pipe\RDC-410-host-relay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let revocation = SessionRevocation::new(1).unwrap();
+        let mut pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
+        pipe.bind_revocation(revocation.clone());
+        let request = br#"{"method":"inspect","maxDepth":4,"maxElements":50}"#;
+        let child = thread::spawn(move || {
+            let mut client = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                .open(name)
+                .unwrap();
+            client
+                .write_all(&(request.len() as u32).to_be_bytes())
+                .unwrap();
+            client.write_all(request).unwrap();
+            if authorized {
+                let mut header = [0; 4];
+                client.read_exact(&mut header).unwrap();
+                let mut reply = vec![0; u32::from_be_bytes(header) as usize];
+                client.read_exact(&mut reply).unwrap();
+                assert_eq!(reply, br#"{"status":"denied"}"#);
+            }
+            assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
+        });
+        io::connect_cancellable(
+            pipe.handle(),
+            io::deadline(Duration::from_secs(3)).unwrap(),
+            Some(revocation.event()),
+        )
+        .unwrap();
+        let mut count = 0;
+        let result = relay_once(
+            &pipe,
+            Instant::now() + Duration::from_secs(3),
+            || {
+                if authorized {
+                    Ok(())
+                } else {
+                    Err(IdentityDenied)
+                }
+            },
+            || Ok(()),
+            |bytes| {
+                count += 1;
+                assert_eq!(bytes, request);
+                Ok(br#"{"status":"denied"}"#.to_vec())
+            },
+        );
+        assert_eq!(result.is_ok(), authorized);
+        assert_eq!(count, usize::from(authorized));
+        drop(pipe);
+        child.join().unwrap();
+    }
+}
+
+// Real Node child with creation-time handle/job custody, real MCP SDK and
+// mTLS. This is local composition evidence, not distinct-SCM authorization.
+#[test]
+#[ignore = "requires locked Node runtime build and explicit OpenSSL"]
+fn local_inherited_duplex_host_reaches_native_relay_and_retires() {
+    use crate::{windows_issued_client::IssuedClient, windows_sdk_job::SdkJob};
+    use std::os::windows::io::AsHandle;
+    let node =
+        std::path::PathBuf::from(std::env::var_os("JDC_T011_NODE").expect("explicit Node path"));
+    let openssl = std::env::var("JDC_T011_OPENSSL_BIN").expect("explicit OpenSSL path");
+    assert!(node.is_absolute());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script =
+        std::fs::canonicalize(root.join("test/fixtures/inherited-interaction-host.mjs")).unwrap();
+    let script = script
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let pki = dir.path().to_str().unwrap();
+    assert!(std::process::Command::new(&node)
+        .args([&script, "--prepare"])
+        .env("JDC_T011_RELAY_PKI", pki)
+        .env("JDC_T011_OPENSSL_BIN", &openssl)
+        .status()
+        .unwrap()
+        .success());
+    let name = format!(
+        r"\\.\pipe\RDC-410-native-node-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let revocation = SessionRevocation::new(1).unwrap();
+    let mut pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
+    pipe.bind_revocation(revocation.clone());
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, SYNCHRONIZE,
+    };
+    let endpoint = OpenOptions::new()
+        .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(name)
+        .unwrap();
+    let diagnostics = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(dir.path().join("host.log"))
+        .unwrap();
+    let command = format!("\"{}\" \"{}\"", node.display(), script);
+    let system = std::env::var("SystemRoot").unwrap();
+    let job = SdkJob::new_local().unwrap();
+    let mut child = IssuedClient::launch_suspended_with_local_channel(
+        &node,
+        OsStr::new(&command),
+        &[
+            ("SystemRoot", &system),
+            ("JDC_T011_RELAY_PKI", pki),
+            ("USERPROFILE", pki),
+            ("HOME", pki),
+            ("APPDATA", pki),
+            ("LOCALAPPDATA", pki),
+            ("TEMP", pki),
+            ("TMP", pki),
+            ("DESKTOP_COMMANDER_CONFIG_DIR", pki),
+            ("DESKTOP_COMMANDER_DISABLE_TELEMETRY", "1"),
+            ("DC_FLAG_URL", "http://127.0.0.1:9/"),
+        ],
+        endpoint.as_handle(),
+        diagnostics.as_handle(),
+        &job,
+    )
+    .unwrap();
+    drop(endpoint);
+    child.resume().unwrap();
+    io::connect_cancellable(
+        pipe.handle(),
+        io::deadline(Duration::from_secs(10)).unwrap(),
+        Some(revocation.event()),
+    )
+    .unwrap();
+    let current = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            std::process::id(),
+        )
+    };
+    assert!(!current.is_null());
+    let parent = unsafe { OwnedHandle::from_raw_handle(current) };
+    let sid = crate::windows_pipe_peer::observe_process_sid().unwrap();
+    let attest = || {
+        crate::windows_pipe_peer::verify_live_issued_peer_after_read(
+            pipe.handle(),
+            parent.as_handle(),
+        )?;
+        if crate::windows_pipe_peer::observe_client_sid_after_read(pipe.handle())? != sid {
+            return Err(IdentityDenied);
+        }
+        Ok(())
+    };
+    let result = (|| {
+        let mut ready = [0; 1];
+        pipe.read(
+            &mut ready,
+            io::deadline(Duration::from_secs(10))?,
+            &mut || attest(),
+        )?;
+        if ready != *b"R" {
+            return Err(IdentityDenied);
+        }
+        for (expected, reply) in [
+            ("inspect", br#"{"status":"denied"}"#.as_slice()),
+            ("act", br#"{"status":"outcomeUnknown"}"#.as_slice()),
+        ] {
+            relay_once(
+                &pipe,
+                io::deadline(Duration::from_secs(20))?,
+                &attest,
+                || Ok(()),
+                |request| {
+                    let value: serde_json::Value =
+                        serde_json::from_slice(request).map_err(|_| IdentityDenied)?;
+                    if value["method"] != expected {
+                        return Err(IdentityDenied);
+                    }
+                    Ok(reply.to_vec())
+                },
+            )?;
+        }
+        Ok::<(), IdentityDenied>(())
+    })();
+    if result.is_err() {
+        drop(pipe);
+        let _ = job.terminate();
+        let _ = child.wait_for_exit(Duration::from_secs(5));
+        panic!(
+            "native relay failed: {}",
+            std::fs::read_to_string(dir.path().join("host.log")).unwrap_or_default()
+        );
+    }
+    let exited = child.wait_for_exit(Duration::from_secs(10));
+    assert!(
+        exited.is_ok(),
+        "host did not retire: {}",
+        std::fs::read_to_string(dir.path().join("host.log")).unwrap_or_default()
+    );
+    assert_eq!(
+        child.exit_code(),
+        Ok(0),
+        "{}",
+        std::fs::read_to_string(dir.path().join("host.log")).unwrap_or_default()
+    );
+    drop(child);
+    job.verify_finished().unwrap();
+    drop(pipe);
+    drop(diagnostics);
+    println!("T011_WINDOWS_INHERITED_INTERACTION_HOST_RELAY_PASS_NONRELEASE");
+}

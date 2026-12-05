@@ -138,6 +138,19 @@ test('SCM interaction proof has a mandatory separate artifact-free boundary', ()
   assert.equal(validateNativeArtifactPolicy(workflow), true);
   assert.ok(interaction(workflow).steps.every(s => !/upload-artifact|download-artifact|actions\/cache/i.test(s.uses ?? '')));
 });
+test('requires the independently restricted SCM host proof before graphical acceptance', () => {
+  const steps = interaction(workflow).steps;
+  const host = steps.findIndex(s => s.id === 'windows_scm_interaction_host_acceptance');
+  assert.ok(host > steps.findIndex(s => s.id === 'scm_interaction_build'));
+  assert.ok(host < steps.findIndex(s => s.id === 'windows_scm_interaction_acceptance'));
+});
+rejectChange('rejects omission of independent restricted host acceptance', (_job, doc) => {
+  interaction(doc).steps = interaction(doc).steps.filter(s => s.id !== 'windows_scm_interaction_host_acceptance');
+});
+rejectChange('rejects restricted host acceptance without cleanup evidence', (_job, doc) => {
+  const step = interaction(doc).steps.find(s => s.id === 'windows_scm_interaction_host_acceptance');
+  if (step) step.run = step.run.replace(" -or\n    $result -cnotcontains 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE'", '');
+});
 rejectChange('rejects omission of independent operator account acceptance', (_job, doc) => {
   interaction(doc).steps = interaction(doc).steps.filter(s => s.id !== 'windows_scm_operator_account_acceptance');
 });

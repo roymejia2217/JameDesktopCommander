@@ -1,0 +1,195 @@
+# Nonrelease acceptance of the real restricted host; no desktop effects.
+param([switch]$LocalHostRelayFixture)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+if (!$hosted -and (!$LocalHostRelayFixture -or $env:GITHUB_ACTIONS -eq 'true')) { throw 'E_HOST_FIXTURE_ENVIRONMENT' }
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (!([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'E_HOST_FIXTURE_ADMIN' }
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$launcher = 'RDesktopCommanderInteractionLauncher'
+$hostService = 'RDesktopCommanderInteractionHost'
+$hostAccount = 'NT SERVICE\' + $hostService
+$stage = Join-Path $env:ProgramFiles 'RDesktopCommander Managed Candidate'
+$hostRoot = Join-Path $stage 'interaction-host'
+$launcherExe = Join-Path $stage 'jdc-interaction-scm-proof.exe'
+$hostExe = Join-Path $hostRoot 'RDesktopCommander.InteractionHost.exe'
+$sc = Join-Path $env:SystemRoot 'System32/sc.exe'
+$icacls = Join-Path $env:SystemRoot 'System32/icacls.exe'
+$node = (Get-Command node.exe -ErrorAction Stop).Source
+$admin = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$id = [Guid]::NewGuid().ToString('N')
+$createdStage = $false
+$createdLauncher = $false
+$createdHost = $false
+$ready = $null
+$pki = $null
+$failure = $null
+$cleanupFailure = $null
+function Invoke-Sc([string[]]$arguments) {
+    & $sc @arguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ('E_HOST_SCM_' + $arguments[0]) }
+}
+function Invoke-Acl([string[]]$arguments) {
+    & $icacls @arguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'E_HOST_ACL' }
+}
+function Set-ExactRoot([string]$path, [Security.Principal.SecurityIdentifier[]]$readers, [switch]$Final) {
+    $acl = Get-Acl -LiteralPath $path
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($trustee in @($acl.Access | ForEach-Object IdentityReference | Select-Object -Unique)) { $acl.PurgeAccessRules($trustee) }
+    $acl.SetOwner($admin)
+    # During staging, inherit ONLY administrator/SYSTEM rights. A directory
+    # with no inheritable ACEs falls back to the creating token's default
+    # DACL, which can include its logon SID and defeats exact custody.
+    $inherit = [Security.AccessControl.InheritanceFlags]::None
+    if (!$Final -and (Get-Item -LiteralPath $path -Force).PSIsContainer) {
+        $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    }
+    foreach ($entry in @(@{Sid=$admin;Rights='FullControl';Inherit=$inherit},@{Sid=$system;Rights='FullControl';Inherit=$inherit}) +
+        @($readers | ForEach-Object { @{Sid=$_;Rights='ReadAndExecute';Inherit=[Security.AccessControl.InheritanceFlags]::None} })) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($entry.Sid,[Security.AccessControl.FileSystemRights]$entry.Rights,$entry.Inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+    }
+    Set-Acl -LiteralPath $path -AclObject $acl
+}
+function Remove-OwnedService([string]$name) {
+    $controller = Get-Service -Name $name -ErrorAction Stop
+    if ($controller.Status -ne [ServiceProcess.ServiceControllerStatus]::Stopped) {
+        Stop-Service -Name $name -ErrorAction Stop
+        $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(20))
+    }
+    $controller.Dispose()
+    Invoke-Sc @('delete',$name)
+}
+try {
+    if ((Test-Path -LiteralPath $stage) -or (Get-Service -Name $launcher,$hostService -ErrorAction SilentlyContinue)) { throw 'E_HOST_FIXTURE_COLLISION' }
+    $native = Join-Path $repo 'native/authority-service/target/debug'
+    foreach ($source in @((Join-Path $native 'jdc-interaction-scm-proof.exe'),(Join-Path $native 'rdc-interaction-host.exe'),(Join-Path $repo 'dist/interaction-host.js'))) {
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw 'E_HOST_ARTIFACT_MISSING' }
+    }
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    $createdStage = $true
+    # The disposable root is protected before any sensitive material is copied.
+    Set-ExactRoot $stage @()
+    New-Item -ItemType Directory -Path $hostRoot | Out-Null
+    Set-ExactRoot $hostRoot @()
+    Copy-Item -LiteralPath (Join-Path $native 'jdc-interaction-scm-proof.exe') -Destination $launcherExe
+    Copy-Item -LiteralPath (Join-Path $native 'rdc-interaction-host.exe') -Destination $hostExe
+    # The native PowerShell cmdlet preserves the literal executable quotes.
+    # Passing them through sc.exe under Windows PowerShell 5.1 strips them.
+    New-Service -Name $hostService -BinaryPathName ('"' + $hostExe + '"') -StartupType Manual | Out-Null
+    $createdHost = $true
+    Invoke-Sc @('config',$hostService,'obj=',$hostAccount)
+    $configuration = Get-CimInstance Win32_Service -Filter "Name='$hostService'"
+    if ($configuration.PathName -cne ('"' + $hostExe + '"') -or
+        $configuration.StartName -ine $hostAccount) { throw 'E_HOST_SCM_CONFIG' }
+    Invoke-Sc @('sidtype',$hostService,'restricted')
+    Invoke-Sc @('privs',$hostService,'SeChangeNotifyPrivilege')
+    Invoke-Sc @('sdset',$hostService,'D:P(A;;GA;;;SY)(A;;GA;;;BA)')
+    $hostSid = ([Security.Principal.NTAccount]::new($hostAccount)).Translate([Security.Principal.SecurityIdentifier])
+    Set-ExactRoot $stage @($hostSid)
+    Set-ExactRoot $launcherExe @()
+    # Standard locked production dependency installation, no lifecycle scripts.
+    Copy-Item -LiteralPath (Join-Path $repo 'package.json'),(Join-Path $repo 'package-lock.json') -Destination $hostRoot
+    Push-Location $hostRoot
+    try {
+        npm ci --omit=dev --ignore-scripts --no-audit --no-fund --prefer-offline
+        if ($LASTEXITCODE -ne 0) { throw 'E_HOST_NPM_CI' }
+    } finally { Pop-Location }
+    Copy-Item -LiteralPath (Join-Path $repo 'dist') -Destination $hostRoot -Recurse
+    New-Item -ItemType Directory -Path (Join-Path $hostRoot 'runtime'),(Join-Path $hostRoot 'pki') | Out-Null
+    Copy-Item -LiteralPath $node -Destination (Join-Path $hostRoot 'runtime/node.exe')
+    $pki = Join-Path $stage 'fixture-pki'
+    New-Item -ItemType Directory -Path $pki | Out-Null
+    Set-ExactRoot $pki @()
+    $env:JDC_T011_RELAY_PKI = $pki
+    $env:JDC_T011_OPENSSL_BIN = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+    & $node (Join-Path $repo 'test/fixtures/inherited-interaction-host.mjs') --prepare
+    if ($LASTEXITCODE -ne 0) { throw 'E_HOST_PKI' }
+    foreach ($file in @('ca.pem','server.pem','server.key','host.pem')) {
+        Copy-Item -LiteralPath (Join-Path $pki $file) -Destination (Join-Path $hostRoot 'pki')
+    }
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    $listener.Start()
+    try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
+    [IO.File]::WriteAllText((Join-Path $hostRoot 'pki/port.txt'),[string]$port,[Text.UTF8Encoding]::new($false))
+    if (@(Get-ChildItem -LiteralPath $hostRoot -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'E_HOST_REPARSE' }
+    Invoke-Acl @($hostRoot,'/grant:r','*S-1-5-18:(F)','*S-1-5-32-544:(F)',('*'+$hostSid.Value+':(RX)'),'/T','/Q')
+    Invoke-Acl @($hostRoot,'/inheritance:r','/T','/Q')
+    Invoke-Acl @($hostRoot,'/setowner','*S-1-5-32-544','/T','/Q')
+    # icacls preserves prior inheritable explicit grants on the root; strip
+    # those flags after the descendant ACLs have been made independent.
+    Set-ExactRoot $hostRoot @($hostSid) -Final
+    # Verify critical objects before SCM; the native service verifies every
+    # payload descendant again at startup.
+    $expected = @('S-1-5-18','S-1-5-32-544',$hostSid.Value)
+    foreach ($item in @(Get-Item -LiteralPath $hostRoot,$hostExe,(Join-Path $hostRoot 'runtime/node.exe'),(Join-Path $hostRoot 'dist/interaction-host.js'),(Join-Path $hostRoot 'pki/server.key'))) {
+        $acl = Get-Acl -LiteralPath $item.FullName
+        $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+        if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $admin.Value -or $rules.Count -ne 3) { throw 'E_HOST_EXACT_ACL' }
+        foreach ($rule in $rules) {
+            $rights = if ($rule.IdentityReference.Value -eq $hostSid.Value) { 0x1200a9 } else { 0x1f01ff }
+            if ($rule.IdentityReference.Value -notin $expected -or $rule.IsInherited -or
+                $rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None -or
+                $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None -or
+                $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                [int]$rule.FileSystemRights -ne $rights) { throw 'E_HOST_EXACT_ACL' }
+        }
+    }
+    Write-Output 'HOST_FIXTURE_PROTECTED_PAYLOAD_READY'
+    New-Service -Name $launcher -BinaryPathName ('"' + $launcherExe + '"') -StartupType Manual | Out-Null
+    $createdLauncher = $true
+    if ((Get-CimInstance Win32_Service -Filter "Name='$launcher'").PathName -cne ('"' + $launcherExe + '"')) { throw 'E_LAUNCHER_SCM_CONFIG' }
+    Invoke-Sc @('sidtype',$launcher,'unrestricted')
+    Invoke-Sc @('privs',$launcher,'SeTcbPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege/SeImpersonatePrivilege/SeChangeNotifyPrivilege')
+    Invoke-Sc @('sdset',$launcher,('D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LC;;;' + $hostSid.Value + ')'))
+    $eventAcl = [Security.AccessControl.EventWaitHandleSecurity]::new()
+    foreach ($sid in @($admin,$system)) {
+        $eventAcl.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($sid,[Security.AccessControl.EventWaitHandleRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+    }
+    $created = $false
+    $eventName = 'Global\RDC-410-' + $id + '-host-ready'
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $ready = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$eventName,[ref]$created,$eventAcl)
+    } else {
+        $ready = [System.Threading.EventWaitHandleAcl]::Create($false,[Threading.EventResetMode]::ManualReset,$eventName,[ref]$created,$eventAcl)
+    }
+    if (!$created) { throw 'E_HOST_EVENT_COLLISION' }
+    Invoke-Sc @('start',$launcher,'host-relay',$identity.User.Value,$id)
+    if (!$ready.WaitOne([TimeSpan]::FromSeconds(45))) {
+        Get-CimInstance Win32_Service | Where-Object { $_.Name -in @($launcher,$hostService) } | Select-Object Name,State,ExitCode,ServiceSpecificExitCode | Format-Table | Out-String | Write-Output
+        throw 'E_HOST_READY'
+    }
+    & $node (Join-Path $repo 'test/fixtures/inherited-interaction-host.mjs') --connect $port
+    if ($LASTEXITCODE -ne 0) { throw 'E_HOST_SDK' }
+    foreach ($name in @($launcher,$hostService)) {
+        $controller = Get-Service -Name $name
+        $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(20))
+        $controller.Dispose()
+        $state = Get-CimInstance Win32_Service -Filter "Name='$name'"
+        if ($state.ExitCode -ne 0 -or $state.ServiceSpecificExitCode -ne 0 -or $state.ProcessId -ne 0) { throw 'E_HOST_TERMINAL' }
+    }
+    $socket = [Net.Sockets.TcpClient]::new()
+    try {
+        $connected = $false
+        try { $socket.Connect([Net.IPAddress]::Loopback,$port); $connected = $true } catch [Net.Sockets.SocketException] { }
+        if ($connected) { throw 'E_HOST_LISTENER_REMAINS' }
+    } finally { $socket.Dispose() }
+    Write-Output 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_PASS_NONRELEASE'
+} catch { $failure = $_ } finally {
+    try {
+        if ($createdLauncher) { Remove-OwnedService $launcher }
+        if ($createdHost) { Remove-OwnedService $hostService }
+        if ($createdStage) {
+            if (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($stage+'\',[StringComparison]::OrdinalIgnoreCase) }).Count) { throw 'E_HOST_PROCESS_REMAINS' }
+            if (@(Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'E_HOST_CLEANUP_REPARSE' }
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+    } catch { $cleanupFailure = $_ }
+    if ($ready) { $ready.Dispose() }
+    Remove-Item Env:JDC_T011_RELAY_PKI -ErrorAction SilentlyContinue
+}
+if ($failure) { throw $failure }
+if ($cleanupFailure) { throw $cleanupFailure }
+Write-Output 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE'

@@ -100,7 +100,9 @@ function Initialize-ComposedFixture {
     [IO.File]::WriteAllText($selectionFile,$wire,[Text.UTF8Encoding]::new($false))
     Set-ExactRoot $selectionFile @($account.SID)
     Set-ExactRoot $operatorDir @($account.SID) -Final
-    Set-ExactRoot $stage @($identity.User) -Final
+    # Keep the host and temporary operator able to traverse the installed root;
+    # their individual payloads retain separate exact read-only ACLs.
+    Set-ExactRoot $stage @($identity.User,$hostSid,$account.SID) -Final
 }
 function Invoke-ComposedOperator {
     $info = [Diagnostics.ProcessStartInfo]::new()

@@ -1,10 +1,25 @@
 # Nonrelease acceptance of the real restricted host; no desktop effects.
-param([switch]$LocalHostRelayFixture, [switch]$LocalComposedFixture)
+param([switch]$LocalHostRelayFixture, [switch]$LocalComposedFixture, [switch]$DedicatedLabFixture)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
-if (!$hosted -and (!($LocalHostRelayFixture -or $LocalComposedFixture) -or $env:GITHUB_ACTIONS -eq 'true')) { throw 'E_HOST_FIXTURE_ENVIRONMENT' }
-if ($LocalComposedFixture -and ($LocalHostRelayFixture -or $hosted -or (Get-Process -Id $PID).SessionId -eq 0)) { throw 'E_COMPOSED_INTERACTIVE_DRIVER_REQUIRED' }
+if ($DedicatedLabFixture) {
+    if ($LocalHostRelayFixture -or $LocalComposedFixture -or
+        $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'self-hosted' -or
+        $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
+        !$env:GITHUB_REPOSITORY -or $env:GITHUB_REPOSITORY -ieq 'roymejia2217/RDesktopCommander') {
+        throw 'E_COMPOSED_DEDICATED_LAB_REQUIRED'
+    }
+    # The caller's private repository, reviewed environment and disposable
+    # runner are infrastructure controls, not production authorization.
+    $LocalComposedFixture = $true
+} elseif (!$hosted -and (!($LocalHostRelayFixture -or $LocalComposedFixture) -or $env:GITHUB_ACTIONS -eq 'true')) {
+    throw 'E_HOST_FIXTURE_ENVIRONMENT'
+}
+if ($LocalComposedFixture -and ($LocalHostRelayFixture -or $hosted -or
+    (Get-Process -Id $PID).SessionId -eq 0 -or ![Environment]::UserInteractive)) {
+    throw 'E_COMPOSED_INTERACTIVE_DRIVER_REQUIRED'
+}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (!([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'E_HOST_FIXTURE_ADMIN' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path

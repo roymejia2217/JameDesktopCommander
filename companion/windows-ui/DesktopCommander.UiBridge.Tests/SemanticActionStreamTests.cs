@@ -109,4 +109,25 @@ public sealed class SemanticActionStreamTests
             Assert.AreEqual(0, Volatile.Read(ref calls));
         }
     }
+
+    [TestMethod]
+    public void AuthorityRetirementBeforeOrAfterProviderPreventsDisclosure()
+    {
+        foreach (var beforeProvider in new[] { true, false })
+        {
+            var frame = new byte[4 + Request.Length];
+            BinaryPrimitives.WriteUInt32BigEndian(frame, (uint)Request.Length);
+            Request.CopyTo(frame.AsSpan(4));
+            using var input = new MemoryStream(frame);
+            using var output = new MemoryStream();
+            var calls = 0;
+            var owner = new SemanticActionStream(new SemanticActionProtocol(
+                (_, _) => throw new InvalidOperationException(),
+                (_, _) => { calls++; return SemanticActionStatus.Applied; }),
+                authorityCurrent: () => !beforeProvider && calls == 0);
+            Assert.ThrowsExactly<IOException>(() => owner.Serve(input, output, CancellationToken.None));
+            Assert.AreEqual(beforeProvider ? 0 : 1, calls);
+            Assert.AreEqual(0, output.ToArray().Length);
+        }
+    }
 }

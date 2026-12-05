@@ -8,7 +8,7 @@ namespace DesktopCommander.UiBridge;
 /// session's UIA worker. Stream ownership and authenticated peer custody
 /// remain the responsibility of the protected launcher.
 /// </summary>
-internal sealed class SemanticActionStream(SemanticActionProtocol protocol, TimeSpan? frameDeadline = null)
+internal sealed class SemanticActionStream(SemanticActionProtocol protocol, TimeSpan? frameDeadline = null, Func<bool>? authorityCurrent = null)
 {
     private const int MaxRequest = 32 * 1024;
     private const int MaxReply = 8 * 1024 * 1024;
@@ -36,7 +36,11 @@ internal sealed class SemanticActionStream(SemanticActionProtocol protocol, Time
                 if (length is < 1 or > MaxRequest) throw new InvalidDataException("Invalid semantic frame.");
                 var request = new byte[(int)length];
                 input.ReadExactlyAsync(request.AsMemory(), signal).AsTask().GetAwaiter().GetResult();
+                if (authorityCurrent is not null && !authorityCurrent())
+                    throw new IOException("Worker authority retired.");
                 var result = protocol.Dispatch(request, signal);
+                if (authorityCurrent is not null && !authorityCurrent())
+                    throw new IOException("Worker authority retired.");
                 signal.ThrowIfCancellationRequested();
                 var reply = JsonSerializer.SerializeToUtf8Bytes(result, Json);
                 if (reply.Length > MaxReply) throw new InvalidDataException("Semantic reply too large.");

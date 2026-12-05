@@ -1034,6 +1034,98 @@ fn observe_interactive_worker_token(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerTokenSelection {
+    Direct,
+    LinkedLimited,
+}
+
+fn worker_token_selection(
+    kind: windows_sys::Win32::Security::TOKEN_ELEVATION_TYPE,
+    elevated: u32,
+) -> Result<WorkerTokenSelection, TokenUnverifiable> {
+    use windows_sys::Win32::Security::{
+        TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
+    };
+    if elevated == 0 && (kind == TokenElevationTypeDefault || kind == TokenElevationTypeLimited) {
+        Ok(WorkerTokenSelection::Direct)
+    } else if elevated == 1 && kind == TokenElevationTypeFull {
+        Ok(WorkerTokenSelection::LinkedLimited)
+    } else {
+        Err(TokenUnverifiable)
+    }
+}
+
+// GetTokenInformation transfers ownership of a successful linked-token handle.
+// Never promote an identification/impersonation token or adjust its privileges.
+fn linked_worker_token(source: HANDLE) -> Result<Handle, TokenUnverifiable> {
+    use windows_sys::Win32::Security::{TokenLinkedToken, TOKEN_LINKED_TOKEN};
+    let mut linked = TOKEN_LINKED_TOKEN {
+        LinkedToken: ptr::null_mut(),
+    };
+    let mut used = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            source,
+            TokenLinkedToken,
+            (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
+            mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut used,
+        )
+    } == 0
+        || linked.LinkedToken.is_null()
+        || linked.LinkedToken == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+    {
+        return Err(TokenUnverifiable);
+    }
+    let token = Handle(linked.LinkedToken);
+    if used as usize != mem::size_of::<TOKEN_LINKED_TOKEN>() {
+        return Err(TokenUnverifiable);
+    }
+    Ok(token)
+}
+
+fn select_interactive_worker_token(
+    source: Handle,
+    session: u32,
+) -> Result<(Handle, InteractiveTokenStamp), TokenUnverifiable> {
+    use windows_sys::Win32::Security::{
+        TokenElevation, TokenElevationType, TokenElevationTypeLimited, TokenSessionId,
+        TOKEN_ELEVATION_TYPE,
+    };
+    let kind: TOKEN_TYPE = query(source.0, TokenType)?.fixed()?;
+    let observed_session: u32 = query(source.0, TokenSessionId)?.fixed()?;
+    if session == 0 || session == u32::MAX || kind != TokenPrimary || observed_session != session {
+        return Err(TokenUnverifiable);
+    }
+    let elevation_type: TOKEN_ELEVATION_TYPE = query(source.0, TokenElevationType)?.fixed()?;
+    let elevation = query_worker_flag(source.0, TokenElevation)?;
+    let token = match worker_token_selection(elevation_type, elevation)? {
+        WorkerTokenSelection::Direct => source,
+        WorkerTokenSelection::LinkedLimited => {
+            // A full split token is never admitted. Only its OS-provided
+            // limited counterpart for this same account/session is eligible.
+            let info = query(source.0, TokenUser)?;
+            let user: TOKEN_USER = info.fixed()?;
+            let source_sid = info.sid(user.User.Sid)?;
+            let linked = linked_worker_token(source.0)?;
+            let linked_type: TOKEN_ELEVATION_TYPE = query(linked.0, TokenElevationType)?.fixed()?;
+            let linked_info = query(linked.0, TokenUser)?;
+            let linked_user: TOKEN_USER = linked_info.fixed()?;
+            if linked_type != TokenElevationTypeLimited
+                || linked_info.sid(linked_user.User.Sid)? != source_sid
+            {
+                return Err(TokenUnverifiable);
+            }
+            linked
+        }
+    };
+    // The entire existing policy (primary token, session, elevation,
+    // integrity, owner, groups, privileges and logon stamp) is unchanged.
+    let stamp = observe_interactive_worker_token(token.0, session)?;
+    Ok((token, stamp))
+}
+
 /// Private token custody for the dedicated cross-session launcher. No token
 /// export, account/password selection, privilege enabling or automatic
 /// authorization. The issuer must separately hold an approved session grant.
@@ -1077,9 +1169,8 @@ impl InteractiveWorkerToken {
         if unsafe { WTSQueryUserToken(lease.session_id(), &mut raw) } == 0 || raw.is_null() {
             return Err(F::Query);
         }
-        let token = Handle(raw);
-        let stamp =
-            observe_interactive_worker_token(token.0, lease.session_id()).map_err(|_| F::Policy)?;
+        let (token, stamp) = select_interactive_worker_token(Handle(raw), lease.session_id())
+            .map_err(|_| F::Policy)?;
         lease.check().map_err(|_| F::Session)?;
         Ok(Self { token, stamp })
     }
@@ -1180,6 +1271,35 @@ mod interactive_worker_token_tests {
     }
 
     #[test]
+    fn worker_token_selection_never_admits_elevated_or_unknown_tokens() {
+        use windows_sys::Win32::Security::{
+            TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
+        };
+        use WorkerTokenSelection::{Direct, LinkedLimited};
+        assert_eq!(
+            worker_token_selection(TokenElevationTypeDefault, 0),
+            Ok(Direct)
+        );
+        assert_eq!(
+            worker_token_selection(TokenElevationTypeLimited, 0),
+            Ok(Direct)
+        );
+        assert_eq!(
+            worker_token_selection(TokenElevationTypeFull, 1),
+            Ok(LinkedLimited)
+        );
+        for (kind, elevated) in [
+            (TokenElevationTypeDefault, 1),
+            (TokenElevationTypeLimited, 1),
+            (TokenElevationTypeFull, 0),
+            (TokenElevationTypeFull, 2),
+            (0, 0),
+        ] {
+            assert!(worker_token_selection(kind, elevated).is_err());
+        }
+    }
+
+    #[test]
     fn invalid_token_and_wrong_session_never_admit_worker() {
         assert!(observe_interactive_worker_token(ptr::null_mut(), 1).is_err());
         let token = open_current_process_token().unwrap();
@@ -1204,6 +1324,9 @@ mod interactive_worker_token_tests {
         );
         let token = open_current_process_token().unwrap();
         let expected = observe_interactive_worker_token(token.0, session).unwrap();
+        let (selected, actual) = select_interactive_worker_token(token, session).unwrap();
+        assert!(actual == expected);
+        let token = selected;
         assert!(observe_interactive_worker_token(token.0, session).unwrap() == expected);
         assert!(observe_interactive_worker_token(token.0, session.saturating_add(1)).is_err());
         let lease = crate::windows_interaction_session::SessionLease::admit(

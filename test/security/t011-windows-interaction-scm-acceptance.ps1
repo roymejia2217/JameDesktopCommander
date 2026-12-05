@@ -1,8 +1,14 @@
-# Non-release acceptance; only a disposable GitHub-hosted Windows VM.
-# Uses real SCM, one limited interactive fixture and kernel event waits.
+# Non-release acceptance: hosted Windows VM or explicitly authorized local
+# fixed-fixture proof. Never a production install or arbitrary window grant.
+param([switch]$LocalInteractiveFixture)
 $ErrorActionPreference = 'Stop'
-if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:OS -ne 'Windows_NT') {
+$hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
+if ($env:OS -ne 'Windows_NT' -or (!$hosted -and !$LocalInteractiveFixture) -or
+    ($LocalInteractiveFixture -and $env:GITHUB_ACTIONS -eq 'true')) {
   throw 'E_INTERACTION_ACCEPTANCE_DISPOSABLE_RUNNER_REQUIRED'
+}
+if ($LocalInteractiveFixture) {
+  Write-Output 'LOCAL_FIXED_INTERACTION_FIXTURE_NONRELEASE'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -60,17 +66,25 @@ function Set-ExactAcl([string]$path, [bool]$writableResults = $false) {
     throw 'E_INTERACTION_STAGE_ACL_NOT_PROTECTED'
   }
 }
+function New-OwnedEvent([string]$suffix, [Security.AccessControl.EventWaitHandleSecurity]$acl) {
+  $created = $false
+  $eventName = 'Global\RDC-410-' + $id + '-' + $suffix
+  if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $handle = [Threading.EventWaitHandle]::new(
+      $false, [Threading.EventResetMode]::ManualReset, $eventName, [ref]$created, $acl)
+  } else {
+    $handle = [System.Threading.EventWaitHandleAcl]::Create(
+      $false, [Threading.EventResetMode]::ManualReset, $eventName, [ref]$created, $acl)
+  }
+  if (!$created) { $handle.Dispose(); throw 'E_INTERACTION_EVENT_COLLISION' }
+  return $handle
+}
 function New-FixtureEvent([string]$suffix) {
   $acl = [Security.AccessControl.EventWaitHandleSecurity]::new()
   $rights = [Security.AccessControl.EventWaitHandleRights]::Synchronize -bor [Security.AccessControl.EventWaitHandleRights]::Modify
   $acl.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new(
     $identity.User, $rights, [Security.AccessControl.AccessControlType]::Allow))
-  $created = $false
-  $handle = [System.Threading.EventWaitHandleAcl]::Create(
-    $false, [System.Threading.EventResetMode]::ManualReset,
-    ('Global\RDC-410-' + $id + '-' + $suffix), [ref]$created, $acl)
-  if (!$created) { $handle.Dispose(); throw 'E_INTERACTION_EVENT_COLLISION' }
-  return $handle
+  return New-OwnedEvent $suffix $acl
 }
 function New-AppliedEvent {
   $acl = [Security.AccessControl.EventWaitHandleSecurity]::new()
@@ -81,12 +95,7 @@ function New-AppliedEvent {
       $sid, [Security.AccessControl.EventWaitHandleRights]::FullControl,
       [Security.AccessControl.AccessControlType]::Allow))
   }
-  $created = $false
-  $handle = [System.Threading.EventWaitHandleAcl]::Create(
-    $false, [System.Threading.EventResetMode]::ManualReset,
-    ('Global\RDC-410-' + $id + '-applied'), [ref]$created, $acl)
-  if (!$created) { $handle.Dispose(); throw 'E_INTERACTION_APPLIED_EVENT_COLLISION' }
-  return $handle
+  return New-OwnedEvent 'applied' $acl
 }
 function Assert-NoOwnedProcesses {
   $paths = @($serviceExe,$workerExe,$fixtureExe)
@@ -170,7 +179,8 @@ try {
     $state = Get-CimInstance Win32_Service -Filter "Name='$name'"
     $task = Get-ScheduledTask -TaskName $taskName
     $info = Get-ScheduledTaskInfo -TaskName $taskName
-    Write-Output ('INTERACTION_ACTION_FAILURE serviceState={0} win32Exit={1} specificExit={2} taskState={3} taskResult={4}' -f $state.State,$state.ExitCode,$state.ServiceSpecificExitCode,$task.State,$info.LastTaskResult)
+    $uac = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    Write-Output ('INTERACTION_ACTION_FAILURE serviceState={0} win32Exit={1} specificExit={2} taskState={3} taskResult={4} enableLUA={5}' -f $state.State,$state.ExitCode,$state.ServiceSpecificExitCode,$task.State,$info.LastTaskResult,$uac.EnableLUA)
     throw 'E_INTERACTION_REAL_BUTTON_NOT_INVOKED'
   }
   if (!$applied.WaitOne([TimeSpan]::FromSeconds(10))) { throw 'E_INTERACTION_SERVICE_APPLIED_WITNESS_MISSING' }

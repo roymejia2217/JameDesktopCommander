@@ -1041,20 +1041,46 @@ pub struct InteractiveWorkerToken {
     token: Handle,
     stamp: InteractiveTokenStamp,
 }
+// Bounded non-sensitive classification, used only for nonrelease acceptance.
+// No token data, raw Win32 messages, or permissions are returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum InteractiveTokenFailure {
+    Issuer = 120,
+    Session = 121,
+    Query = 122,
+    Policy = 123,
+}
+
 impl InteractiveWorkerToken {
     pub fn acquire(
         lease: &crate::windows_interaction_session::SessionLease,
     ) -> Result<Self, TokenUnverifiable> {
+        Self::acquire_checked(lease).map_err(|_| TokenUnverifiable)
+    }
+
+    #[cfg(feature = "scm-interaction-proof")]
+    pub(crate) fn acquire_for_proof(
+        lease: &crate::windows_interaction_session::SessionLease,
+    ) -> Result<Self, u32> {
+        Self::acquire_checked(lease).map_err(|reason| reason as u32)
+    }
+
+    fn acquire_checked(
+        lease: &crate::windows_interaction_session::SessionLease,
+    ) -> Result<Self, InteractiveTokenFailure> {
         use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
-        require_interaction_launcher_identity()?;
-        lease.check().map_err(|_| TokenUnverifiable)?;
+        use InteractiveTokenFailure as F;
+        require_interaction_launcher_identity().map_err(|_| F::Issuer)?;
+        lease.check().map_err(|_| F::Session)?;
         let mut raw = ptr::null_mut();
         if unsafe { WTSQueryUserToken(lease.session_id(), &mut raw) } == 0 || raw.is_null() {
-            return Err(TokenUnverifiable);
+            return Err(F::Query);
         }
         let token = Handle(raw);
-        let stamp = observe_interactive_worker_token(token.0, lease.session_id())?;
-        lease.check().map_err(|_| TokenUnverifiable)?;
+        let stamp =
+            observe_interactive_worker_token(token.0, lease.session_id()).map_err(|_| F::Policy)?;
+        lease.check().map_err(|_| F::Session)?;
         Ok(Self { token, stamp })
     }
 
@@ -1088,6 +1114,22 @@ impl InteractiveWorkerToken {
 
 #[cfg(test)]
 mod interactive_worker_token_tests {
+
+    #[test]
+    fn elevated_or_session_zero_token_cannot_be_accepted_as_interactive_worker() {
+        let token = open_current_process_token().unwrap();
+        assert!(observe_interactive_worker_token(token.0, 0).is_err());
+        // No token contents or names are serialized.
+        assert_ne!(
+            InteractiveTokenFailure::Issuer as u32,
+            InteractiveTokenFailure::Policy as u32
+        );
+        assert_ne!(
+            InteractiveTokenFailure::Query as u32,
+            InteractiveTokenFailure::Policy as u32
+        );
+    }
+
     use super::*;
     use std::time::Duration;
     use windows_sys::Win32::System::{

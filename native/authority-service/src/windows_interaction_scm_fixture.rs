@@ -66,13 +66,16 @@ impl FixtureSelection {
 enum PreparationFailure {
     Arguments = 10,
     Session = 11,
-    Token = 12,
     StagePath = 13,
     PayloadCustody = 14,
     TargetHandle = 15,
     TargetImage = 16,
     TargetCreation = 17,
     TargetToken = 18,
+    TokenIssuer = 120,
+    TokenSession = 121,
+    TokenQuery = 122,
+    TokenPolicy = 123,
 }
 
 fn prepare(
@@ -90,7 +93,12 @@ fn prepare(
     let selection = FixtureSelection::parse(args).map_err(|_| F::Arguments)?;
     let lease =
         SessionLease::admit(selection.session, Duration::from_secs(60)).map_err(|_| F::Session)?;
-    let token = InteractiveWorkerToken::acquire(&lease).map_err(|_| F::Token)?;
+    let token = InteractiveWorkerToken::acquire_for_proof(&lease).map_err(|code| match code {
+        120 => F::TokenIssuer,
+        121 => F::TokenSession,
+        122 => F::TokenQuery,
+        _ => F::TokenPolicy,
+    })?;
     let image = std::env::current_exe().map_err(|_| F::StagePath)?;
     let root = image.parent().ok_or(F::StagePath)?;
     let program_files = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(F::StagePath)?);

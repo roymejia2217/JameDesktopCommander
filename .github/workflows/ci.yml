@@ -27,7 +27,7 @@ env:
 jobs:
   required-ci:
     name: Required CI
-    needs: node-22-minimum
+    needs: [node-22-minimum, fuzzy-kernel]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
 
@@ -302,3 +302,34 @@ jobs:
 
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           Write-Output "UI bridge SHA-256: $hash"
+
+  fuzzy-kernel:
+    name: Rust WASM kernel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install pinned Rust and WASM tooling
+        run: rustup toolchain install 1.97.0 --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
+      - run: cargo +1.97.0 install wasm-bindgen-cli --version '=0.2.130' --locked
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: cargo +1.97.0 fmt --manifest-path native/fuzzy-kernel/Cargo.toml --check
+      - run: cargo +1.97.0 clippy --locked --manifest-path native/fuzzy-kernel/Cargo.toml --all-targets -- -D warnings
+      - run: cargo +1.97.0 test --locked --manifest-path native/fuzzy-kernel/Cargo.toml
+      - run: npm run build
+      - run: npm run build:fuzzy-kernel
+      - run: node --test benchmarks/fuzzy-kernel-parity.test.mjs test/integration/fuzzy-search-wasm.mjs
+      - name: Verify actual MCP editing with WASM
+        env:
+          RDC_FUZZY_ENGINE: wasm
+        run: node test/integration/fuzzy-search-mcp.mjs

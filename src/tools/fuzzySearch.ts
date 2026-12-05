@@ -18,8 +18,10 @@ export const FUZZY_SEARCH_TIMEOUT_MS = 30000;
 const WORKER_CODE = `
 const { workerData, parentPort } = require('worker_threads');
 import(workerData.moduleUrl)
-    .then((m) => {
-        parentPort.postMessage({ ok: true, ...m.runFuzzySearch(workerData.text, workerData.query) });
+    .then(async (m) => {
+        const accelerate = workerData.wasmModuleUrl
+            ? (await import(workerData.wasmModuleUrl)).tryRustFuzzySearch : undefined;
+        parentPort.postMessage({ ok: true, ...m.runFuzzySearch(workerData.text, workerData.query, accelerate) });
     })
     .catch((err) => {
         parentPort.postMessage({ ok: false, error: String(err && err.stack || err) });
@@ -27,6 +29,9 @@ import(workerData.moduleUrl)
 `;
 
 const CORE_MODULE_URL = new URL('./fuzzySearchCore.js', import.meta.url).href;
+// Experimental startup selection only; no MCP argument can change the engine.
+const WASM_MODULE_URL = process.env.RDC_FUZZY_ENGINE === 'wasm'
+    ? new URL('./fuzzySearchWasm.js', import.meta.url).href : undefined;
 
 /**
  * Runs the fuzzy search in a Worker thread so the main MCP event loop stays
@@ -41,7 +46,7 @@ export function runFuzzySearchInWorker(
     timeoutMs: number = FUZZY_SEARCH_TIMEOUT_MS
 ): Promise<FuzzyMatch> {
     return new Promise((resolve, reject) => {
-        const worker = new Worker(WORKER_CODE, { eval: true, workerData: { moduleUrl: CORE_MODULE_URL, text, query } });
+        const worker = new Worker(WORKER_CODE, { eval: true, workerData: { moduleUrl: CORE_MODULE_URL, wasmModuleUrl: WASM_MODULE_URL, text, query } });
         // Never let a scan keep the server process alive during shutdown.
         worker.unref();
 

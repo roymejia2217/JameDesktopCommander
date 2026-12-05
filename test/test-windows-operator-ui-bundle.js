@@ -173,7 +173,14 @@ test('Windows runner accepts equivalent absolute paths with forward slashes', {
 test('native GUI build is isolated from the restricted portable Node packaging job', async () => {
   const candidate = await readFile(new URL('../.github/workflows/distribution-candidate.yml', import.meta.url), 'utf8');
   const nativeWorkflow = await readFile(new URL('../.github/workflows/windows-operator-ui-bundle.yml', import.meta.url), 'utf8');
-  assert.doesNotMatch(candidate, /\b(?:cargo|rustup)\b/,
+  const pinnedWasmCommands = [
+    'rustup toolchain install 1.97.0 --profile minimal --target wasm32-unknown-unknown',
+    "cargo +1.97.0 install wasm-bindgen-cli --version '=0.2.130' --locked",
+  ];
+  const buildSteps = YAML.parse(candidate).jobs['portable-candidate'].steps;
+  assert.deepEqual(buildSteps.map(step => step.run ?? '').filter(run => /\b(?:cargo|rustup)\b/.test(run)), pinnedWasmCommands);
+  const remaining = pinnedWasmCommands.reduce((content, command) => content.replace(command, ''), candidate);
+  assert.doesNotMatch(remaining, /\b(?:cargo|rustup)\b/,
     'Portable Node candidate must never compile any Rust native authority');
   assert.match(candidate, /uses: \.\/\.github\/workflows\/windows-operator-ui-bundle\.yml/);
   assert.match(candidate, /needs: \[windows-operator-ui, linux-operator-ui\]/);

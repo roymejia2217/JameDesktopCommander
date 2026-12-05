@@ -368,3 +368,21 @@ test('native packaging refuses absent, invalid, symlinked and wrong-platform add
       /regular file, never a link/);
   });
 });
+
+test('WASM-enabled package refuses missing or incomplete kernel and binds it in inventory', async () => {
+  await withFixture(async options => {
+    const enabled = { ...options, fuzzyKernel: true };
+    await assert.rejects(buildCandidate(enabled), /Missing required runtime file/);
+    const dir = join(options.source, 'dist', 'tools', 'fuzzy-kernel');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'fuzzy_kernel.cjs'), 'module.exports = {};');
+    await assert.rejects(buildCandidate(enabled), /Missing required runtime file/);
+    await writeFile(join(dir, 'fuzzy_kernel_bg.wasm'), Buffer.from([0,97,115,109,1,0,0,0]));
+    const manifest = await buildCandidate(enabled);
+    assert.equal(manifest.fuzzyKernel, 'rust-wasm-v1');
+    assert.deepEqual(await verifyCandidate(enabled), manifest);
+    await assert.rejects(verifyCandidate(options), /WASM kernel/i);
+    await rm(join(options.destination, 'dist', 'tools', 'fuzzy-kernel', 'fuzzy_kernel_bg.wasm'));
+    await assert.rejects(verifyCandidate(enabled), /payload differs/i);
+  });
+});

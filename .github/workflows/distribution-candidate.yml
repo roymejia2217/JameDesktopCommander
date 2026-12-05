@@ -18,6 +18,7 @@ env:
   HUSKY: '0'
   PUPPETEER_SKIP_DOWNLOAD: '1'
   JDC_CANDIDATE_INCLUDE_NATIVE: '0'
+  JDC_CANDIDATE_FUZZY_KERNEL: '1'
 
 jobs:
   # The same caller event commit is used by both GUI bundles and every
@@ -72,8 +73,14 @@ jobs:
       - name: Test filesystem concurrency and temporary-file behavior
         run: node --test test/security/controlled-interleaving.test.js
 
-      - name: Build JDC production files
-        run: npm run build
+      - name: Install pinned WASM build tooling
+        run: rustup toolchain install 1.97.0 --profile minimal --target wasm32-unknown-unknown
+      - run: cargo +1.97.0 install wasm-bindgen-cli --version '=0.2.130' --locked
+
+      - name: Build runtime and required WASM payload
+        run: |
+          npm run build
+          npm run build:fuzzy-kernel
 
       - name: Validate original MCP tool contract
         run: npm run validate:tools:built
@@ -91,10 +98,8 @@ jobs:
       - name: Keep only locked runtime dependencies
         run: npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
-      # Unshipped Rust feasibility belongs exclusively to
-      # t011-capability-feasibility.yml (Windows/Linux, Node 22/24).
-      # This distribution job must prove only the exact packaged Node payload.
-      # Do not remove the native deny-only security checks from T011 CI.
+      # The CPU-only WASM kernel is required in this opt-in candidate.
+      # Unapproved native Node addons remain excluded and the T011 gates remain.
 
       - name: Stage portable runtime and manifest
         id: portable_stage
@@ -206,6 +211,11 @@ jobs:
       - name: Test packaged MCP client using official SDK
         id: packaged_mcp_acceptance
         run: node scripts/portable-mcp-e2e.mjs "${{ runner.temp }}/jdc-candidate-roundtrip-${{ matrix.target }}"
+
+      - name: Test packaged Rust WASM editing using official SDK
+        env:
+          RDC_FUZZY_ENGINE: wasm
+        run: node test/integration/fuzzy-search-mcp.mjs --candidate "${{ runner.temp }}/jdc-candidate-roundtrip-${{ matrix.target }}"
       - name: Provision real hosted Linux user manager
         if: matrix.target == 'linux-x64'
         shell: bash

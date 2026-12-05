@@ -18,9 +18,10 @@ mod proof {
             .get(1)
             .is_some_and(|arg| arg == "--operator-identity-client")
         {
-            return if jdc_authority_service::windows_interaction_lifecycle::fixture::run_operator_identity_client(&args).is_ok() {
-                ExitCode::SUCCESS
-            } else { ExitCode::FAILURE };
+            return match jdc_authority_service::windows_interaction_lifecycle::fixture::run_operator_identity_client(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => ExitCode::from(code),
+            };
         }
         if args.len() != 1 {
             return ExitCode::FAILURE;

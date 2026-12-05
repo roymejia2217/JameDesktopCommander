@@ -199,6 +199,118 @@ fn receive_authenticated_request(
     OperatorRequest::decode(&frame)
 }
 
+// Permit the enrolled operator to observe the actual SCM process, not to
+// control it. This changes only the dedicated launcher's own kernel object,
+// never a desktop, system-wide security policy or another process.
+fn launcher_observation_sddl(operator: &[u8]) -> Result<String, IdentityDenied> {
+    let sid = crate::windows_interaction_pipe::sid_string(operator)?;
+    parse_account_sid(&sid)?;
+    Ok(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00101000;;;{sid})"
+    ))
+}
+fn launcher_token_observation_sddl(operator: &[u8]) -> Result<String, IdentityDenied> {
+    let sid = crate::windows_interaction_pipe::sid_string(operator)?;
+    parse_account_sid(&sid)?;
+    Ok(format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0008;;;{sid})"))
+}
+
+fn configure_operator_process_observation(operator: &[u8]) -> Result<(), IdentityDenied> {
+    use std::ptr;
+    use windows_sys::Win32::{
+        Security::TOKEN_QUERY,
+        Storage::FileSystem::WRITE_DAC,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    crate::windows_token::require_interaction_launcher_identity().map_err(|_| IdentityDenied)?;
+    let current = unsafe { GetCurrentProcess() };
+    let mut raw = ptr::null_mut();
+    if unsafe { OpenProcessToken(current, TOKEN_QUERY | WRITE_DAC, &mut raw) } == 0 || raw.is_null()
+    {
+        return Err(IdentityDenied);
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // Only the dedicated service's own verified token: query, never
+    // duplicate/impersonate/assign/adjust. No other token is selected.
+    set_observation_dacl(
+        token.as_raw_handle(),
+        &launcher_token_observation_sddl(operator)?,
+    )?;
+    set_observation_dacl(current, &launcher_observation_sddl(operator)?)
+}
+
+fn set_observation_dacl(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    sddl: &str,
+) -> Result<(), IdentityDenied> {
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
+        },
+    };
+    let descriptor: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut raw = ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor.as_ptr(),
+            1,
+            &mut raw,
+            ptr::null_mut(),
+        )
+    } == 0
+        || raw.is_null()
+    {
+        return Err(IdentityDenied);
+    }
+    struct Descriptor(*mut std::ffi::c_void);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+    let descriptor = Descriptor(raw);
+    if unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor.0) } == 0 {
+        return Err(IdentityDenied);
+    }
+    Ok(())
+}
+
+// A provisional ACK is not a grant. The same authenticated account must
+// receive it and return a receipt while the session is still eligible.
+fn confirm_operator_receipt(
+    pipe: &InteractionPipe,
+    cancellation: &SessionRevocation,
+    deadline: std::time::Instant,
+    operator: &[u8],
+    worker: &[u8],
+    live: impl Fn() -> Result<(), IdentityDenied>,
+) -> Result<(), IdentityDenied> {
+    live()?;
+    if cancellation.is_revoked() {
+        return Err(IdentityDenied);
+    }
+    pipe.write(b"A", deadline)?;
+    let mut receipt = [0u8; 1];
+    crate::windows_bounded_pipe_io::read_checked_cancellable(
+        pipe.handle(),
+        &mut receipt,
+        deadline,
+        Some(cancellation.event()),
+        &mut |_| {},
+        || {
+            let peer = crate::windows_pipe_peer::observe_client_sid_after_read(pipe.handle())?;
+            require_operator(operator, worker, &peer)
+        },
+    )?;
+    if receipt != *b"B" || cancellation.is_revoked() {
+        return Err(IdentityDenied);
+    }
+    live()
+}
+
 // Nonshipping account admission proof: exercise the exact protected pipe
 // ACL and last-writer verifier, but never select a real target or issue a worker.
 #[cfg(feature = "scm-interaction-proof")]
@@ -210,7 +322,8 @@ pub(super) fn prove_operator_identity(
     ready: impl FnOnce() -> Result<(), IdentityDenied>,
 ) -> Result<(), IdentityDenied> {
     require_operator(operator, worker, operator)?;
-    let mut pipe = InteractionPipe::create(channel, operator)?;
+    configure_operator_process_observation(operator)?;
+    let mut pipe = InteractionPipe::create_operator(operator)?;
     pipe.bind_revocation(cancellation.clone());
     ready()?;
     let end = crate::windows_bounded_pipe_io::deadline(Duration::from_secs(30))?;
@@ -224,23 +337,7 @@ pub(super) fn prove_operator_identity(
     {
         return Err(IdentityDenied);
     }
-    pipe.write(b"A", end)?;
-    let mut receipt = [0u8; 1];
-    crate::windows_bounded_pipe_io::read_checked_cancellable(
-        pipe.handle(),
-        &mut receipt,
-        end,
-        Some(cancellation.event()),
-        &mut |_| {},
-        || {
-            let peer = crate::windows_pipe_peer::observe_client_sid_after_read(pipe.handle())?;
-            require_operator(operator, worker, &peer)
-        },
-    )?;
-    if receipt != *b"B" {
-        return Err(IdentityDenied);
-    }
-    Ok(())
+    confirm_operator_receipt(&pipe, cancellation, end, operator, worker, || Ok(()))
 }
 
 #[cfg(feature = "scm-interaction-proof")]
@@ -248,31 +345,30 @@ pub(super) fn operator_identity_client(
     sid: &str,
     channel: &str,
     expect_denied: bool,
-) -> Result<(), IdentityDenied> {
-    use std::io::Write;
+) -> Result<(), u8> {
+    let denied = |_| 1u8;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
         SECURITY_SQOS_PRESENT, SYNCHRONIZE,
     };
-    let sid = parse_account_sid(sid)?;
-    if crate::windows_pipe_peer::observe_process_sid()? != sid {
-        return Err(IdentityDenied);
+    let sid = parse_account_sid(sid).map_err(denied)?;
+    if crate::windows_pipe_peer::observe_process_sid().map_err(denied)? != sid {
+        return Err(1);
     }
-    let name = channel_name(channel)?;
-    let opened = OpenOptions::new()
-        .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-        .open(name);
+    channel_name(channel).map_err(denied)?;
     if expect_denied {
+        let opened = OpenOptions::new()
+            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(r"\\.\pipe\RDesktopCommander.Operator.v1");
         return match opened {
             Err(e) if e.raw_os_error() == Some(5) => Ok(()),
-            _ => Err(IdentityDenied),
+            _ => Err(1),
         };
     }
-    let mut pipe = opened.map_err(|_| IdentityDenied)?;
     let mut id = [0u8; 16];
     for (i, byte) in id.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&channel[i * 2..i * 2 + 2], 16).map_err(|_| IdentityDenied)?;
+        *byte = u8::from_str_radix(&channel[i * 2..i * 2 + 2], 16).map_err(|_| 1u8)?;
     }
     let selection = OperatorWindowSelection {
         session_id: 1,
@@ -282,14 +378,109 @@ pub(super) fn operator_identity_client(
         duration_seconds: 60,
         channel: id,
     };
-    pipe.write_all(&selection.encode()?)
+    prove_read_only_observation().map_err(|_| 110u8)?;
+    // Exercise the production client, including SCM/process/token and
+    // pipe-server attestation, not a fixture-specific positive path.
+    let mut stage = 0;
+    request_operator_window_checked(&selection, |value| stage = value).map_err(|_| 100 + stage)
+}
+
+#[cfg(feature = "scm-interaction-proof")]
+fn prove_read_only_observation() -> Result<(), IdentityDenied> {
+    use std::{ffi::OsStr, ptr};
+    use windows_service::{
+        service::ServiceAccess,
+        service_manager::{ServiceManager, ServiceManagerAccess},
+    };
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_ACCESS_DENIED},
+        Security::{
+            TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_GROUPS, TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+            TOKEN_QUERY,
+        },
+        Storage::FileSystem::{WRITE_DAC, WRITE_OWNER},
+        System::Threading::{
+            OpenProcessToken, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_SET_INFORMATION,
+            PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
+            PROCESS_VM_READ, PROCESS_VM_WRITE,
+        },
+    };
+    let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)
         .map_err(|_| IdentityDenied)?;
-    let mut ack = [0u8; 1];
-    pipe.read_exact(&mut ack).map_err(|_| IdentityDenied)?;
-    if ack != *b"A" {
+    let service = manager
+        .open_service(
+            "RDesktopCommanderInteractionLauncher",
+            ServiceAccess::QUERY_STATUS,
+        )
+        .map_err(|_| IdentityDenied)?;
+    let pid = service
+        .query_status()
+        .map_err(|_| IdentityDenied)?
+        .process_id
+        .ok_or(IdentityDenied)?;
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if process.is_null() {
         return Err(IdentityDenied);
     }
-    pipe.write_all(b"B").map_err(|_| IdentityDenied)?;
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    for access in [
+        PROCESS_DUP_HANDLE,
+        PROCESS_VM_READ,
+        PROCESS_VM_WRITE,
+        PROCESS_VM_OPERATION,
+        PROCESS_CREATE_THREAD,
+        PROCESS_TERMINATE,
+        PROCESS_SUSPEND_RESUME,
+        PROCESS_SET_INFORMATION,
+        PROCESS_SET_QUOTA,
+        WRITE_DAC,
+        WRITE_OWNER,
+    ] {
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if !raw.is_null() {
+            drop(unsafe { OwnedHandle::from_raw_handle(raw) });
+            return Err(IdentityDenied);
+        }
+        if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+            return Err(IdentityDenied);
+        }
+    }
+    let mut query = ptr::null_mut();
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut query) } == 0
+        || query.is_null()
+    {
+        return Err(IdentityDenied);
+    }
+    let _query = unsafe { OwnedHandle::from_raw_handle(query) };
+    for access in [
+        TOKEN_DUPLICATE,
+        TOKEN_IMPERSONATE,
+        TOKEN_ASSIGN_PRIMARY,
+        TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_ADJUST_GROUPS,
+        TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID,
+        WRITE_DAC,
+        WRITE_OWNER,
+    ] {
+        let mut raw = ptr::null_mut();
+        if unsafe { OpenProcessToken(process.as_raw_handle(), access, &mut raw) } != 0 {
+            if !raw.is_null() {
+                drop(unsafe { OwnedHandle::from_raw_handle(raw) });
+            }
+            return Err(IdentityDenied);
+        }
+        if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+            return Err(IdentityDenied);
+        }
+    }
     Ok(())
 }
 
@@ -374,6 +565,7 @@ impl OperatorPolicy {
         &self,
         cancellation: SessionRevocation,
     ) -> Result<InteractionPipe, IdentityDenied> {
+        configure_operator_process_observation(&self.operator)?;
         let mut pipe = InteractionPipe::create_operator(&self.operator)?;
         pipe.bind_revocation(cancellation);
         Ok(pipe)
@@ -446,6 +638,8 @@ impl OperatorPolicy {
             channel: request.channel,
             pipe,
             deadline,
+            operator: self.operator.clone(),
+            worker: self.worker.clone(),
         })
     }
 }
@@ -480,6 +674,13 @@ impl OperatorWindowSelection {
 /// before any selection is disclosed. Success means admission, not readiness.
 /// No service registration, elevation, reconnect or action retry.
 pub fn request_operator_window(selection: &OperatorWindowSelection) -> Result<(), IdentityDenied> {
+    request_operator_window_checked(selection, |_| {})
+}
+
+fn request_operator_window_checked(
+    selection: &OperatorWindowSelection,
+    mut stage: impl FnMut(u8),
+) -> Result<(), IdentityDenied> {
     use crate::windows_bounded_pipe_io as io;
     use std::{ffi::OsStr, ptr};
     use windows_service::{
@@ -499,7 +700,9 @@ pub fn request_operator_window(selection: &OperatorWindowSelection) -> Result<()
             IO::OVERLAPPED,
         },
     };
+    stage(1);
     let frame = selection.encode()?;
+    stage(2);
     let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)
         .map_err(|_| IdentityDenied)?;
     let service = manager
@@ -516,6 +719,7 @@ pub fn request_operator_window(selection: &OperatorWindowSelection) -> Result<()
     if status.current_state != ServiceState::Running {
         return Err(IdentityDenied);
     }
+    stage(3);
     let process = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -527,8 +731,10 @@ pub fn request_operator_window(selection: &OperatorWindowSelection) -> Result<()
         return Err(IdentityDenied);
     }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    stage(4);
     crate::windows_token::require_interaction_launcher_process_identity(process.as_handle())
         .map_err(|_| IdentityDenied)?;
+    stage(5);
     let name: Vec<u16> = r"\\.\pipe\RDesktopCommander.Operator.v1"
         .encode_utf16()
         .chain(Some(0))
@@ -563,30 +769,41 @@ pub fn request_operator_window(selection: &OperatorWindowSelection) -> Result<()
         crate::windows_token::require_interaction_launcher_process_identity(process.as_handle())
             .map_err(|_| IdentityDenied)
     };
+    stage(6);
     attest()?;
     let end = io::deadline(Duration::from_secs(30))?;
-    let event = io::event()?;
-    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-    ov.hEvent = event.as_raw_handle();
-    let millis = io::remaining(end)?;
-    let started = unsafe {
-        WriteFile(
-            pipe.as_raw_handle(),
-            frame.as_ptr(),
-            frame.len() as u32,
-            ptr::null_mut(),
-            &mut ov,
-        )
+    let write = |bytes: &[u8]| -> Result<(), IdentityDenied> {
+        attest()?;
+        let event = io::event()?;
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.as_raw_handle();
+        let millis = io::remaining(end)?;
+        let started = unsafe {
+            WriteFile(
+                pipe.as_raw_handle(),
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                ptr::null_mut(),
+                &mut ov,
+            )
+        };
+        if io::finish(pipe.as_handle(), &mut ov, started, millis, |_| {})? != bytes.len() {
+            return Err(IdentityDenied);
+        }
+        Ok(())
     };
-    if io::finish(pipe.as_handle(), &mut ov, started, millis, |_| {})? != frame.len() {
-        return Err(IdentityDenied);
-    }
+    stage(7);
+    write(&frame)?;
+    stage(8);
     let mut ack = [0u8; 1];
-    io::read_checked(pipe.as_handle(), &mut ack, end, &mut |_| {}, attest)?;
+    io::read_checked(pipe.as_handle(), &mut ack, end, &mut |_| {}, &attest)?;
     if ack != *b"A" {
         return Err(IdentityDenied);
     }
-    Ok(())
+    // Receipt submission, not worker/action readiness. An interrupted
+    // submission is terminal; the caller must never automatically replay.
+    stage(9);
+    write(b"B")
 }
 
 pub(super) struct OperatorSelection {
@@ -596,6 +813,8 @@ pub(super) struct OperatorSelection {
     channel: String,
     pipe: InteractionPipe,
     deadline: std::time::Instant,
+    operator: Vec<u8>,
+    worker: Vec<u8>,
 }
 impl OperatorSelection {
     pub(super) fn revocation(&self) -> SessionRevocation {
@@ -604,8 +823,14 @@ impl OperatorSelection {
     // The SCM control handler must bind revocation before the operator
     // receives admission. This never acknowledges worker/action readiness.
     pub(super) fn acknowledge(self) -> Result<GrantedSelection, IdentityDenied> {
-        self.lease.check()?;
-        self.pipe.write(b"A", self.deadline)?;
+        confirm_operator_receipt(
+            &self.pipe,
+            &self.lease.revocation(),
+            self.deadline,
+            &self.operator,
+            &self.worker,
+            || self.lease.check_worker(self.selected.as_handle()),
+        )?;
         Ok(GrantedSelection {
             lease: self.lease,
             selected: self.selected,
@@ -627,6 +852,71 @@ mod tests {
 
     fn sid(rid: u32) -> Vec<u8> {
         parse_account_sid(&format!("S-1-5-21-11-22-33-{rid}")).unwrap()
+    }
+
+    #[test]
+    fn operator_admission_requires_authenticated_receipt_before_grant() {
+        use crate::windows_bounded_pipe_io as io;
+        use std::{
+            io::{Read, Write},
+            thread,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+        };
+        let actual = crate::windows_pipe_peer::observe_process_sid().unwrap();
+        let worker = sid(1002);
+        for (receipt, accepted) in [(Some(b'B'), true), (Some(b'X'), false), (None, false)] {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let name = format!(r"\\.\pipe\RDC-410-receipt-{}-{stamp}", std::process::id());
+            let pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
+            let client = thread::spawn(move || {
+                let mut client = OpenOptions::new()
+                    .access_mode(
+                        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    )
+                    .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                    .open(name)
+                    .unwrap();
+                let mut provisional = [0u8; 1];
+                client.read_exact(&mut provisional).unwrap();
+                assert_eq!(provisional, *b"A");
+                if let Some(receipt) = receipt {
+                    client.write_all(&[receipt]).unwrap();
+                }
+            });
+            let cancellation = SessionRevocation::new(0).unwrap();
+            let deadline = io::deadline(Duration::from_secs(5)).unwrap();
+            io::connect_cancellable(pipe.handle(), deadline, Some(cancellation.event())).unwrap();
+            let verdict =
+                confirm_operator_receipt(&pipe, &cancellation, deadline, &actual, &worker, || {
+                    Ok(())
+                });
+            assert_eq!(verdict.is_ok(), accepted);
+            drop(pipe);
+            client.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn launcher_observation_dacl_grants_only_query_and_synchronize() {
+        let operator = sid(1001);
+        assert_eq!(
+            launcher_observation_sddl(&operator).unwrap(),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00101000;;;S-1-5-21-11-22-33-1001)"
+        );
+        assert!(launcher_observation_sddl(SYSTEM).is_err());
+        assert!(launcher_observation_sddl(ADMINS).is_err());
+        assert_eq!(
+            launcher_token_observation_sddl(&operator).unwrap(),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0008;;;S-1-5-21-11-22-33-1001)"
+        );
+        assert!(launcher_token_observation_sddl(SYSTEM).is_err());
+        assert!(launcher_token_observation_sddl(ADMINS).is_err());
     }
 
     #[test]

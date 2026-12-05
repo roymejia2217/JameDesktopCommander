@@ -57,7 +57,7 @@ pub(super) fn grant_bytes(
     Ok(bytes)
 }
 
-fn sid_string(bytes: &[u8]) -> Result<String, IdentityDenied> {
+pub(super) fn sid_string(bytes: &[u8]) -> Result<String, IdentityDenied> {
     if bounded_sid_bytes(bytes) != Some(bytes.len()) || bytes[1] == 0 {
         return Err(IdentityDenied);
     }

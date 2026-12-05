@@ -98,7 +98,9 @@ try {
     $createdService = $true
     Invoke-Sc @('sidtype',$service,'unrestricted')
     Invoke-Sc @('privs',$service,'SeTcbPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege/SeImpersonatePrivilege/SeChangeNotifyPrivilege')
-    Invoke-Sc @('sdset',$service,'D:P(A;;GA;;;SY)(A;;GA;;;BA)')
+    # Operator may query the actual SCM process; never start, stop or change it.
+    $sddl = 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LC;;;' + $operator.Sid.Value + ')'
+    Invoke-Sc @('sdset',$service,$sddl)
     Invoke-Sc @('start',$service,'operator-identity',$operator.Sid.Value,$worker.Sid.Value,$id)
     $controller = Get-Service -Name $service
     try { $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(10)) }

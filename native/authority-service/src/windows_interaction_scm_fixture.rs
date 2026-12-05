@@ -90,15 +90,15 @@ pub fn run_operator_identity_fixture(args: Vec<OsString>) -> Result<(), Identity
     result
 }
 
-pub fn run_operator_identity_client(args: &[OsString]) -> Result<(), IdentityDenied> {
+pub fn run_operator_identity_client(args: &[OsString]) -> Result<(), u8> {
     if args.len() != 5 || args[1] != "--operator-identity-client" {
-        return Err(IdentityDenied);
+        return Err(1);
     }
-    let text = |i: usize| args[i].to_str().ok_or(IdentityDenied);
+    let text = |i: usize| args[i].to_str().ok_or(1u8);
     let denied = match text(4)? {
         "allow" => false,
         "deny" => true,
-        _ => return Err(IdentityDenied),
+        _ => return Err(1),
     };
     crate::windows_interaction_authorization::operator_identity_client(text(2)?, text(3)?, denied)
 }

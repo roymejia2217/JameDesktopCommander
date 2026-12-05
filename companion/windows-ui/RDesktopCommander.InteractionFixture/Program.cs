@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text.Json;
 
 // Non-release fixture; no application discovery or arbitrary action.
+// Exit codes are a bounded test diagnosis, never raw exception details.
 internal static class Program
 {
     [DllImport("user32.dll")]
@@ -12,30 +14,55 @@ internal static class Program
     private static int Main(string[] args)
     {
         if (args.Length != 1 || args[0].Length != 32 ||
-            args[0].Any(c => !char.IsAsciiHexDigitLower(c)) || args[0].All(c => c == '0') ||
-            !Environment.UserInteractive)
-            return 1;
+            args[0].Any(c => !char.IsAsciiHexDigitLower(c)) || args[0].All(c => c == '0'))
+            return 10;
+        using var process = Process.GetCurrentProcess();
+        if (!Environment.UserInteractive || process.SessionId == 0)
+            return 11;
+        var stage = 12;
         try
         {
             var prefix = @"Global\RDC-410-" + args[0];
-            using var ready = EventWaitHandle.OpenExisting(prefix + "-ready");
-            using var clicked = EventWaitHandle.OpenExisting(prefix + "-clicked");
-            using var stop = EventWaitHandle.OpenExisting(prefix + "-stop");
-            using var process = Process.GetCurrentProcess();
+            using var ready = EventWaitHandleAcl.OpenExisting(prefix + "-ready", EventWaitHandleRights.Modify);
+            using var clicked = EventWaitHandleAcl.OpenExisting(prefix + "-clicked", EventWaitHandleRights.Modify);
+            using var stop = EventWaitHandleAcl.OpenExisting(prefix + "-stop", EventWaitHandleRights.Synchronize);
+            stage = 13;
             using var form = new Form { Text = "RDC SCM acceptance fixture", Width = 320, Height = 130 };
             var button = new Button { Text = "RDC SCM acceptance button", AccessibleName = "RDC SCM acceptance button", Width = 250, Height = 36, Left = 12, Top = 12 };
             form.Controls.Add(button);
             bool invoked = false;
+            int startupFailure = 0;
             button.Click += (_, _) => { invoked = true; clicked.Set(); };
+            bool published = false;
+            using var activationDeadline = new System.Windows.Forms.Timer { Interval = 20000 };
+            activationDeadline.Tick += (_, _) => { startupFailure = 14; form.Close(); };
+            void PublishWhenForeground()
+            {
+                if (published || !form.Visible || GetForegroundWindow() != form.Handle) return;
+                try
+                {
+                    var file = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "results", "ready.json"));
+                    using (var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                    {
+                        JsonSerializer.Serialize(stream, new { session = process.SessionId, pid = process.Id,
+                            hwnd = unchecked((ulong)form.Handle.ToInt64()), created = process.StartTime.ToFileTimeUtc() });
+                        stream.Flush(true);
+                    }
+                    published = true;
+                    activationDeadline.Stop();
+                    ready.Set();
+                }
+                catch { startupFailure = 15; form.Close(); }
+            }
+            // Shown can run before Windows finishes activation. Observe the
+            // actual foreground transition on the UI message loop instead
+            // of accepting a stale HWND or closing on the initial race.
+            form.Activated += (_, _) => form.BeginInvoke(PublishWhenForeground);
             form.Shown += (_, _) =>
             {
-                if (GetForegroundWindow() != form.Handle) { form.Close(); return; }
-                var file = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "results", "ready.json"));
-                using var stream = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
-                JsonSerializer.Serialize(stream, new { session = process.SessionId, pid = process.Id,
-                    hwnd = unchecked((ulong)form.Handle.ToInt64()), created = process.StartTime.ToFileTimeUtc() });
-                stream.Flush(true);
-                ready.Set();
+                if (!published) activationDeadline.Start();
+                form.Activate();
+                form.BeginInvoke(PublishWhenForeground);
             };
             using var timeout = new System.Windows.Forms.Timer { Interval = 90000 };
             timeout.Tick += (_, _) => form.Close();
@@ -45,8 +72,8 @@ internal static class Program
             }, null, 90000, true);
             try { timeout.Start(); Application.Run(form); }
             finally { registration.Unregister(null); }
-            return invoked ? 0 : 1;
+            return startupFailure != 0 ? startupFailure : invoked ? 0 : 16;
         }
-        catch { return 1; }
+        catch { return stage; }
     }
 }

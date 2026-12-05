@@ -131,7 +131,24 @@ try {
   Register-ScheduledTask -TaskName $taskName -Action $action -Principal $taskPrincipal -Settings $settings | Out-Null
   $createdTask = $true
   Start-ScheduledTask -TaskName $taskName
-  if (!$ready.WaitOne([TimeSpan]::FromSeconds(25))) { throw 'E_INTERACTION_ELIGIBLE_DESKTOP_UNAVAILABLE' }
+  if (!$ready.WaitOne([TimeSpan]::FromSeconds(25))) {
+    $task = Get-ScheduledTask -TaskName $taskName
+    $info = Get-ScheduledTaskInfo -TaskName $taskName
+    $runnerSession = (Get-Process -Id $PID).SessionId
+    # Only numeric/status observations; no session names, user identity,
+    # desktop content, credentials or command-line dumps.
+    Write-Output ('INTERACTION_FIXTURE_STARTUP runnerSession={0} taskState={1} taskResult={2}' -f $runnerSession,$task.State,$info.LastTaskResult)
+    switch ([uint32]$info.LastTaskResult) {
+      10 { throw 'E_INTERACTION_FIXTURE_ARGUMENTS' }
+      11 { throw 'E_INTERACTION_FIXTURE_NOT_INTERACTIVE' }
+      12 { throw 'E_INTERACTION_FIXTURE_EVENT_OPEN' }
+      13 { throw 'E_INTERACTION_FIXTURE_UI_START' }
+      14 { throw 'E_INTERACTION_FIXTURE_NOT_FOREGROUND' }
+      15 { throw 'E_INTERACTION_FIXTURE_READY_WITNESS' }
+      16 { throw 'E_INTERACTION_FIXTURE_CLOSED_WITHOUT_ACTION' }
+      default { throw 'E_INTERACTION_ELIGIBLE_DESKTOP_UNAVAILABLE' }
+    }
+  }
   $selection = Get-Content -LiteralPath (Join-Path $results 'ready.json') -Raw | ConvertFrom-Json
   if ([uint32]$selection.session -eq 0 -or [uint32]$selection.pid -eq 0 -or [uint64]$selection.hwnd -eq 0 -or [int64]$selection.created -le 0) {
     throw 'E_INTERACTION_SELECTION_INVALID'

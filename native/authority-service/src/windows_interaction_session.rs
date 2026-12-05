@@ -8,7 +8,7 @@ use std::{
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
     ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -111,7 +111,7 @@ pub struct SessionRevocation {
     state: Arc<RevocationState>,
 }
 struct RevocationState {
-    revoked: AtomicBool,
+    reason: AtomicU8,
     event: OwnedHandle,
 }
 impl SessionRevocation {
@@ -119,18 +119,35 @@ impl SessionRevocation {
         Ok(Self {
             session,
             state: Arc::new(RevocationState {
-                revoked: AtomicBool::new(false),
+                reason: AtomicU8::new(0),
                 event: crate::windows_bounded_pipe_io::event()?,
             }),
         })
     }
 
     pub fn is_revoked(&self) -> bool {
-        self.state.revoked.load(Ordering::Acquire)
+        self.state.reason.load(Ordering::Acquire) != 0
     }
 
     pub fn revoke(&self) {
-        self.state.revoked.store(true, Ordering::Release);
+        self.revoke_once(1);
+    }
+
+    pub(super) fn revoke_by_control(&self) {
+        self.revoke_once(2);
+    }
+
+    pub(super) fn stopped_by_control(&self) -> bool {
+        self.state.reason.load(Ordering::Acquire) == 2
+    }
+
+    fn revoke_once(&self, reason: u8) {
+        // Keep the first terminal cause. Later SCM stop cannot turn an
+        // uncertain exchange or failed liveness observation into success.
+        let _ = self
+            .state
+            .reason
+            .compare_exchange(0, reason, Ordering::AcqRel, Ordering::Acquire);
         // The event is retained for every outstanding wait. If the OS
         // refuses the signal, the atomic fence still denies later entry.
         unsafe { SetEvent(self.state.event.as_raw_handle()) };
@@ -259,3 +276,18 @@ impl SessionLease {
 #[cfg(test)]
 #[path = "windows_interaction_session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn explicit_control_stop_does_not_overwrite_an_existing_failure() {
+    let stopped = SessionRevocation::new(1).unwrap();
+    stopped.revoke_by_control();
+    stopped.revoke();
+    assert!(stopped.is_revoked());
+    assert!(stopped.stopped_by_control());
+    let failed = SessionRevocation::new(1).unwrap();
+    failed.revoke();
+    failed.revoke_by_control();
+    assert!(failed.is_revoked());
+    assert!(!failed.stopped_by_control());
+}

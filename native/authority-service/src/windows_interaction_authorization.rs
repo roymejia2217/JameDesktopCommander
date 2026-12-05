@@ -354,6 +354,45 @@ fn confirm_operator_receipt(
     live()
 }
 
+// Readiness is a separate authenticated phase, after worker bootstrap and
+// the host's actual listener bind. An operator abandoning this phase cannot
+// leave a usable session behind.
+fn confirm_operator_ready(
+    pipe: &InteractionPipe,
+    cancellation: &SessionRevocation,
+    deadline: std::time::Instant,
+    operator: &[u8],
+    worker: &[u8],
+    live: impl Fn() -> Result<(), IdentityDenied>,
+) -> Result<(), IdentityDenied> {
+    let check = || {
+        if cancellation.is_revoked() {
+            return Err(IdentityDenied);
+        }
+        live()
+    };
+    check()?;
+    pipe.write(b"R", deadline)?;
+    let mut receipt = [0u8; 1];
+    crate::windows_bounded_pipe_io::read_checked_cancellable(
+        pipe.handle(),
+        &mut receipt,
+        deadline,
+        Some(cancellation.event()),
+        &mut |_| {},
+        || {
+            let peer = crate::windows_pipe_peer::observe_client_sid_after_read(pipe.handle())?;
+            require_operator(operator, worker, &peer)
+        },
+    )?;
+    if receipt != *b"C" {
+        return Err(IdentityDenied);
+    }
+    check()?;
+    pipe.write(b"D", deadline)?;
+    check()
+}
+
 // Nonshipping account admission proof: exercise the exact protected pipe
 // ACL and last-writer verifier, but never select a real target or issue a worker.
 #[cfg(feature = "scm-interaction-proof")]
@@ -425,7 +464,8 @@ pub(super) fn operator_identity_client(
     // Exercise the production client, including SCM/process/token and
     // pipe-server attestation, not a fixture-specific positive path.
     let mut stage = 0;
-    request_operator_window_checked(&selection, |value| stage = value).map_err(|_| 100 + stage)
+    request_operator_window_checked(&selection, false, |value| stage = value)
+        .map_err(|_| 100 + stage)
 }
 
 #[cfg(feature = "scm-interaction-proof")]
@@ -724,14 +764,16 @@ impl OperatorWindowSelection {
 
 /// Submit one selection to the already-running, fixed SCM launcher. The
 /// actual server process must match SCM and its kernel service identity
-/// before any selection is disclosed. Success means admission, not readiness.
+/// before any selection is disclosed. Success means authenticated admission
+/// and observed worker/host readiness, not a guarantee of future liveness.
 /// No service registration, elevation, reconnect or action retry.
 pub fn request_operator_window(selection: &OperatorWindowSelection) -> Result<(), IdentityDenied> {
-    request_operator_window_checked(selection, |_| {})
+    request_operator_window_checked(selection, true, |_| {})
 }
 
 fn request_operator_window_checked(
     selection: &OperatorWindowSelection,
+    await_ready: bool,
     mut stage: impl FnMut(u8),
 ) -> Result<(), IdentityDenied> {
     use crate::windows_bounded_pipe_io as io;
@@ -825,7 +867,7 @@ fn request_operator_window_checked(
     stage(6);
     attest()?;
     let end = io::deadline(Duration::from_secs(30))?;
-    let write = |bytes: &[u8]| -> Result<(), IdentityDenied> {
+    let write = |bytes: &[u8], end| -> Result<(), IdentityDenied> {
         attest()?;
         let event = io::event()?;
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -846,7 +888,7 @@ fn request_operator_window_checked(
         Ok(())
     };
     stage(7);
-    write(&frame)?;
+    write(&frame, end)?;
     stage(8);
     let mut ack = [0u8; 1];
     io::read_checked(pipe.as_handle(), &mut ack, end, &mut |_| {}, &attest)?;
@@ -856,7 +898,27 @@ fn request_operator_window_checked(
     // Receipt submission, not worker/action readiness. An interrupted
     // submission is terminal; the caller must never automatically replay.
     stage(9);
-    write(b"B")
+    write(b"B", end)?;
+    if !await_ready {
+        return Ok(());
+    }
+    // The admission deadline is separate. Bound readiness by the requested
+    // lease and the native startup ceiling; do not renew or retry the grant.
+    let ready_end = io::deadline(Duration::from_secs(u64::from(
+        selection.duration_seconds.min(120),
+    )))?;
+    stage(10);
+    io::read_checked(pipe.as_handle(), &mut ack, ready_end, &mut |_| {}, &attest)?;
+    if ack != *b"R" {
+        return Err(IdentityDenied);
+    }
+    stage(11);
+    write(b"C", ready_end)?;
+    io::read_checked(pipe.as_handle(), &mut ack, ready_end, &mut |_| {}, &attest)?;
+    if ack != *b"D" {
+        return Err(IdentityDenied);
+    }
+    attest()
 }
 
 pub(super) struct OperatorSelection {
@@ -874,7 +936,7 @@ impl OperatorSelection {
         self.lease.revocation()
     }
     // The SCM control handler must bind revocation before the operator
-    // receives admission. This never acknowledges worker/action readiness.
+    // receives admission. The retained pipe later confirms actual readiness.
     pub(super) fn acknowledge(self) -> Result<GrantedSelection, IdentityDenied> {
         confirm_operator_receipt(
             &self.pipe,
@@ -889,14 +951,45 @@ impl OperatorSelection {
             selected: self.selected,
             window: self.window,
             channel: self.channel,
+            ready: OperatorReady {
+                pipe: self.pipe,
+                operator: self.operator,
+                worker: self.worker,
+            },
         })
     }
 }
+
+pub(super) struct OperatorReady {
+    pipe: InteractionPipe,
+    operator: Vec<u8>,
+    worker: Vec<u8>,
+}
+impl OperatorReady {
+    pub(super) fn confirm(
+        self,
+        revocation: &SessionRevocation,
+        ceiling: std::time::Instant,
+        live: impl Fn() -> Result<(), IdentityDenied>,
+    ) -> Result<(), IdentityDenied> {
+        let end = crate::windows_bounded_pipe_io::deadline(Duration::from_secs(5))?.min(ceiling);
+        confirm_operator_ready(
+            &self.pipe,
+            revocation,
+            end,
+            &self.operator,
+            &self.worker,
+            live,
+        )
+    }
+}
+
 pub(super) struct GrantedSelection {
     pub(super) lease: SessionLease,
     pub(super) selected: OwnedHandle,
     pub(super) window: u64,
     pub(super) channel: String,
+    pub(super) ready: OperatorReady,
 }
 
 #[cfg(test)]
@@ -950,6 +1043,59 @@ mod tests {
                     Ok(())
                 });
             assert_eq!(verdict.is_ok(), accepted);
+            drop(pipe);
+            client.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn readiness_requires_live_authenticated_final_receipt() {
+        use crate::windows_bounded_pipe_io as io;
+        use std::{
+            io::{Read, Write},
+            thread,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+        };
+        let actual = crate::windows_pipe_peer::observe_process_sid().unwrap();
+        let worker = sid(1002);
+        for (index, receipt) in [Some(b'C'), Some(b'X'), None].into_iter().enumerate() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let name = format!(
+                r"\\.\pipe\RDC-410-ready-{}-{stamp}-{index}",
+                std::process::id()
+            );
+            let pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
+            let client = thread::spawn(move || {
+                let mut client = OpenOptions::new()
+                    .access_mode(
+                        FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    )
+                    .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                    .open(name)
+                    .unwrap();
+                let mut marker = [0u8; 1];
+                client.read_exact(&mut marker).unwrap();
+                assert_eq!(marker, *b"R");
+                if let Some(receipt) = receipt {
+                    client.write_all(&[receipt]).unwrap();
+                    if receipt == b'C' {
+                        client.read_exact(&mut marker).unwrap();
+                        assert_eq!(marker, *b"D");
+                    }
+                }
+            });
+            let cancellation = SessionRevocation::new(0).unwrap();
+            let deadline = io::deadline(Duration::from_secs(5)).unwrap();
+            io::connect_cancellable(pipe.handle(), deadline, Some(cancellation.event())).unwrap();
+            let verdict =
+                confirm_operator_ready(&pipe, &cancellation, deadline, &actual, &worker, || Ok(()));
+            assert_eq!(verdict.is_ok(), receipt == Some(b'C'));
             drop(pipe);
             client.join().unwrap();
         }

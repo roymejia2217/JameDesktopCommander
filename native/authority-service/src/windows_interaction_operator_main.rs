@@ -79,7 +79,7 @@ mod native {
         if args == ["--help"] {
             println!("{USAGE}");
             println!("Local operator only; requires an independently verified window selection.");
-            println!("Submission is not action readiness. Never replay an unconfirmed request.");
+            println!("Success confirms observed worker and host readiness, not future liveness. Never replay an unconfirmed request.");
             return ExitCode::SUCCESS;
         }
         let Ok(selection) = parse_selection(&args) else {
@@ -106,7 +106,7 @@ mod native {
             request_operator_window(selection)
         });
         if result.is_ok() {
-            println!("SUBMITTED_NOT_READY: receipt sent; worker/action readiness not established.");
+            println!("READY: worker and host readiness confirmed; use the separately authenticated scoped endpoint.");
             ExitCode::SUCCESS
         } else if attempted {
             eprintln!("UNCONFIRMED: submission failed or its outcome is unknown. Do not retry automatically.");

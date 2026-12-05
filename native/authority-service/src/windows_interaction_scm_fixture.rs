@@ -179,6 +179,58 @@ pub fn run_operator_identity_client(args: &[OsString]) -> Result<(), u8> {
     crate::windows_interaction_authorization::operator_identity_client(text(2)?, text(3)?, denied)
 }
 
+/// Nonrelease witness: the administrator stages a single fixed selection
+/// under an exact, read-only ACL for the disposable operator account.
+/// The production launcher and the production client still perform admission.
+pub fn run_composed_operator_client() -> Result<(), IdentityDenied> {
+    use crate::windows_interaction_authorization::OperatorWindowSelection;
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        session: u32,
+        pid: u32,
+        hwnd: u64,
+        created: i64,
+        channel: String,
+    }
+    let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
+    let dir = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(IdentityDenied)?)
+        .join("RDesktopCommander Managed Candidate")
+        .join("operator-client");
+    if image != dir.join("jdc-interaction-scm-proof.exe") {
+        return Err(IdentityDenied);
+    }
+    let sid = crate::windows_pipe_peer::observe_process_sid()?;
+    let _directory = CrossSessionInteractionWorker::open_payload(&dir, true, &sid)?;
+    let _image = CrossSessionInteractionWorker::open_payload(&image, false, &sid)?;
+    let selection =
+        CrossSessionInteractionWorker::open_payload(&dir.join("selection.json"), false, &sid)?;
+    let mut bytes = Vec::new();
+    selection
+        .take(1025)
+        .read_to_end(&mut bytes)
+        .map_err(|_| IdentityDenied)?;
+    if bytes.len() > 1024 {
+        return Err(IdentityDenied);
+    }
+    let input: Input = serde_json::from_slice(&bytes).map_err(|_| IdentityDenied)?;
+    crate::windows_interaction_pipe::channel_name(&input.channel)?;
+    let mut channel = [0u8; 16];
+    for (index, byte) in channel.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&input.channel[index * 2..index * 2 + 2], 16)
+            .map_err(|_| IdentityDenied)?;
+    }
+    crate::windows_interaction_authorization::request_operator_window(&OperatorWindowSelection {
+        session_id: input.session,
+        process_id: input.pid,
+        window: input.hwnd,
+        process_creation_time: input.created,
+        duration_seconds: 120,
+        channel,
+    })
+}
+
 struct FixtureSelection {
     session: u32,
     pid: u32,

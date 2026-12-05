@@ -1,9 +1,10 @@
 # Nonrelease acceptance of the real restricted host; no desktop effects.
-param([switch]$LocalHostRelayFixture)
+param([switch]$LocalHostRelayFixture, [switch]$LocalComposedFixture)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
-if (!$hosted -and (!$LocalHostRelayFixture -or $env:GITHUB_ACTIONS -eq 'true')) { throw 'E_HOST_FIXTURE_ENVIRONMENT' }
+if (!$hosted -and (!($LocalHostRelayFixture -or $LocalComposedFixture) -or $env:GITHUB_ACTIONS -eq 'true')) { throw 'E_HOST_FIXTURE_ENVIRONMENT' }
+if ($LocalComposedFixture -and ($LocalHostRelayFixture -or $hosted -or (Get-Process -Id $PID).SessionId -eq 0)) { throw 'E_COMPOSED_INTERACTIVE_DRIVER_REQUIRED' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (!([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'E_HOST_FIXTURE_ADMIN' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -12,7 +13,7 @@ $hostService = 'RDesktopCommanderInteractionHost'
 $hostAccount = 'NT SERVICE\' + $hostService
 $stage = Join-Path $env:ProgramFiles 'RDesktopCommander Managed Candidate'
 $hostRoot = Join-Path $stage 'interaction-host'
-$launcherExe = Join-Path $stage 'jdc-interaction-scm-proof.exe'
+$launcherExe = Join-Path $stage $(if ($LocalComposedFixture) {'RDesktopCommander.InteractionLauncher.exe'} else {'jdc-interaction-scm-proof.exe'})
 $hostExe = Join-Path $hostRoot 'RDesktopCommander.InteractionHost.exe'
 $sc = Join-Path $env:SystemRoot 'System32/sc.exe'
 $icacls = Join-Path $env:SystemRoot 'System32/icacls.exe'
@@ -27,6 +28,8 @@ $ready = $null
 $pki = $null
 $failure = $null
 $cleanupFailure = $null
+$composed = @{Account=$null;Password=$null;Client=$null;Task=$null;Process=$null;Selection=$null;Ready=$null;Clicked=$null;Stop=$null;Events=[Collections.Generic.List[Threading.EventWaitHandle]]::new()}
+if ($LocalComposedFixture) { . (Join-Path $PSScriptRoot 'support/t011-windows-composed-fixture.ps1') }
 function Invoke-Sc([string[]]$arguments) {
     & $sc @arguments | Out-Null
     if ($LASTEXITCODE -ne 0) { throw ('E_HOST_SCM_' + $arguments[0]) }
@@ -74,7 +77,9 @@ try {
     Set-ExactRoot $stage @()
     New-Item -ItemType Directory -Path $hostRoot | Out-Null
     Set-ExactRoot $hostRoot @()
-    Copy-Item -LiteralPath (Join-Path $native 'jdc-interaction-scm-proof.exe') -Destination $launcherExe
+    $launcherSource = Join-Path $native $(if ($LocalComposedFixture) {'rdc-interaction-launcher.exe'} else {'jdc-interaction-scm-proof.exe'})
+    Copy-Item -LiteralPath $launcherSource -Destination $launcherExe
+    if ((Get-FileHash -LiteralPath $launcherSource).Hash -cne (Get-FileHash -LiteralPath $launcherExe).Hash) { throw 'E_LAUNCHER_DIGEST' }
     Copy-Item -LiteralPath (Join-Path $native 'rdc-interaction-host.exe') -Destination $hostExe
     # The native PowerShell cmdlet preserves the literal executable quotes.
     # Passing them through sc.exe under Windows PowerShell 5.1 strips them.
@@ -89,7 +94,7 @@ try {
     Invoke-Sc @('sdset',$hostService,'D:P(A;;GA;;;SY)(A;;GA;;;BA)')
     $hostSid = ([Security.Principal.NTAccount]::new($hostAccount)).Translate([Security.Principal.SecurityIdentifier])
     Set-ExactRoot $stage @($hostSid)
-    Set-ExactRoot $launcherExe @()
+    if ($LocalComposedFixture) { Set-ExactRoot $launcherExe @($identity.User) } else { Set-ExactRoot $launcherExe @() }
     # The locked build's isolated esbuild artifact has no external npm
     # modules. Never stage or load the ambient application dependency tree.
     New-Item -ItemType Directory -Path (Join-Path $hostRoot 'dist'),(Join-Path $hostRoot 'runtime'),(Join-Path $hostRoot 'pki') | Out-Null
@@ -133,12 +138,28 @@ try {
         }
     }
     Write-Output 'HOST_FIXTURE_PROTECTED_PAYLOAD_READY'
+    if ($LocalComposedFixture) { Initialize-ComposedFixture }
     New-Service -Name $launcher -BinaryPathName ('"' + $launcherExe + '"') -StartupType Manual | Out-Null
     $createdLauncher = $true
     if ((Get-CimInstance Win32_Service -Filter "Name='$launcher'").PathName -cne ('"' + $launcherExe + '"')) { throw 'E_LAUNCHER_SCM_CONFIG' }
     Invoke-Sc @('sidtype',$launcher,'unrestricted')
     Invoke-Sc @('privs',$launcher,'SeTcbPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege/SeImpersonatePrivilege/SeChangeNotifyPrivilege')
-    Invoke-Sc @('sdset',$launcher,('D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LC;;;' + $hostSid.Value + ')'))
+    $launcherAcl = 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LC;;;' + $hostSid.Value + ')'
+    if ($LocalComposedFixture) {
+        $launcherAcl += '(A;;LC;;;' + $identity.User.Value + ')(A;;LC;;;' + $composed.Account.SID.Value + ')'
+    }
+    Invoke-Sc @('sdset',$launcher,$launcherAcl)
+    if ($LocalComposedFixture) {
+        Invoke-Sc @('start',$launcher)
+        $controller = Get-Service -Name $launcher
+        try { $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(10)) }
+        finally { $controller.Dispose() }
+        Invoke-ComposedOperator
+        & $node (Join-Path $repo 'test/fixtures/inherited-interaction-host.mjs') --connect-positive $port ([string]$composed.Selection.pid)
+        if ($LASTEXITCODE -ne 0) { throw 'E_COMPOSED_SDK' }
+        if (!$composed.Clicked.WaitOne([TimeSpan]::FromSeconds(5))) { throw 'E_COMPOSED_REAL_CLICK_MISSING' }
+        Invoke-Sc @('stop',$launcher)
+    } else {
     $eventAcl = [Security.AccessControl.EventWaitHandleSecurity]::new()
     foreach ($sid in @($admin,$system)) {
         $eventAcl.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($sid,[Security.AccessControl.EventWaitHandleRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
@@ -178,6 +199,7 @@ try {
     }
     & $node (Join-Path $repo 'test/fixtures/inherited-interaction-host.mjs') --connect $port
     if ($LASTEXITCODE -ne 0) { throw 'E_HOST_SDK' }
+    }
     foreach ($name in @($launcher,$hostService)) {
         $controller = Get-Service -Name $name
         $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped,[TimeSpan]::FromSeconds(20))
@@ -191,17 +213,28 @@ try {
         try { $socket.Connect([Net.IPAddress]::Loopback,$port); $connected = $true } catch [Net.Sockets.SocketException] { }
         if ($connected) { throw 'E_HOST_LISTENER_REMAINS' }
     } finally { $socket.Dispose() }
-    Write-Output 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_PASS_NONRELEASE'
+    if ($LocalComposedFixture) {
+        $null = $composed.Stop.Set()
+        if (!$composed.Process.WaitForExit(10000) -or $composed.Process.ExitCode -ne 0) { throw 'E_COMPOSED_CLICK_WITNESS' }
+        Write-Output 'T011_WINDOWS_COMPOSED_INTERACTION_EFFECT_PASS_NONRELEASE'
+    } else { Write-Output 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_PASS_NONRELEASE' }
 } catch { $failure = $_ } finally {
+    foreach ($owned in @(@{Name=$launcher;Created=$createdLauncher},@{Name=$hostService;Created=$createdHost})) {
+        if ($owned.Created) {
+            try { Remove-OwnedService $owned.Name } catch { if (!$cleanupFailure) { $cleanupFailure = $_ } }
+        }
+    }
+    if ($LocalComposedFixture) {
+        try { Remove-ComposedFixture } catch { if (!$cleanupFailure) { $cleanupFailure = $_ } }
+    }
     try {
-        if ($createdLauncher) { Remove-OwnedService $launcher }
-        if ($createdHost) { Remove-OwnedService $hostService }
         if ($createdStage) {
+            if ((Get-Service -Name $launcher,$hostService -ErrorAction SilentlyContinue)) { throw 'E_HOST_STAGE_IN_USE' }
             if (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($stage+'\',[StringComparison]::OrdinalIgnoreCase) }).Count) { throw 'E_HOST_PROCESS_REMAINS' }
             if (@(Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'E_HOST_CLEANUP_REPARSE' }
             Remove-Item -LiteralPath $stage -Recurse -Force
         }
-    } catch { $cleanupFailure = $_ }
+    } catch { if (!$cleanupFailure) { $cleanupFailure = $_ } }
     if ($ready) { $ready.Dispose() }
     Remove-Item Env:JDC_T011_RELAY_PKI -ErrorAction SilentlyContinue
 }
@@ -217,4 +250,5 @@ foreach ($owned in @(@{Name=$launcher;Created=$createdLauncher},@{Name=$hostServ
 }
 if ($createdStage -and (Test-Path -LiteralPath $stage)) { throw 'E_HOST_STAGE_RESIDUE' }
 if ($failure) { throw $failure }
-Write-Output 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE'
+if ($LocalComposedFixture) { Write-Output 'T011_WINDOWS_COMPOSED_INTERACTION_CLEANUP_PASS_NONRELEASE' }
+else { Write-Output 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE' }

@@ -25,6 +25,12 @@ mod proof {
                 Err(code) => ExitCode::from(code),
             };
         }
+        if args.len() == 2 && args[1] == "--composed-operator-client" {
+            return match jdc_authority_service::windows_interaction_lifecycle::fixture::run_composed_operator_client() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
         if args.len() != 1 {
             return ExitCode::FAILURE;
         }

@@ -74,6 +74,7 @@ fn actual_relay_refuses_unattested_origin_and_never_replays() {
         let result = relay_once(
             &pipe,
             Instant::now() + Duration::from_secs(3),
+            None,
             || {
                 if authorized {
                     Ok(())
@@ -216,6 +217,7 @@ fn local_inherited_duplex_host_reaches_native_relay_and_retires() {
             relay_once(
                 &pipe,
                 io::deadline(Duration::from_secs(20))?,
+                None,
                 &attest,
                 || Ok(()),
                 |request| {
@@ -422,4 +424,48 @@ fn cancellation_after_verified_progress_retires_startup_without_ready_marker() {
     assert!(now.elapsed() < Duration::from_secs(5));
     drop(pipe);
     child.join().unwrap();
+}
+
+#[test]
+fn idle_control_stop_is_clean_but_prior_failure_is_not() {
+    for control in [true, false] {
+        let name = format!(r"\\.\pipe\RDC-410-idle-{}-{control}", std::process::id());
+        let revocation = SessionRevocation::new(1).unwrap();
+        let mut pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
+        pipe.bind_revocation(revocation.clone());
+        let client = thread::spawn(move || {
+            let mut client = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(name)
+                .unwrap();
+            assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
+        });
+        let end = io::deadline(Duration::from_secs(3)).unwrap();
+        io::connect_cancellable(pipe.handle(), end, Some(revocation.event())).unwrap();
+        if control {
+            revocation.revoke_by_control();
+        } else {
+            revocation.revoke();
+            revocation.revoke_by_control();
+        }
+        let result = relay_once(
+            &pipe,
+            end,
+            Some(&revocation),
+            || Ok(()),
+            || Ok(()),
+            |_| panic!("revocation must never enter a worker"),
+        );
+        assert_eq!(
+            result,
+            if control {
+                Ok(false)
+            } else {
+                Err(IdentityDenied)
+            }
+        );
+        drop(pipe);
+        client.join().unwrap();
+    }
 }

@@ -35,7 +35,7 @@ fn apply_control(
     control: ServiceControl,
 ) -> ServiceControlHandlerResult {
     match control {
-        ServiceControl::Stop | ServiceControl::Shutdown => revocation.revoke(),
+        ServiceControl::Stop | ServiceControl::Shutdown => revocation.revoke_by_control(),
         ServiceControl::SessionChange(change) => {
             if change.notification.size != 8 {
                 revocation.revoke();
@@ -217,9 +217,9 @@ impl AdmissionControls {
         };
         match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                self.pending.revoke();
+                self.pending.revoke_by_control();
                 if let Some(bound) = slot.as_ref() {
-                    bound.revoke();
+                    bound.revoke_by_control();
                 }
                 ServiceControlHandlerResult::NoError
             }
@@ -242,12 +242,10 @@ impl AdmissionControls {
 /// arguments or an MCP request. The independently issued host transport is
 /// supplied by the protected launcher; no general listener is exposed here.
 pub fn run_protected_host_session() -> Result<(), IdentityDenied> {
-    run_operator_authorized_session(crate::windows_interaction_host_relay::serve)
+    run_operator_authorized_session()
 }
 
-fn run_operator_authorized_session(
-    serve: impl FnOnce(&mut AdmittedInteractionWorker, &SessionRevocation) -> Result<(), IdentityDenied>,
-) -> Result<(), IdentityDenied> {
+fn run_operator_authorized_session() -> Result<(), IdentityDenied> {
     use crate::windows_interaction_authorization::OperatorPolicy;
     let controls = Arc::new(AdmissionControls::new()?);
     let callback = Arc::clone(&controls);
@@ -285,7 +283,9 @@ fn run_operator_authorized_session(
             &selection.channel,
             selection.selected,
             selection.window,
-            serve,
+            |worker, revocation| {
+                crate::windows_interaction_host_relay::serve(worker, revocation, selection.ready)
+            },
         );
         drop(policy);
         result

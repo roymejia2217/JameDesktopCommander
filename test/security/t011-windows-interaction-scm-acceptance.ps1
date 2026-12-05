@@ -1,12 +1,13 @@
 # Non-release acceptance: hosted Windows VM or explicitly authorized local
 # fixed-fixture proof. Never a production install or arbitrary window grant.
-param([switch]$LocalInteractiveFixture)
+param([switch]$LocalInteractiveFixture, [ValidateRange(20,120)][int]$ActivationTimeoutSeconds = 20)
 $ErrorActionPreference = 'Stop'
 $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
 if ($env:OS -ne 'Windows_NT' -or (!$hosted -and !$LocalInteractiveFixture) -or
     ($LocalInteractiveFixture -and $env:GITHUB_ACTIONS -eq 'true')) {
   throw 'E_INTERACTION_ACCEPTANCE_DISPOSABLE_RUNNER_REQUIRED'
 }
+if (!$LocalInteractiveFixture -and $ActivationTimeoutSeconds -ne 20) { throw 'E_INTERACTION_LOCAL_ACTIVATION_ONLY' }
 if ($LocalInteractiveFixture) {
   Write-Output 'LOCAL_FIXED_INTERACTION_FIXTURE_NONRELEASE'
 }
@@ -134,13 +135,13 @@ try {
   $clicked = New-FixtureEvent 'clicked'
   $stop = New-FixtureEvent 'stop'
   $applied = New-AppliedEvent
-  $action = New-ScheduledTaskAction -Execute $fixtureExe -Argument $id -WorkingDirectory $fixtureDir
+  $action = New-ScheduledTaskAction -Execute $fixtureExe -Argument ($id + ' ' + $ActivationTimeoutSeconds) -WorkingDirectory $fixtureDir
   $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
-  $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew
+  $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds ($ActivationTimeoutSeconds + 105)) -MultipleInstances IgnoreNew
   Register-ScheduledTask -TaskName $taskName -Action $action -Principal $taskPrincipal -Settings $settings | Out-Null
   $createdTask = $true
   Start-ScheduledTask -TaskName $taskName
-  if (!$ready.WaitOne([TimeSpan]::FromSeconds(25))) {
+  if (!$ready.WaitOne([TimeSpan]::FromSeconds($ActivationTimeoutSeconds + 5))) {
     $task = Get-ScheduledTask -TaskName $taskName
     $info = Get-ScheduledTaskInfo -TaskName $taskName
     $runnerSession = (Get-Process -Id $PID).SessionId
@@ -168,8 +169,14 @@ try {
       $fixtureProcess.StartTime.ToFileTimeUtc() -ne [int64]$selection.created) {
     throw 'E_INTERACTION_FIXTURE_IDENTITY_CHANGED'
   }
-  Invoke-Sc @('create',$name,'binPath=',('"' + $serviceExe + '"'),'start=','demand','obj=','LocalSystem')
+  # Preserve quoted executable paths under Windows PowerShell 5.1 as well
+  # as PowerShell 7. Verify SCM configuration before starting the fixture.
+  New-Service -Name $name -BinaryPathName ('"' + $serviceExe + '"') -StartupType Manual | Out-Null
   $createdService = $true
+  $registered = Get-CimInstance Win32_Service -Filter "Name='$name'"
+  if ($registered.PathName -cne ('"' + $serviceExe + '"') -or $registered.StartName -ine 'LocalSystem') {
+    throw 'E_INTERACTION_SCM_CONFIG'
+  }
   Invoke-Sc @('sidtype',$name,'unrestricted')
   Invoke-Sc @('privs',$name,'SeTcbPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege/SeImpersonatePrivilege/SeChangeNotifyPrivilege')
   $sddl = 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LC;;;' + $identity.User.Value + ')'

@@ -20,7 +20,8 @@ fn operator_executable_rejects_redirected_approval_before_connecting() {
 fn operator_executable_exposes_help_and_rejects_invalid_selection() {
     let help = Command::new(OPERATOR).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Submission is not action readiness"));
+    assert!(String::from_utf8_lossy(&help.stdout)
+        .contains("Success confirms observed worker and host readiness"));
     let invalid = Command::new(OPERATOR)
         .args(["approve", "0", "42", "123", "456", "60", CHANNEL])
         .output()

@@ -110,12 +110,20 @@ fn validate_request(bytes: &[u8]) -> Result<(), IdentityDenied> {
 fn relay_once(
     pipe: &InteractionPipe,
     end: Instant,
+    idle_stop: Option<&SessionRevocation>,
     mut attest: impl FnMut() -> Result<(), IdentityDenied>,
     mut live: impl FnMut() -> Result<(), IdentityDenied>,
     exchange: impl FnOnce(&[u8]) -> Result<Vec<u8>, IdentityDenied>,
-) -> Result<(), IdentityDenied> {
+) -> Result<bool, IdentityDenied> {
     let mut header = [0; 4];
-    pipe.read(&mut header, end, &mut attest)?;
+    if let Err(error) = pipe.read(&mut header, end, &mut attest) {
+        // Only idle/pre-dispatch cancellation may be a successful stop.
+        // Once any semantic exchange enters, retain its original verdict.
+        if idle_stop.is_some_and(SessionRevocation::stopped_by_control) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
     let size = u32::from_be_bytes(header) as usize;
     if !(1..=MAX_REQUEST).contains(&size) {
         return Err(IdentityDenied);
@@ -153,7 +161,8 @@ fn relay_once(
         live()?;
         pipe.write(chunk, reply_end)?;
     }
-    live()
+    live()?;
+    Ok(true)
 }
 
 /// Pin the SCM-observed process, not a client-supplied PID or claimed SID.
@@ -243,6 +252,7 @@ fn watch_liveness(revocation: &SessionRevocation, pins: &[OwnedHandle; 2], secon
 pub(super) fn serve(
     worker: &mut AdmittedInteractionWorker,
     revocation: &SessionRevocation,
+    ready: crate::windows_interaction_authorization::OperatorReady,
 ) -> Result<(), IdentityDenied> {
     let seconds = worker.remaining_seconds()?;
     let ceiling = Instant::now()
@@ -257,19 +267,33 @@ pub(super) fn serve(
             revocation,
             ceiling,
             || worker.borrow().check_live(),
-            |pipe, peer| loop {
-                worker.borrow().check_live()?;
-                peer.check()?;
-                relay_once(
-                    pipe,
-                    ceiling,
-                    || peer.after_read(pipe),
-                    || {
-                        peer.check()?;
-                        worker.borrow().check_live()
-                    },
-                    |request| worker.borrow_mut().exchange_semantic(request),
-                )?;
+            |pipe, peer| {
+                // Native host R was received only after the TLS endpoint bound.
+                // Do not relay a single request until the operator confirms it.
+                ready.confirm(revocation, ceiling, || {
+                    peer.check()?;
+                    worker.borrow().check_live()
+                })?;
+                loop {
+                    if revocation.stopped_by_control() {
+                        return Ok(());
+                    }
+                    worker.borrow().check_live()?;
+                    peer.check()?;
+                    if !relay_once(
+                        pipe,
+                        ceiling,
+                        Some(revocation),
+                        || peer.after_read(pipe),
+                        || {
+                            peer.check()?;
+                            worker.borrow().check_live()
+                        },
+                        |request| worker.borrow_mut().exchange_semantic(request),
+                    )? {
+                        return Ok(());
+                    }
+                }
             },
         );
         revocation.revoke();
@@ -437,6 +461,7 @@ pub(super) fn serve_denial_fixture(
                 relay_once(
                     pipe,
                     io::deadline(Duration::from_secs(15))?,
+                    None,
                     || peer.after_read(pipe),
                     || peer.check(),
                     |request| {

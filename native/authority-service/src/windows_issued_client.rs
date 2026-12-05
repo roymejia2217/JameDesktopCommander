@@ -382,7 +382,7 @@ impl CrossSessionInteractionWorker {
     /// Start only after independently authenticated selection and consent.
     /// The retained target handle is supplied by that trusted control plane.
     /// Never construct it from an MCP argument or ambient foreground window.
-    pub fn start(
+    pub(crate) fn start(
         lease: crate::windows_interaction_session::SessionLease,
         channel_id: &str,
         selected: OwnedHandle,

@@ -1,18 +1,25 @@
 //! One protected interaction session under the real SCM lifecycle.
-//! Only a trusted, independently authorized operator backend may call this.
-//! It is not an authorization source, public listener, or service installer.
+//! The installed operator policy gates protected session admission. The
+//! independently issued host transport and installer remain separate boundaries.
+pub use crate::windows_interaction_authorization::{
+    request_operator_window, OperatorWindowSelection,
+};
 use crate::{
     windows_interaction_session::{SessionLease, SessionRevocation},
     windows_issued_client::{AdmittedInteractionWorker, CrossSessionInteractionWorker},
     IdentityDenied,
 };
-use std::{os::windows::io::OwnedHandle, time::Duration};
+use std::{
+    os::windows::io::OwnedHandle,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use windows_service::{
     service::{
         ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
         ServiceType,
     },
-    service_control_handler::{self, ServiceControlHandlerResult},
+    service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
 };
 
 const SERVICE_NAME: &str = "RDesktopCommanderInteractionLauncher";
@@ -51,6 +58,8 @@ enum LifecycleFailure {
     WorkerStart = 34,
     Serve = 35,
     Cleanup = 36,
+    OperatorPolicy = 37,
+    OperatorAdmission = 38,
 }
 
 fn own_worker_scope<T>(
@@ -105,41 +114,22 @@ fn status(state: ServiceState, exit: ServiceExitCode) -> ServiceStatus {
     }
 }
 
-/// Run inside the fixed SCM service's dispatcher, after the operator backend
-/// independently authenticates the selection. The callback may only forward
-/// admitted semantic operations and must honor revocation; it receives no raw
-/// process, token or pipe handles. The service's RUNNING state means it can
-/// accept lifecycle controls; worker readiness is a separate authenticated ACK.
-/// No grant is constructed from SCM arguments or ambient desktop state.
-pub fn run_authorized_session(
+fn execute_selection(
+    handler: &ServiceStatusHandle,
     lease: SessionLease,
     channel_id: &str,
     selected: OwnedHandle,
     window: u64,
     serve: impl FnOnce(&mut AdmittedInteractionWorker, &SessionRevocation) -> Result<(), IdentityDenied>,
-) -> Result<(), IdentityDenied> {
+) -> Result<(), LifecycleFailure> {
     let revocation = lease.revocation();
-    let controls = revocation.clone();
-    let handler = service_control_handler::register(SERVICE_NAME, move |control| {
-        apply_control(&controls, control)
-    })
-    .map_err(|_| IdentityDenied)?;
-    let result: Result<(), LifecycleFailure> = (|| {
-        handler
-            .set_service_status(status(
-                ServiceState::StartPending,
-                ServiceExitCode::Win32(0),
-            ))
-            .map_err(|_| LifecycleFailure::Status)?;
+    let result = (|| {
         crate::windows_token::require_interaction_launcher_identity()
             .map_err(|_| LifecycleFailure::Identity)?;
         lease.check().map_err(|_| LifecycleFailure::Selection)?;
         lease
             .check_worker(std::os::windows::io::AsHandle::as_handle(&selected))
             .map_err(|_| LifecycleFailure::Selection)?;
-        handler
-            .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
-            .map_err(|_| LifecycleFailure::Status)?;
         own_worker_scope(
             &revocation,
             || CrossSessionInteractionWorker::start(lease, channel_id, selected, window),
@@ -158,6 +148,13 @@ pub fn run_authorized_session(
         )
     })();
     revocation.revoke();
+    result
+}
+
+fn terminal_status(
+    handler: &ServiceStatusHandle,
+    result: Result<(), LifecycleFailure>,
+) -> Result<(), IdentityDenied> {
     let terminal = handler
         .set_service_status(status(
             ServiceState::Stopped,
@@ -168,6 +165,141 @@ pub fn run_authorized_session(
         ))
         .map_err(|_| IdentityDenied);
     result.map_err(|_| IdentityDenied).and(terminal)
+}
+
+// No service control may be lost in the transition from pending operator
+// admission to the bound session. Pending changes fail closed, and STOP
+// remains terminal even if the selection arrives concurrently.
+struct AdmissionControls {
+    pending: SessionRevocation,
+    bound: Mutex<Option<SessionRevocation>>,
+}
+impl AdmissionControls {
+    fn new() -> Result<Self, IdentityDenied> {
+        Ok(Self {
+            pending: SessionRevocation::new(0)?,
+            bound: Mutex::new(None),
+        })
+    }
+    fn bind(&self, revocation: SessionRevocation) -> Result<(), IdentityDenied> {
+        let mut slot = self.bound.lock().map_err(|_| IdentityDenied)?;
+        if slot.is_some() || self.pending.is_revoked() {
+            revocation.revoke();
+            return Err(IdentityDenied);
+        }
+        *slot = Some(revocation);
+        Ok(())
+    }
+    fn control(&self, control: ServiceControl) -> ServiceControlHandlerResult {
+        let Ok(slot) = self.bound.lock() else {
+            self.pending.revoke();
+            return ServiceControlHandlerResult::NotImplemented;
+        };
+        match control {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                self.pending.revoke();
+                if let Some(bound) = slot.as_ref() {
+                    bound.revoke();
+                }
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::SessionChange(_) => {
+                if let Some(bound) = slot.as_ref() {
+                    apply_control(bound, control)
+                } else {
+                    self.pending.revoke();
+                    ServiceControlHandlerResult::NoError
+                }
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    }
+}
+
+/// Protected operator entrypoint. The installed policy and the kernel-
+/// authenticated, distinct operator account determine the selection, not SCM
+/// arguments or an MCP request. The independently issued host transport is
+/// supplied by the protected launcher; no general listener is exposed here.
+pub fn run_operator_authorized_session(
+    serve: impl FnOnce(&mut AdmittedInteractionWorker, &SessionRevocation) -> Result<(), IdentityDenied>,
+) -> Result<(), IdentityDenied> {
+    use crate::windows_interaction_authorization::OperatorPolicy;
+    let controls = Arc::new(AdmissionControls::new()?);
+    let callback = Arc::clone(&controls);
+    let handler =
+        service_control_handler::register(SERVICE_NAME, move |control| callback.control(control))
+            .map_err(|_| IdentityDenied)?;
+    let result = (|| {
+        handler
+            .set_service_status(status(
+                ServiceState::StartPending,
+                ServiceExitCode::Win32(0),
+            ))
+            .map_err(|_| LifecycleFailure::Status)?;
+        let policy =
+            OperatorPolicy::load_installed().map_err(|_| LifecycleFailure::OperatorPolicy)?;
+        let pipe = policy
+            .listen(controls.pending.clone())
+            .map_err(|_| LifecycleFailure::OperatorAdmission)?;
+        handler
+            .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
+            .map_err(|_| LifecycleFailure::Status)?;
+        let selection = policy
+            .receive(pipe, &controls.pending)
+            .map_err(|_| LifecycleFailure::OperatorAdmission)?;
+        controls
+            .bind(selection.revocation())
+            .map_err(|_| LifecycleFailure::Revoked)?;
+        let selection = selection
+            .acknowledge()
+            .map_err(|_| LifecycleFailure::OperatorAdmission)?;
+        // Policy retains its pinned files until the worker is stopped.
+        let result = execute_selection(
+            &handler,
+            selection.lease,
+            &selection.channel,
+            selection.selected,
+            selection.window,
+            serve,
+        );
+        drop(policy);
+        result
+    })();
+    controls.control(ServiceControl::Stop);
+    terminal_status(&handler, result)
+}
+
+/// The raw selection entrypoint is confined to the non-release fixed fixture.
+/// Default builds can only enter the installed operator admission path.
+#[cfg(feature = "scm-interaction-proof")]
+fn run_authorized_session(
+    lease: SessionLease,
+    channel_id: &str,
+    selected: OwnedHandle,
+    window: u64,
+    serve: impl FnOnce(&mut AdmittedInteractionWorker, &SessionRevocation) -> Result<(), IdentityDenied>,
+) -> Result<(), IdentityDenied> {
+    let revocation = lease.revocation();
+    let controls = revocation.clone();
+    let handler = service_control_handler::register(SERVICE_NAME, move |control| {
+        apply_control(&controls, control)
+    })
+    .map_err(|_| IdentityDenied)?;
+    let result = (|| {
+        handler
+            .set_service_status(status(
+                ServiceState::StartPending,
+                ServiceExitCode::Win32(0),
+            ))
+            .map_err(|_| LifecycleFailure::Status)?;
+        handler
+            .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
+            .map_err(|_| LifecycleFailure::Status)?;
+        execute_selection(&handler, lease, channel_id, selected, window, serve)
+    })();
+    revocation.revoke();
+    terminal_status(&handler, result)
 }
 
 #[cfg(test)]

@@ -115,6 +115,32 @@ fn revocation_during_start_prevents_entry_but_reaps_worker() {
 }
 
 #[test]
+fn admission_controls_never_lose_stop_or_session_revocation_during_binding() {
+    let pending = AdmissionControls::new().unwrap();
+    pending.control(ServiceControl::Stop);
+    let lease = SessionRevocation::new(7).unwrap();
+    assert!(pending.bind(lease.clone()).is_err());
+    assert!(lease.is_revoked());
+
+    let pending = AdmissionControls::new().unwrap();
+    pending.control(change(7, 8, SessionChangeReason::SessionLock));
+    let lease = SessionRevocation::new(7).unwrap();
+    assert!(pending.bind(lease.clone()).is_err());
+    assert!(lease.is_revoked());
+
+    let bound = AdmissionControls::new().unwrap();
+    let lease = SessionRevocation::new(7).unwrap();
+    bound.bind(lease.clone()).unwrap();
+    bound.control(change(8, 8, SessionChangeReason::SessionLock));
+    assert!(!lease.is_revoked());
+    let second = SessionRevocation::new(7).unwrap();
+    assert!(bound.bind(second.clone()).is_err());
+    assert!(second.is_revoked());
+    bound.control(change(7, 8, SessionChangeReason::SessionLock));
+    assert!(lease.is_revoked());
+}
+
+#[test]
 fn lifecycle_failure_stage_preserves_first_failure_and_cleanup() {
     let revocation = SessionRevocation::new(7).unwrap();
     let result = own_worker_scope(

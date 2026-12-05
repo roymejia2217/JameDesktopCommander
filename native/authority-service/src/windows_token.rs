@@ -877,8 +877,18 @@ struct InteractiveTokenStamp {
 }
 
 pub(crate) fn require_interaction_launcher_identity() -> Result<(), TokenUnverifiable> {
+    verify_interaction_launcher_token(&open_current_process_token()?)
+}
+
+pub(crate) fn require_interaction_launcher_process_identity(
+    process: std::os::windows::io::BorrowedHandle<'_>,
+) -> Result<(), TokenUnverifiable> {
+    use std::os::windows::io::AsRawHandle;
+    verify_interaction_launcher_token(&open_process_token(process.as_raw_handle())?)
+}
+
+fn verify_interaction_launcher_token(token: &Handle) -> Result<(), TokenUnverifiable> {
     use windows_sys::Win32::Security::TokenSessionId;
-    let token = open_current_process_token()?;
     let info = query(token.0, TokenUser)?;
     let user: TOKEN_USER = info.fixed()?;
     info.sid(user.User.Sid)?;

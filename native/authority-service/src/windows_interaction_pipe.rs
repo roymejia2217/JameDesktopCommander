@@ -84,8 +84,15 @@ pub(super) struct InteractionPipe {
 }
 impl InteractionPipe {
     pub(super) fn create(id: &str, worker_sid: &[u8]) -> Result<Self, IdentityDenied> {
-        let name = channel_name(id)?;
-        let sid = sid_string(worker_sid)?;
+        Self::create_named(&channel_name(id)?, worker_sid)
+    }
+
+    pub(super) fn create_operator(operator_sid: &[u8]) -> Result<Self, IdentityDenied> {
+        Self::create_named(r"\\.\pipe\RDesktopCommander.Operator.v1", operator_sid)
+    }
+
+    fn create_named(name: &str, peer_sid: &[u8]) -> Result<Self, IdentityDenied> {
+        let sid = sid_string(peer_sid)?;
         // Explicit duplex data + read attributes + synchronize, no
         // FILE_CREATE_PIPE_INSTANCE, WRITE_DAC or WRITE_OWNER.
         let sddl = format!("O:SYD:P(A;;GA;;;SY)(A;;0x00100083;;;{sid})");
@@ -115,10 +122,10 @@ impl InteractionPipe {
             lpSecurityDescriptor: descriptor.0,
             bInheritHandle: 0,
         };
-        Self::create_raw(&name, &attributes)
+        Self::create_raw(name, &attributes)
     }
 
-    fn create_raw(
+    pub(super) fn create_raw(
         name: &str,
         attributes: *const SECURITY_ATTRIBUTES,
     ) -> Result<Self, IdentityDenied> {
@@ -178,7 +185,7 @@ impl InteractionPipe {
         }
     }
 
-    fn write(&self, bytes: &[u8], end: Instant) -> Result<(), IdentityDenied> {
+    pub(super) fn write(&self, bytes: &[u8], end: Instant) -> Result<(), IdentityDenied> {
         use windows_sys::Win32::{Storage::FileSystem::WriteFile, System::IO::OVERLAPPED};
         if self
             .revocation

@@ -76,10 +76,16 @@ let lastIterativeMetrics: FuzzySearchMetrics['iterative'] = null;
  * Runs a full fuzzy search and returns the match together with the timing
  * metrics that used to be captured inline.
  */
-export function runFuzzySearch(text: string, query: string): { result: FuzzyMatch; metrics: FuzzySearchMetrics } {
+export type FuzzyAccelerator = (text: string, query: string) => {
+    result: FuzzyMatch; iterative: FuzzySearchMetrics['iterative'];
+} | null;
+
+export function runFuzzySearch(text: string, query: string, accelerate?: FuzzyAccelerator): { result: FuzzyMatch; metrics: FuzzySearchMetrics } {
     const startTime = performance.now();
     lastIterativeMetrics = null;
-    const result = findNearExactLine(text, query) ?? recursiveFuzzyIndexOf(text, query);
+    const accelerated = accelerate?.(text, query);
+    const result = accelerated?.result ?? findNearExactLine(text, query) ?? recursiveFuzzyIndexOf(text, query);
+    if (accelerated) lastIterativeMetrics = accelerated.iterative;
     return {
         result,
         metrics: {

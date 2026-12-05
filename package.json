@@ -33,6 +33,7 @@
     "device:start": "tsx src/remote-device/device.ts",
     "device:start:dev": "tsx watch src/remote-device/device.ts",
     "build": "npm run clean && tsc && shx cp setup-claude-server.js uninstall-claude-server.js track-installation.js dist/ && shx chmod +x dist/*.js && shx mkdir -p dist/data && shx cp src/data/onboarding-prompts.json dist/data/ && shx mkdir -p dist/remote-device/scripts && shx cp src/remote-device/scripts/blocking-offline-update.js dist/remote-device/scripts/ && node scripts/build-ui-runtime.cjs && node scripts/write-build-provenance.mjs",
+    "build:fuzzy-kernel": "cargo +1.97.0 build --locked --manifest-path native/fuzzy-kernel/Cargo.toml --release --target wasm32-unknown-unknown && wasm-bindgen --target nodejs --out-dir dist/tools/fuzzy-kernel --out-name fuzzy_kernel native/fuzzy-kernel/target/wasm32-unknown-unknown/release/rdc_fuzzy_kernel.wasm && shx mv dist/tools/fuzzy-kernel/fuzzy_kernel.js dist/tools/fuzzy-kernel/fuzzy_kernel.cjs",
     "watch": "tsc --watch",
     "start": "node dist/index.js",
     "start:debug": "node --inspect-brk=9229 dist/index.js",

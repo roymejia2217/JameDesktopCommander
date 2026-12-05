@@ -6,7 +6,8 @@ param(
   [Parameter(Mandatory)][string]$InstallerPath,
   [Parameter(Mandatory)][string]$SourceCommit,
   [Parameter(Mandatory)][string]$Version,
-  [Parameter(Mandatory)][string]$ProtectedInstallerPath
+  [Parameter(Mandatory)][string]$ProtectedInstallerPath,
+  [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$InteractionWorkerSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -262,6 +263,14 @@ try {
     $uninstallDataHash = (Get-FileHash -LiteralPath $protectedUninstallData -Algorithm SHA256).Hash
     & $node (Join-Path $stage 'scripts/operator-ui-bundle.mjs') verify-installed $protectedRoot $SourceCommit
     if ($LASTEXITCODE -ne 0) { throw 'E_PROTECTED_INSTALL_OVERLAY_INVALID' }
+    $worker = Join-Path $protectedRoot 'interaction-worker\RDesktopCommander.InteractionWorker.exe'
+    function Assert-InstalledWorkerDigest {
+      if (!(Test-Path -LiteralPath $worker -PathType Leaf) -or
+          (Get-FileHash -LiteralPath $worker -Algorithm SHA256).Hash -ine $InteractionWorkerSha256) {
+        throw 'E_PROTECTED_WORKER_DIGEST_MISMATCH'
+      }
+    }
+    Assert-InstalledWorkerDigest
     $entrypoint = Join-Path $protectedRoot 'dist\index.js'
     $before = (Get-FileHash -LiteralPath $entrypoint -Algorithm SHA256).Hash
     if ((Invoke-ProtectedInstaller $protectedSetup $installArgs) -ne 7) {
@@ -280,6 +289,7 @@ try {
         (Get-FileHash -LiteralPath $entrypoint -Algorithm SHA256).Hash -cne $before) {
       throw 'E_PROTECTED_INSTALL_CUSTODY_WITNESS_MISSING'
     }
+    Assert-InstalledWorkerDigest
     $custodyVerified = $true
     Assert-HostFirewallSnapshotUnchanged -Before $firewallBefore -Current (Get-FirewallSnapshot) -Phase INSTALLED
   } catch {

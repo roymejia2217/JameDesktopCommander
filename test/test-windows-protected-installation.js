@@ -113,3 +113,14 @@ test('Windows mutation probe preserves the primary error and skips unneeded clea
   assert.match(result.stderr, /E_PROTECTED_MUTATION_CLEANUP_AFTER_PRIMARY_FAILURE/);
   assert.doesNotMatch(result.stderr, /SYNTHETIC_CLEANUP_FAILURE/);
 });
+
+
+test('dedicated interaction worker is installed only in the protected candidate and independently checked', () => {
+  assert.match(installer, /#ifdef JDC_PROTECTED_INSTALL\s*Source: "\{#InteractionWorkerDir\}\\RDesktopCommander\.InteractionWorker\.exe"; DestDir: "\{app\}\\interaction-worker"; Flags: ignoreversion\s*#endif/);
+  assert.match(workflow, /dotnet restore \$project --locked-mode/);
+  assert.match(workflow, /-InteractionWorkerSha256/);
+  assert.match(runner, /E_PROTECTED_WORKER_DIGEST_MISMATCH/);
+  assert.match(child, /interaction-worker\\RDesktopCommander\.InteractionWorker\.exe/);
+  assert.match(child, /E_PROTECTED_WORKER_UNISSUED_START/);
+  assert.match(child, /E_PER_USER_WORKER_PRESENT/);
+});

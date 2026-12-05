@@ -150,3 +150,25 @@ fn actual_current_session_has_a_live_stamp() {
     lease.revoke();
     assert!(lease.check().is_err());
 }
+
+#[test]
+fn wts_observation_reads_only_validated_level_one_fields() {
+    let mut info: WTSINFOEXW = unsafe { std::mem::zeroed() };
+    info.Level = 1;
+    let state = unsafe { &mut info.Data.WTSInfoExLevel1 };
+    state.SessionId = 7;
+    state.SessionState = WTSActive;
+    state.SessionFlags = WTS_SESSIONSTATE_UNLOCK as i32;
+    state.LogonTime = 100;
+    state.ConnectTime = 200;
+    let raw = std::ptr::NonNull::from(&mut info);
+    assert!(
+        unsafe { decode_observation(raw, size_of::<WTSINFOEXW>(), 7) }.unwrap()
+            == observation(7, 100, 200)
+    );
+    assert!(unsafe { decode_observation(raw, size_of::<WTSINFOEXW>() - 1, 7) }.is_err());
+    assert!(unsafe { decode_observation(raw, size_of::<WTSINFOEXW>(), 8) }.is_err());
+    info.Level = 2;
+    let raw = std::ptr::NonNull::from(&mut info);
+    assert!(unsafe { decode_observation(raw, size_of::<WTSINFOEXW>(), 7) }.is_err());
+}

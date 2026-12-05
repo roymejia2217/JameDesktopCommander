@@ -37,13 +37,42 @@ impl SessionObservation {
     }
 }
 
-struct WtsBuffer(*mut u16);
+struct WtsBuffer(ptr::NonNull<u16>);
 impl Drop for WtsBuffer {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { WTSFreeMemory(self.0.cast()) };
-        }
+        // SAFETY: only a successful WTS query transfers this allocation.
+        unsafe { WTSFreeMemory(self.0.as_ptr().cast()) };
     }
+}
+
+/// # Safety
+/// The pointer is a live OS-owned (or test-owned) allocation of at least
+/// the supplied byte count. Only the documented initialized level-one
+/// scalar fields are read; no union, string array or padding is copied.
+unsafe fn decode_observation(
+    buffer: ptr::NonNull<WTSINFOEXW>,
+    bytes: usize,
+    id: u32,
+) -> Result<SessionObservation, IdentityDenied> {
+    if bytes != size_of::<WTSINFOEXW>() {
+        return Err(IdentityDenied);
+    }
+    let info = buffer.as_ptr();
+    if unsafe { ptr::addr_of!((*info).Level).read_unaligned() } != 1 {
+        return Err(IdentityDenied);
+    }
+    let state = unsafe { ptr::addr_of!((*info).Data.WTSInfoExLevel1) };
+    if unsafe { ptr::addr_of!((*state).SessionId).read_unaligned() } != id {
+        return Err(IdentityDenied);
+    }
+    Ok(SessionObservation {
+        id,
+        logon: unsafe { ptr::addr_of!((*state).LogonTime).read_unaligned() },
+        connected: unsafe { ptr::addr_of!((*state).ConnectTime).read_unaligned() },
+        active: unsafe { ptr::addr_of!((*state).SessionState).read_unaligned() } == WTSActive,
+        unlocked: unsafe { ptr::addr_of!((*state).SessionFlags).read_unaligned() }
+            == WTS_SESSIONSTATE_UNLOCK as i32,
+    })
 }
 
 fn observe(id: u32) -> Result<SessionObservation, IdentityDenied> {
@@ -61,27 +90,13 @@ fn observe(id: u32) -> Result<SessionObservation, IdentityDenied> {
             &mut bytes,
         )
     };
-    let buffer = WtsBuffer(buffer);
-    if result == 0 || buffer.0.is_null() || bytes as usize != size_of::<WTSINFOEXW>() {
+    if result == 0 {
         return Err(IdentityDenied);
     }
-    // The API owns this bounded allocation until WTSFreeMemory; no raw
-    // user/domain names or unbounded strings escape the observation.
-    let info = unsafe { ptr::read_unaligned(buffer.0.cast::<WTSINFOEXW>()) };
-    if info.Level != 1 {
-        return Err(IdentityDenied);
-    }
-    let state = unsafe { info.Data.WTSInfoExLevel1 };
-    if state.SessionId != id {
-        return Err(IdentityDenied);
-    }
-    Ok(SessionObservation {
-        id,
-        logon: state.LogonTime,
-        connected: state.ConnectTime,
-        active: state.SessionState == WTSActive,
-        unlocked: state.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32,
-    })
+    let buffer = WtsBuffer(ptr::NonNull::new(buffer).ok_or(IdentityDenied)?);
+    // SAFETY: the successful API call reports the allocated byte count;
+    // the nonnull RAII owner retains it until the scalar reads finish.
+    unsafe { decode_observation(buffer.0.cast(), bytes as usize, id) }
 }
 
 /// Terminal eligibility fence for one logon/connection incarnation.

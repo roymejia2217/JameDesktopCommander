@@ -145,6 +145,10 @@ rejectChange('rejects SCM operator account acceptance without cleanup evidence',
   const step = interaction(doc).steps.find(s => s.id === 'windows_scm_operator_account_acceptance');
   if (step) step.run = step.run.replace(" -or\n    $result -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE'", '');
 });
+rejectChange('rejects removal of mandatory SCM registration rollback proof', (_job, doc) => {
+  const step = interaction(doc).steps.find(s => s.id === 'windows_scm_operator_account_acceptance');
+  if (step) step.run = step.run.replace(' -RollbackAfterRegistration', '');
+});
 rejectChange('rejects omission of SCM interaction proof', (_job, doc) => {
   delete doc.jobs['scm-interaction-nonrelease'];
 });

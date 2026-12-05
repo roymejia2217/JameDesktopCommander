@@ -28,6 +28,64 @@ if (![Security.Principal.WindowsPrincipal]::new($runnerIdentity).IsInRole(
   throw 'E_INSTALLER_HOST_FIREWALL_OBSERVER_NOT_ADMINISTRATOR'
 }
 . (Join-Path $PSScriptRoot 'windows-installer-firewall-snapshot.ps1')
+# The protected installer currently has no authorization to register a live
+# service or provision a product account. Observe these machine-wide resources
+# independently of the restricted child, including refusal and removal paths.
+# Keep the inventory in memory: never emit account names, SIDs, task XML or paths.
+function Get-ProtectedLifecycleSnapshot {
+  $productPattern = 'RDesktopCommander|Desktop.?Commander|RDC-410-|RDCOperator|JDC'
+  $accounts = @(Get-LocalUser -ErrorAction Stop | Sort-Object SID |
+    ForEach-Object { [ordered]@{ Sid=$_.SID.Value; Name=$_.Name; Enabled=$_.Enabled } })
+  $groups = @(Get-LocalGroup -ErrorAction Stop | Sort-Object SID | ForEach-Object {
+    $group = $_
+    $members = @(Get-LocalGroupMember -SID $group.SID -ErrorAction Stop |
+      ForEach-Object { $_.SID.Value } | Sort-Object)
+    [ordered]@{ Sid=$group.SID.Value; Name=$group.Name; Members=$members }
+  })
+  $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Sort-Object SID |
+    ForEach-Object { [ordered]@{ Sid=$_.SID; Path=$_.LocalPath } })
+  $services = @(Get-CimInstance Win32_Service -ErrorAction Stop |
+    Where-Object { $_.Name -match $productPattern -or $_.PathName -match $productPattern } |
+    Sort-Object Name | ForEach-Object {
+      [ordered]@{ Name=$_.Name; Image=$_.PathName; Account=$_.StartName; Mode=$_.StartMode;
+        State=$_.State; Pid=$_.ProcessId }
+    })
+  $tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object {
+    $_.TaskName -match $productPattern -or $_.TaskPath -match $productPattern -or
+      @($_.Actions | Where-Object {
+        $execute = $_.PSObject.Properties['Execute']
+        $arguments = $_.PSObject.Properties['Arguments']
+        ($null -ne $execute -and $execute.Value -match $productPattern) -or
+          ($null -ne $arguments -and $arguments.Value -match $productPattern)
+      }).Count -gt 0
+  } | Sort-Object TaskPath,TaskName | ForEach-Object {
+    [ordered]@{ Path=$_.TaskPath; Name=$_.TaskName;
+      Definition=(Export-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -ErrorAction Stop) }
+  })
+  $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith(
+      $protectedRoot + '\', [StringComparison]::OrdinalIgnoreCase) } |
+    Sort-Object ProcessId | ForEach-Object {
+      [ordered]@{ Pid=$_.ProcessId; Image=$_.ExecutablePath; Created=[string]$_.CreationDate }
+    })
+  return [ordered]@{
+    Accounts=(ConvertTo-Json -InputObject $accounts -Depth 5 -Compress)
+    Groups=(ConvertTo-Json -InputObject $groups -Depth 5 -Compress)
+    Profiles=(ConvertTo-Json -InputObject $profiles -Depth 5 -Compress)
+    Services=(ConvertTo-Json -InputObject $services -Depth 5 -Compress)
+    Tasks=(ConvertTo-Json -InputObject $tasks -Depth 5 -Compress)
+    Processes=(ConvertTo-Json -InputObject $processes -Depth 5 -Compress)
+  }
+}
+function Assert-ProtectedLifecycleUnchanged($Before, [string]$Phase) {
+  $current = Get-ProtectedLifecycleSnapshot
+  foreach ($kind in @('Accounts','Groups','Profiles','Services','Tasks','Processes')) {
+    if (!$Before.Contains($kind) -or !$current.Contains($kind) -or
+        $Before[$kind] -cne $current[$kind]) {
+      throw ('E_PROTECTED_INSTALL_LIFECYCLE_' + $Phase + '_' + $kind.ToUpperInvariant())
+    }
+  }
+}
 function Write-SanitizedChildEvidence {
   param([Parameter(Mandatory)][string]$ErrorPath)
   $diagnostics = @(Get-Content -LiteralPath $ErrorPath -ErrorAction SilentlyContinue)
@@ -214,6 +272,7 @@ try {
   foreach ($path in @($protectedRoot, $protectedKey, $protectedShortcut)) {
     if (Test-Path -LiteralPath $path) { throw 'E_PROTECTED_INSTALL_PREEXISTING_RESOURCE' }
   }
+  $protectedLifecycleBefore = Get-ProtectedLifecycleSnapshot
   $protectedSetup = Join-Path $stage 'UNPUBLISHED-jdc-managed-custody-win32-x64.exe'
   Copy-Item -LiteralPath $ProtectedInstallerPath -Destination $protectedSetup -ErrorAction Stop
   if ((Get-FileHash -LiteralPath $protectedSetup -Algorithm SHA256).Hash -cne
@@ -237,9 +296,11 @@ try {
     # Inno code 7 specifically witnesses PrepareToInstall refusing the target.
     $wrongTarget = Join-Path $stage 'wrong-install-root'
     if ((Invoke-ProtectedInstaller $protectedSetup ($installArgs + @('/DIR="' + $wrongTarget + '"'))) -ne 7 -or
-        (Test-Path -LiteralPath $wrongTarget) -or (Test-Path -LiteralPath $protectedRoot)) {
+        (Test-Path -LiteralPath $wrongTarget) -or (Test-Path -LiteralPath $protectedRoot) -or
+        (Test-Path -LiteralPath $protectedKey) -or (Test-Path -LiteralPath $protectedShortcut)) {
       throw 'E_PROTECTED_INSTALL_REDIRECT_ACCEPTED'
     }
+    Assert-ProtectedLifecycleUnchanged $protectedLifecycleBefore REDIRECT_REFUSED
     if ((Invoke-ProtectedInstaller $protectedSetup $installArgs) -ne 0) {
       throw 'E_PROTECTED_INSTALL_FAILED'
     }
@@ -276,6 +337,7 @@ try {
     if ((Invoke-ProtectedInstaller $protectedSetup $installArgs) -ne 7) {
       throw 'E_PROTECTED_INSTALL_ADOPTION_ACCEPTED'
     }
+    Assert-ProtectedLifecycleUnchanged $protectedLifecycleBefore ADOPTION_REFUSED
     $child = Start-Process -FilePath $pwsh -Credential $credential -LoadUserProfile `
       -ArgumentList ($arguments + @('-ProtectedInstallRoot', ('"' + $protectedRoot + '"'))) `
       -WorkingDirectory $stage -PassThru -RedirectStandardOutput $stdout `
@@ -291,6 +353,7 @@ try {
     }
     Assert-InstalledWorkerDigest
     $custodyVerified = $true
+    Assert-ProtectedLifecycleUnchanged $protectedLifecycleBefore INSTALLED
     Assert-HostFirewallSnapshotUnchanged -Before $firewallBefore -Current (Get-FirewallSnapshot) -Phase INSTALLED
   } catch {
     $protectedFailure = $_
@@ -330,6 +393,7 @@ try {
     foreach ($path in @($protectedRoot, $protectedKey, $protectedShortcut)) {
       if (Test-Path -LiteralPath $path) { throw 'E_PROTECTED_INSTALL_RESOURCE_REMAINS' }
     }
+    Assert-ProtectedLifecycleUnchanged $protectedLifecycleBefore UNINSTALLED
     Assert-HostFirewallSnapshotUnchanged -Before $firewallBefore -Current (Get-FirewallSnapshot) -Phase UNINSTALLED
     } catch {
       if ($null -eq $protectedFailure) { throw }
@@ -343,6 +407,7 @@ try {
     }
   }
   Write-Output 'WINDOWS_PROTECTED_INSTALL_CUSTODY=PASS'
+  Write-Output 'WINDOWS_PROTECTED_INSTALL_LIFECYCLE=PASS'
  } catch {
   $primaryFailure = $_
   throw
@@ -374,9 +439,19 @@ try {
         Where-Object { $_.SID -ceq $createdAccount.SID.Value })
       foreach ($entry in $profile) {
         Remove-CimInstance -InputObject $entry -ErrorAction Stop
+        if (Test-Path -LiteralPath $entry.LocalPath -ErrorAction Stop) { throw 'E_INSTALLER_PROFILE_FILES_REMAIN' }
+      }
+      if (@(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object SID -ceq $createdAccount.SID.Value).Count -or
+          (Test-Path -LiteralPath ('Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $createdAccount.SID.Value))) {
+        throw 'E_INSTALLER_PROFILE_REGISTRATION_REMAINS'
       }
     } catch { $cleanupFailures.Add('USER_PROFILE') }
-    try { Remove-LocalUser -Name $accountName -ErrorAction Stop }
+    try {
+      Remove-LocalUser -SID $createdAccount.SID -ErrorAction Stop
+      if (@(Get-LocalUser -ErrorAction Stop | Where-Object SID -eq $createdAccount.SID).Count) {
+        throw 'E_INSTALLER_LOCAL_USER_REMAINS'
+      }
+    }
     catch { $cleanupFailures.Add('LOCAL_USER') }
   }
   foreach ($path in @($stage, $stdout, $stderr)) {

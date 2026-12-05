@@ -2092,12 +2092,15 @@ export async function startScopedInteractionMcpHttpsEndpoint(
     pki: ManagedMcpTls,
     options: Readonly<{
         browser?: Readonly<{ origin: string; channel?: 'chrome' | 'msedge' }>;
-        computer?: Readonly<{ execute: ScopedComputerOperation; close: () => void | Promise<void> }>;
+        computer?: Readonly<{ execute: ScopedComputerOperation; close: () => void | Promise<void>; signal: AbortSignal }>;
     }>,
     port: number,
     grant: AbortSignal,
 ) {
     const computer = options.computer;
+    // Losing the independently issued native channel is terminal, even
+    // when no MCP request is active. No reconnect or stale advertised grant.
+    const effectiveGrant = computer ? AbortSignal.any([grant, computer.signal]) : grant;
     const browserOptions = options.browser;
     let browser: Awaited<ReturnType<typeof import('./security/owned-browser-session.js').startOwnedBrowserSession>> | undefined;
     let listener: Awaited<ReturnType<typeof startManagedMcpListener>> | undefined;
@@ -2132,21 +2135,21 @@ export async function startScopedInteractionMcpHttpsEndpoint(
         return closed;
     };
     try {
-        grant.throwIfAborted();
+        effectiveGrant.throwIfAborted();
         if (!computer && !browserOptions) throw new Error('E_INTERACTION_AUTHORITY_UNAVAILABLE');
         if (browserOptions) {
             const { startOwnedBrowserSession } = await import('./security/owned-browser-session.js');
             browser = await startOwnedBrowserSession(browserOptions);
         }
-        grant.throwIfAborted();
+        effectiveGrant.throwIfAborted();
         listener = await startManagedMcpListener(createManagedMcpHttpsEndpoint(pki, {
-            managedComputer: computer ? (request, signal) => closing || grant.aborted
-                ? Promise.resolve({ status: 'denied' }) : computer.execute(request, AbortSignal.any([signal, grant, lifetime.signal])) : undefined,
-            managedBrowser: browser ? (request, signal) => closing || grant.aborted
-                ? Promise.resolve({ status: 'denied' }) : browser!.execute(request, AbortSignal.any([signal, grant, lifetime.signal])) : undefined,
-        }), port, grant);
-        subscription = subscribeInteractionRevocation(grant, () => { void close().catch(() => {}); });
-        grant.throwIfAborted();
+            managedComputer: computer ? (request, signal) => closing || effectiveGrant.aborted
+                ? Promise.resolve({ status: 'denied' }) : computer.execute(request, AbortSignal.any([signal, effectiveGrant, lifetime.signal])) : undefined,
+            managedBrowser: browser ? (request, signal) => closing || effectiveGrant.aborted
+                ? Promise.resolve({ status: 'denied' }) : browser!.execute(request, AbortSignal.any([signal, effectiveGrant, lifetime.signal])) : undefined,
+        }), port, effectiveGrant);
+        subscription = subscribeInteractionRevocation(effectiveGrant, () => { void close().catch(() => {}); });
+        effectiveGrant.throwIfAborted();
         return Object.freeze({ port: listener.port, close, closed });
     } catch (error) {
         await close().catch(() => {});

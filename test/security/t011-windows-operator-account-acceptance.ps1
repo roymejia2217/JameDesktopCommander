@@ -1,5 +1,5 @@
 # Nonrelease, real cross-principal admission proof. No desktop actions.
-param([switch]$LocalOperatorIdentityFixture)
+param([switch]$LocalOperatorIdentityFixture, [switch]$RollbackAfterRegistration)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
@@ -81,7 +81,9 @@ function Invoke-ProofClient($account,[string]$mode) {
     } finally { $child.Dispose() }
 }
 try {
-    if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $stage)) {
+    if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $service)) -or
+        (Test-Path -LiteralPath $stage)) {
         throw 'E_OPERATOR_PROOF_COLLISION'
     }
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw 'E_OPERATOR_PROOF_BINARY_MISSING' }
@@ -105,6 +107,11 @@ try {
     $controller = Get-Service -Name $service
     try { $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(10)) }
     finally { $controller.Dispose() }
+    if ($RollbackAfterRegistration) {
+        # Deliberate test-only interruption of a running, not-yet-admitted
+        # SCM session. The same cleanup path must revoke and remove it.
+        throw 'E_OPERATOR_PROOF_INJECTED_REGISTRATION_ROLLBACK'
+    }
     Invoke-ProofClient $worker 'deny'
     Invoke-ProofClient $operator 'allow'
     $controller = Get-Service -Name $service
@@ -114,6 +121,9 @@ try {
     if ($status.State -ne 'Stopped' -or $status.ExitCode -ne 0 -or $status.ServiceSpecificExitCode -ne 0 -or $status.ProcessId -ne 0) {
         throw ('E_OPERATOR_PROOF_TERMINAL_' + $status.ServiceSpecificExitCode)
     }
+    $passed = $true
+} catch {
+    if (!$RollbackAfterRegistration -or $_.Exception.Message -cne 'E_OPERATOR_PROOF_INJECTED_REGISTRATION_ROLLBACK') { throw }
     $passed = $true
 } finally {
     # Each cleanup runs even if another fails. No account or service persists.
@@ -128,24 +138,58 @@ try {
                 }
             } finally { $controller.Dispose() }
             Invoke-Sc @('delete',$service)
-            if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'E_OPERATOR_PROOF_SERVICE_REMAINS' }
+            if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
+                @(Get-CimInstance Win32_Service -Filter "Name='$service'" -ErrorAction Stop).Count -or
+                (Test-Path -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $service))) {
+                throw 'E_OPERATOR_PROOF_SERVICE_REMAINS'
+            }
         } catch { $errors.Add('service') }
     }
     if ($createdStage) {
         try {
-            if (Get-Service -Name $service -ErrorAction SilentlyContinue) { throw 'E_OPERATOR_PROOF_STAGE_IN_USE' }
+            if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
+                (Test-Path -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $service))) {
+                throw 'E_OPERATOR_PROOF_STAGE_IN_USE'
+            }
+            $ownedProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+                $_.ExecutablePath -and $_.ExecutablePath.StartsWith($stage + '\', [StringComparison]::OrdinalIgnoreCase)
+            })
+            if ($ownedProcesses.Count) { throw 'E_OPERATOR_PROOF_PROCESS_REMAINS' }
             Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $stage) { throw 'E_OPERATOR_PROOF_STAGE_REMAINS' }
         } catch { $errors.Add('stage') }
     }
     foreach ($account in $users) {
+        # The proof creates these exact SIDs. Never delete an unrelated
+        # account or profile merely because it has the same display name.
+        try {
+            $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop |
+                Where-Object SID -ceq $account.Sid.Value)
+            foreach ($profile in $profiles) {
+                if ($profile.Loaded) { throw 'E_OPERATOR_PROOF_PROFILE_LOADED' }
+                Remove-CimInstance -InputObject $profile -ErrorAction Stop
+                if (Test-Path -LiteralPath $profile.LocalPath) { throw 'E_OPERATOR_PROOF_PROFILE_FILES_REMAIN' }
+            }
+            if (@(Get-CimInstance Win32_UserProfile -ErrorAction Stop |
+                Where-Object SID -ceq $account.Sid.Value).Count -or
+                (Test-Path -LiteralPath ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $account.Sid.Value))) {
+                throw 'E_OPERATOR_PROOF_PROFILE_REMAINS'
+            }
+        } catch { $errors.Add('profile') }
         try {
             Remove-LocalUser -SID $account.Sid -ErrorAction Stop
-            if (Get-LocalUser -SID $account.Sid -ErrorAction SilentlyContinue) { throw 'E_OPERATOR_PROOF_ACCOUNT_REMAINS' }
+            if (@(Get-LocalUser -ErrorAction Stop | Where-Object SID -eq $account.Sid).Count) {
+                throw 'E_OPERATOR_PROOF_ACCOUNT_REMAINS'
+            }
         } catch { $errors.Add('account') }
         finally { $account.Credential.Password.Dispose() }
     }
     if ($errors.Count) { throw ('E_OPERATOR_PROOF_CLEANUP_' + ($errors -join '_')) }
 }
 if (!$passed) { throw 'E_OPERATOR_PROOF_VERDICT' }
-Write-Output 'T011_WINDOWS_OPERATOR_DISTINCT_ACCOUNT_PASS_NONRELEASE'
+if ($RollbackAfterRegistration) {
+    Write-Output 'T011_WINDOWS_OPERATOR_REGISTRATION_ROLLBACK_PASS_NONRELEASE'
+} else {
+    Write-Output 'T011_WINDOWS_OPERATOR_DISTINCT_ACCOUNT_PASS_NONRELEASE'
+}
 Write-Output 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE'

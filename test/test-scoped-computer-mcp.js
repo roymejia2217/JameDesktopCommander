@@ -80,6 +80,51 @@ test('uncertain action retires authority across new SDK sessions and denies retr
 import { PassThrough } from 'node:stream';
 import { createIssuedScopedComputerOperation } from '../dist/handlers/scoped-computer.js';
 
+test('issued native session retires idle EOF, unsolicited data and closed output without a tool call', { timeout: 3000 }, async () => {
+  const { createIssuedScopedComputerSession } = await import('../dist/handlers/scoped-computer.js');
+  for (const disconnect of [
+    (input, _output) => input.end(),
+    (input, _output) => input.write(Buffer.from([1])),
+    (_input, output) => output.destroy(),
+    (_input, output) => output.end(),
+  ]) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let releases = 0;
+    const session = createIssuedScopedComputerSession(input, output, () => { releases++; });
+    const revoked = new Promise(resolve => session.signal.addEventListener('abort', resolve, { once: true }));
+    disconnect(input, output);
+    await revoked;
+    assert.equal(session.signal.aborted, true);
+    await assert.rejects(session.execute({ method: 'act', ...act }, new AbortController().signal));
+    session.close();
+    assert.equal(releases, 1);
+    assert.equal(input.destroyed, true);
+    assert.equal(output.destroyed, true);
+  }
+});
+
+test('native outcomeUnknown retires the channel rather than keeping an idle grant', async () => {
+  const { createIssuedScopedComputerSession } = await import('../dist/handlers/scoped-computer.js');
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let releases = 0;
+  const session = createIssuedScopedComputerSession(input, output, () => { releases++; });
+  output.on('data', () => {
+    const payload = Buffer.from(JSON.stringify({ status: 'outcomeUnknown' }));
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(payload.length);
+    input.write(Buffer.concat([header, payload]));
+  });
+  try {
+    const reply = await session.execute({ method: 'act', ...act }, new AbortController().signal);
+    assert.deepEqual(reply, { status: 'outcomeUnknown' });
+    assert.equal(session.signal.aborted, true);
+    await assert.rejects(session.execute({ method: 'act', ...act }, new AbortController().signal));
+    assert.equal(releases, 1);
+  } finally { session.close(); }
+});
+
 test('issued channel accepts fragmented framed replies and closes permanently on malformed reply', async () => {
   const fromNative = new PassThrough();
   const toNative = new PassThrough();

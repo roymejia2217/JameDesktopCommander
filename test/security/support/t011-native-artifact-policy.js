@@ -144,6 +144,14 @@ function validateIsolatedInteractionJob(job) {
     "    $result -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE') {",
     "  throw 'E_OPERATOR_ACCOUNT_ACCEPTANCE_VERDICT_MISSING'",
     '}',
+    '$rollback = @(pwsh -NoProfile -File test/security/t011-windows-operator-account-acceptance.ps1 -RollbackAfterRegistration)',
+    '$code = $LASTEXITCODE',
+    '$rollback | Write-Output',
+    'if ($code -ne 0) { exit $code }',
+    "if ($rollback -cnotcontains 'T011_WINDOWS_OPERATOR_REGISTRATION_ROLLBACK_PASS_NONRELEASE' -or",
+    "    $rollback -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE') {",
+    "  throw 'E_OPERATOR_ACCOUNT_ROLLBACK_VERDICT_MISSING'",
+    '}',
     '',
   ].join('\n');
   const expectedPublish = [

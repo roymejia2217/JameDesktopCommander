@@ -1,0 +1,115 @@
+use super::*;
+use windows_service::service::{SessionChangeParam, SessionChangeReason, SessionNotification};
+
+fn change(id: u32, size: u32, reason: SessionChangeReason) -> ServiceControl {
+    ServiceControl::SessionChange(SessionChangeParam {
+        reason,
+        notification: SessionNotification {
+            size,
+            session_id: id,
+        },
+    })
+}
+
+#[test]
+fn scm_controls_revoke_only_the_bound_session_and_stop_is_terminal() {
+    let revocation = SessionRevocation::new(7).unwrap();
+    assert!(matches!(
+        apply_control(&revocation, ServiceControl::Interrogate),
+        ServiceControlHandlerResult::NoError
+    ));
+    assert!(matches!(
+        apply_control(&revocation, change(8, 8, SessionChangeReason::SessionLock)),
+        ServiceControlHandlerResult::NoError
+    ));
+    assert!(!revocation.is_revoked());
+    assert!(matches!(
+        apply_control(&revocation, change(7, 8, SessionChangeReason::SessionLock)),
+        ServiceControlHandlerResult::NoError
+    ));
+    assert!(revocation.is_revoked());
+    apply_control(
+        &revocation,
+        change(7, 8, SessionChangeReason::SessionUnlock),
+    );
+    assert!(revocation.is_revoked());
+    for control in [
+        ServiceControl::Stop,
+        ServiceControl::Shutdown,
+        change(8, 0, SessionChangeReason::SessionLock),
+    ] {
+        let revocation = SessionRevocation::new(7).unwrap();
+        apply_control(&revocation, control);
+        assert!(revocation.is_revoked());
+    }
+}
+
+#[test]
+fn lifecycle_never_serves_after_start_failure_or_skips_owned_cleanup() {
+    use std::cell::RefCell;
+    for (start_ok, serve_ok, stop_ok) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let events = RefCell::new(Vec::new());
+        let revocation = SessionRevocation::new(7).unwrap();
+        let result = own_worker_scope(
+            &revocation,
+            || {
+                events.borrow_mut().push("start");
+                if start_ok {
+                    Ok(())
+                } else {
+                    Err(IdentityDenied)
+                }
+            },
+            |_| {
+                events.borrow_mut().push("serve");
+                if serve_ok {
+                    Ok(())
+                } else {
+                    Err(IdentityDenied)
+                }
+            },
+            |_| {
+                events.borrow_mut().push("stop");
+                assert!(revocation.is_revoked());
+                if stop_ok {
+                    Ok(())
+                } else {
+                    Err(IdentityDenied)
+                }
+            },
+        );
+        assert_eq!(result.is_ok(), start_ok && serve_ok && stop_ok);
+        assert!(revocation.is_revoked());
+        assert_eq!(
+            *events.borrow(),
+            if start_ok {
+                vec!["start", "serve", "stop"]
+            } else {
+                vec!["start"]
+            }
+        );
+    }
+}
+
+#[test]
+fn revocation_during_start_prevents_entry_but_reaps_worker() {
+    let revocation = SessionRevocation::new(7).unwrap();
+    let result = own_worker_scope(
+        &revocation,
+        || {
+            apply_control(&revocation, ServiceControl::Stop);
+            Ok(())
+        },
+        |_| panic!("revoked worker must not serve"),
+        |_| {
+            assert!(revocation.is_revoked());
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+}

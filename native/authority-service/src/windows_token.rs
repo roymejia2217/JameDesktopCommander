@@ -876,7 +876,7 @@ struct InteractiveTokenStamp {
     session: u32,
 }
 
-fn require_interaction_launcher_identity() -> Result<(), TokenUnverifiable> {
+pub(crate) fn require_interaction_launcher_identity() -> Result<(), TokenUnverifiable> {
     use windows_sys::Win32::Security::TokenSessionId;
     let token = open_current_process_token()?;
     let info = query(token.0, TokenUser)?;

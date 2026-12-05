@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
-const expected = resolve(process.env.DESKTOP_COMMANDER_TEST_CONFIG_ROOT || '.tmp/test-config', String(process.pid));
-assert.equal(resolve(process.env.DESKTOP_COMMANDER_CONFIG_DIR || ''), expected,
+const expected = resolve(process.env.DESKTOP_COMMANDER_TEST_CONFIG_ROOT || '.tmp/test-config');
+const actual = resolve(process.env.DESKTOP_COMMANDER_CONFIG_DIR || '');
+assert.equal(actual, process.env.DESKTOP_COMMANDER_TEST_GENERATED_CONFIG_DIR,
   'E_TEST_ISOLATION_REQUIRED: use the repository test preloader');
+assert.equal(dirname(actual), expected, 'E_TEST_ISOLATION_REQUIRED: unexpected test root');
+assert.match(basename(actual), new RegExp('^' + process.pid + '-[a-zA-Z0-9]+$'),
+  'E_TEST_ISOLATION_REQUIRED: fresh process-specific test root');
 
 const { configManager } = await import('../dist/config-manager.js');
 const { searchManager, stopSearchManagerCleanup } = await import('../dist/search-manager.js');

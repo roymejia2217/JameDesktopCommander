@@ -93,7 +93,7 @@ export function createManagedFixtureEndpoint(pki, socket, runtime, onRead = () =
   return { server, binding, get dispatched() { return dispatched; } };
 }
 
-async function withOfficialTunnelSdk(binary, start, beforeConnect, exercise) {
+export async function withOfficialTunnelSdk(binary, start, beforeConnect, exercise) {
   assert.ok(binary && path.isAbsolute(binary), 'verified pinned tunnel-client binary required');
   assert.match(execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 }),
     /^0\.0\.21\+714f2d67844b660af25754f1d19b0360b346b13b/);

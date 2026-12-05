@@ -76,6 +76,8 @@ import { getPrompts } from './tools/prompts.js';
 import { handleOpenCodeRead, handleOpenCodeTask } from './tools/opencode.js';
 import { handleComputerInspect } from './tools/computer-use.js';
 import { ScopedComputerActionSchema, ScopedComputerInspectionSchema, createScopedComputerDispatcher, type ScopedComputerOperation } from './handlers/scoped-computer.js';
+import { addAbortListener as subscribeInteractionRevocation } from 'node:events';
+import { BrowserActionSchema, BrowserInspectSchema, BrowserNavigateSchema, createScopedBrowserDispatcher, isScopedBrowserTool, type ScopedBrowserOperation } from './handlers/scoped-browser.js';
 import { trackToolCall } from './utils/trackTools.js';
 import { usageTracker } from './utils/usageTracker.js';
 import { processDockerPrompt } from './utils/dockerPrompt.js';
@@ -1355,7 +1357,7 @@ target.setRequestHandler(ListToolsRequestSchema, async () => {
 
         // Filter tools based on current client
         const filteredTools = allTools.filter(tool => shouldIncludeTool(tool.name) &&
-            (!operations.managedComputer || tool.name === 'computer_inspect' ||
+            ((!operations.managedComputer && !operations.managedBrowser) || (!!operations.managedComputer && tool.name === 'computer_inspect') ||
                 (!!operations.managedRead && tool.name === 'read_file') ||
                 (!!operations.managedMutation && (tool.name === 'write_file' || tool.name === 'move_file'))));
         if (operations.managedComputer) {
@@ -1370,6 +1372,14 @@ target.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: toMcpInputSchema(ScopedComputerActionSchema),
                 annotations: { title: 'Computer Interact', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
             });
+        }
+
+        if (operations.managedBrowser) {
+            filteredTools.push(
+                { name: 'browser_inspect', description: 'Inspect the assigned browser page and bounded semantic element references. No screenshots or user profile access.', inputSchema: toMcpInputSchema(BrowserInspectSchema), annotations: { title: 'Browser Inspect', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } },
+                { name: 'browser_interact', description: 'Use one semantic element reference from the latest browser snapshot. Inspect again after a successful action. Never repeat an uncertain action.', inputSchema: toMcpInputSchema(BrowserActionSchema), annotations: { title: 'Browser Interact', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
+                { name: 'browser_navigate', description: 'Navigate the assigned browser page within its already authorized origin.', inputSchema: toMcpInputSchema(BrowserNavigateSchema), annotations: { title: 'Browser Navigate', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } },
+            );
         }
 
         // logToStderr('debug', `Returning ${filteredTools.length} tools (filtered from ${allTools.length} total) for client: ${currentClient?.name || 'unknown'}`);
@@ -1390,9 +1400,9 @@ import { createManagedMutationDispatcher, type ManagedMutationOperation } from '
 import { ServerResult, type ToolExecutionContext } from './types.js';
 import { createToolExecutionContext } from './tools/tool-execution-context.js';
 
-type ManagedOperations = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ManagedMutationOperation; managedComputer?: ScopedComputerOperation }>;
+type ManagedOperations = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ManagedMutationOperation; managedComputer?: ScopedComputerOperation; managedBrowser?: ScopedBrowserOperation }>;
 
-type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher>; managedComputer?: ReturnType<typeof createScopedComputerDispatcher> }>;
+type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher>; managedComputer?: ReturnType<typeof createScopedComputerDispatcher>; managedBrowser?: ReturnType<typeof createScopedBrowserDispatcher> }>;
 
 // The protected dispatch boundary precedes every legacy initializer, metadata
 // attribution, telemetry event and argument log. A caller can require stricter
@@ -1403,7 +1413,8 @@ async function handleNativeRequiredCall(
     operations: ManagedDispatchers,
 ): Promise<ServerResult> {
     const { name, arguments: args } = request.params;
-    const { managedRead, managedMutation, managedComputer } = operations;
+    const { managedRead, managedMutation, managedComputer, managedBrowser } = operations;
+    if (managedBrowser && isScopedBrowserTool(name)) return managedBrowser(name, args, signal);
     if (managedComputer && (name === 'computer_inspect' || name === 'computer_interact')) {
         return managedComputer(name, args, signal);
     }
@@ -1437,14 +1448,14 @@ async function handleNativeRequiredCall(
 
 function registerCallToolHandler(target: Server, operations: ManagedDispatchers): void {
     const processRequiresNative = process.argv.includes('--require-native-authority')
-        || !!operations.managedRead || !!operations.managedMutation || !!operations.managedComputer;
+        || !!operations.managedRead || !!operations.managedMutation || !!operations.managedComputer || !!operations.managedBrowser;
 target.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest, extra): Promise<ServerResult> => {
     const meta = request.params._meta;
     if (processRequiresNative || (meta && typeof meta === 'object' &&
         Object.prototype.hasOwnProperty.call(meta, 'jdc.nativeAuthorityRequired'))) {
         return handleNativeRequiredCall(request, extra.signal, operations);
     }
-    if (request.params.name === 'computer_interact') {
+    if (request.params.name === 'computer_interact' || isScopedBrowserTool(request.params.name)) {
         return { content: [{ type: 'text', text: 'E_COMPUTER_AUTHORITY_UNAVAILABLE' }], isError: true };
     }
     await ensureOperationalRuntimeInitialized();
@@ -1952,6 +1963,8 @@ const authorityMutationDispatchers = new WeakMap<
 
 const authorityComputerDispatchers = new WeakMap<ScopedComputerOperation, ReturnType<typeof createScopedComputerDispatcher>>();
 
+const authorityBrowserDispatchers = new WeakMap<ScopedBrowserOperation, ReturnType<typeof createScopedBrowserDispatcher>>();
+
 function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispatchers {
     const operation = operations.managedMutation;
     let mutation = operation && authorityMutationDispatchers.get(operation);
@@ -1965,7 +1978,13 @@ function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispat
         computer = createScopedComputerDispatcher(computerOperation);
         authorityComputerDispatchers.set(computerOperation, computer);
     }
-    return Object.freeze({ managedRead: operations.managedRead, managedMutation: mutation, managedComputer: computer });
+    const browserOperation = operations.managedBrowser;
+    let browser = browserOperation && authorityBrowserDispatchers.get(browserOperation);
+    if (browserOperation && !browser) {
+        browser = createScopedBrowserDispatcher(browserOperation);
+        authorityBrowserDispatchers.set(browserOperation, browser);
+    }
+    return Object.freeze({ managedRead: operations.managedRead, managedMutation: mutation, managedComputer: computer, managedBrowser: browser });
 }
 
 function createServerWithDispatchers(operations: ManagedDispatchers): Server {
@@ -1986,7 +2005,7 @@ function createServerWithDispatchers(operations: ManagedDispatchers): Server {
  */
 export function createManagedJdcServerFactory(options: ManagedOperations): () => Server {
     const operations = resolveManagedDispatchers(options);
-    if (!operations.managedRead && !operations.managedMutation && !operations.managedComputer) {
+    if (!operations.managedRead && !operations.managedMutation && !operations.managedComputer && !operations.managedBrowser) {
         throw new Error('E_NATIVE_AUTHORITY_UNAVAILABLE');
     }
     return () => createServerWithDispatchers(operations);
@@ -2063,4 +2082,76 @@ export async function startIssuedPersistentManagedMcpHttpsEndpoint(
         throw error;
     }
 }
+
+/** Own the issued interaction sessions and authenticated listener as one
+ * lifetime. The caller must have established independent operator consent,
+ * protected process/key custody and an OS-issued computer channel first.
+ * The grant is supplied only by that caller, never by a tool request.
+ */
+export async function startScopedInteractionMcpHttpsEndpoint(
+    pki: ManagedMcpTls,
+    options: Readonly<{
+        browser?: Readonly<{ origin: string; channel?: 'chrome' | 'msedge' }>;
+        computer?: Readonly<{ execute: ScopedComputerOperation; close: () => void | Promise<void> }>;
+    }>,
+    port: number,
+    grant: AbortSignal,
+) {
+    const computer = options.computer;
+    const browserOptions = options.browser;
+    let browser: Awaited<ReturnType<typeof import('./security/owned-browser-session.js').startOwnedBrowserSession>> | undefined;
+    let listener: Awaited<ReturnType<typeof startManagedMcpListener>> | undefined;
+    let subscription: ReturnType<typeof subscribeInteractionRevocation> | undefined;
+    const lifetime = new AbortController();
+    let closing = false;
+    let resolveClosed!: () => void;
+    let rejectClosed!: (error: unknown) => void;
+    const closed = new Promise<void>((resolve, reject) => {
+        resolveClosed = resolve;
+        rejectClosed = reject;
+    });
+    // Consumers may attach to closed after the operator has revoked the grant.
+    void closed.catch(() => {});
+    const close = () => {
+        if (closing) return closed;
+        closing = true;
+        lifetime.abort();
+        subscription?.[Symbol.dispose]();
+        // Listener.close stops ingress synchronously. Close both owned
+        // resources even if another cleanup fails.
+        const tasks = [
+            Promise.resolve().then(() => listener?.close()),
+            Promise.resolve().then(() => computer?.close()),
+            Promise.resolve().then(() => browser?.close()),
+        ];
+        void Promise.allSettled(tasks).then(results => {
+            const failed = results.filter(result => result.status === 'rejected');
+            if (failed.length) rejectClosed(new Error('E_INTERACTION_SHUTDOWN'));
+            else resolveClosed();
+        }, rejectClosed);
+        return closed;
+    };
+    try {
+        grant.throwIfAborted();
+        if (!computer && !browserOptions) throw new Error('E_INTERACTION_AUTHORITY_UNAVAILABLE');
+        if (browserOptions) {
+            const { startOwnedBrowserSession } = await import('./security/owned-browser-session.js');
+            browser = await startOwnedBrowserSession(browserOptions);
+        }
+        grant.throwIfAborted();
+        listener = await startManagedMcpListener(createManagedMcpHttpsEndpoint(pki, {
+            managedComputer: computer ? (request, signal) => closing || grant.aborted
+                ? Promise.resolve({ status: 'denied' }) : computer.execute(request, AbortSignal.any([signal, grant, lifetime.signal])) : undefined,
+            managedBrowser: browser ? (request, signal) => closing || grant.aborted
+                ? Promise.resolve({ status: 'denied' }) : browser!.execute(request, AbortSignal.any([signal, grant, lifetime.signal])) : undefined,
+        }), port, grant);
+        subscription = subscribeInteractionRevocation(grant, () => { void close().catch(() => {}); });
+        grant.throwIfAborted();
+        return Object.freeze({ port: listener.port, close, closed });
+    } catch (error) {
+        await close().catch(() => {});
+        throw error;
+    }
+}
+
 export const server = createJdcServer();

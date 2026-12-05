@@ -280,6 +280,20 @@ jobs:
           node --env-file=test/test.env --import=./test/setup-test-environment.js --test test/security/t011-official-tunnel-native-read.test.mjs test/integration/official-tunnel-health.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Official tunnel transport or health acceptance failed' }
 
+      - name: Verify official Windows tunnel browser interaction and revocation (nonrelease)
+        if: matrix.target == 'win32-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm exec -- playwright-core install chromium
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Chromium installation failed' }
+          npm run test:browser:realhost
+          if ($LASTEXITCODE -ne 0) { throw 'Browser MCP acceptance failed' }
+          $env:JDC_T011_OFFICIAL_TUNNEL_BIN = Join-Path (Join-Path $env:RUNNER_TEMP 'jdc-official-tunnel-client') 'tunnel-client.exe'
+          $env:JDC_T011_OPENSSL_BIN = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+          node --env-file=test/test.env --import=./test/setup-test-environment.js --test test/security/t011-interaction-lifecycle.test.mjs test/security/t011-official-tunnel-browser.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Official browser interaction lifecycle acceptance failed' }
+
       # Builds are non-release candidates. Release Please alone controls
       # release versions/tags; no workflow here may publish or sign artifacts.
       - name: Download exact Windows operator UI overlay

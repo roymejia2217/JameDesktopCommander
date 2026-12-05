@@ -948,6 +948,13 @@ fn observe_interactive_worker_token(
     token: HANDLE,
     session: u32,
 ) -> Result<InteractiveTokenStamp, TokenUnverifiable> {
+    observe_worker_token_policy(token, session).map_err(|_| TokenUnverifiable)
+}
+
+fn observe_worker_token_policy(
+    token: HANDLE,
+    session: u32,
+) -> Result<InteractiveTokenStamp, InteractiveTokenFailure> {
     use windows_sys::Win32::{
         Foundation::LUID,
         Security::{
@@ -955,25 +962,31 @@ fn observe_interactive_worker_token(
             TokenUIAccess, WinLocalServiceSid, WinNetworkServiceSid, TOKEN_OWNER, TOKEN_STATISTICS,
         },
     };
+    use InteractiveTokenFailure as F;
     if session == 0 || session == u32::MAX {
-        return Err(TokenUnverifiable);
+        return Err(F::TokenShape);
     }
-    let kind: TOKEN_TYPE = query(token, TokenType)?.fixed()?;
-    let observed_session: u32 = query(token, TokenSessionId)?.fixed()?;
-    let elevation = query_worker_flag(token, TokenElevation)?;
-    let ui_access = query_worker_flag(token, TokenUIAccess)?;
-    let integrity = integrity_rid(&query(token, TokenIntegrityLevel)?)?;
+    let shape = || -> Result<_, TokenUnverifiable> {
+        let kind: TOKEN_TYPE = query(token, TokenType)?.fixed()?;
+        let observed_session: u32 = query(token, TokenSessionId)?.fixed()?;
+        let elevation = query_worker_flag(token, TokenElevation)?;
+        let ui_access = query_worker_flag(token, TokenUIAccess)?;
+        let integrity = integrity_rid(&query(token, TokenIntegrityLevel)?)?;
+        Ok((kind, observed_session, elevation, ui_access, integrity))
+    };
+    let (kind, observed_session, elevation, ui_access, integrity) =
+        shape().map_err(|_| F::TokenShape)?;
     if kind != TokenPrimary
         || observed_session != session
         || elevation != 0
         || ui_access != 0
         || !(0x2000..0x3000).contains(&integrity)
     {
-        return Err(TokenUnverifiable);
+        return Err(F::TokenShape);
     }
-    let info = query(token, TokenUser)?;
-    let user: TOKEN_USER = info.fixed()?;
-    let sid = info.sid(user.User.Sid)?;
+    let info = query(token, TokenUser).map_err(|_| F::TokenIdentity)?;
+    let user: TOKEN_USER = info.fixed().map_err(|_| F::TokenIdentity)?;
+    let sid = info.sid(user.User.Sid).map_err(|_| F::TokenIdentity)?;
     if [
         WinLocalSystemSid,
         WinLocalServiceSid,
@@ -983,28 +996,30 @@ fn observe_interactive_worker_token(
     .iter()
     .any(|&kind| unsafe { IsWellKnownSid(user.User.Sid, kind) } != 0)
     {
-        return Err(TokenUnverifiable);
+        return Err(F::TokenIdentity);
     }
-    let owner_info = query(token, TokenOwner)?;
-    let owner: TOKEN_OWNER = owner_info.fixed()?;
-    if owner_info.sid(owner.Owner)? != sid {
-        return Err(TokenUnverifiable);
+    let owner_info = query(token, TokenOwner).map_err(|_| F::TokenOwner)?;
+    let owner: TOKEN_OWNER = owner_info.fixed().map_err(|_| F::TokenOwner)?;
+    if owner_info.sid(owner.Owner).map_err(|_| F::TokenOwner)? != sid {
+        return Err(F::TokenOwner);
     }
-    let groups = query(token, TokenGroups)?;
-    for group in groups.sid_groups()? {
-        let checked = groups.copied_sid_group(group)?;
+    let groups = query(token, TokenGroups).map_err(|_| F::TokenGroups)?;
+    for group in groups.sid_groups().map_err(|_| F::TokenGroups)? {
+        let checked = groups.copied_sid_group(group).map_err(|_| F::TokenGroups)?;
         if checked.attributes & 4 != 0
             && unsafe {
                 IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0
                     || IsWellKnownSid(group.Sid, WinLocalSystemSid) != 0
             }
         {
-            return Err(TokenUnverifiable);
+            return Err(F::TokenGroups);
         }
     }
     // A worker never needs powerful privileges, even disabled. No changes
     // to the user's token, privilege assignments or desktop ACLs are made.
-    let (_, records) = native_privilege_records(&query(token, TokenPrivileges)?)?;
+    let (_, records) =
+        native_privilege_records(&query(token, TokenPrivileges).map_err(|_| F::TokenPrivileges)?)
+            .map_err(|_| F::TokenPrivileges)?;
     for name in [
         "SeAssignPrimaryTokenPrivilege",
         "SeIncreaseQuotaPrivilege",
@@ -1026,16 +1041,18 @@ fn observe_interactive_worker_token(
                 .iter()
                 .any(|r| r.luid_low == luid.LowPart && r.luid_high == luid.HighPart)
         {
-            return Err(TokenUnverifiable);
+            return Err(F::TokenPrivileges);
         }
     }
-    let stats: TOKEN_STATISTICS = query(token, TokenStatistics)?.fixed()?;
+    let stats: TOKEN_STATISTICS = query(token, TokenStatistics)
+        .and_then(|info| info.fixed())
+        .map_err(|_| F::TokenLogon)?;
     let authentication = (
         stats.AuthenticationId.LowPart,
         stats.AuthenticationId.HighPart,
     );
     if authentication == (0, 0) {
-        return Err(TokenUnverifiable);
+        return Err(F::TokenLogon);
     }
     Ok(InteractiveTokenStamp {
         user: sid.to_vec(),
@@ -1098,41 +1115,56 @@ fn linked_worker_token(source: HANDLE) -> Result<Handle, TokenUnverifiable> {
 fn select_interactive_worker_token(
     source: Handle,
     session: u32,
-) -> Result<(Handle, InteractiveTokenStamp), TokenUnverifiable> {
+) -> Result<(Handle, InteractiveTokenStamp), InteractiveTokenFailure> {
     use windows_sys::Win32::Security::{
         TokenElevation, TokenElevationType, TokenElevationTypeLimited, TokenSessionId,
         TOKEN_ELEVATION_TYPE,
     };
-    let kind: TOKEN_TYPE = query(source.0, TokenType)?.fixed()?;
-    let observed_session: u32 = query(source.0, TokenSessionId)?.fixed()?;
+    use InteractiveTokenFailure as F;
+    let kind: TOKEN_TYPE = query(source.0, TokenType)
+        .and_then(|info| info.fixed())
+        .map_err(|_| F::SourceIdentity)?;
+    let observed_session: u32 = query(source.0, TokenSessionId)
+        .and_then(|info| info.fixed())
+        .map_err(|_| F::SourceIdentity)?;
     if session == 0 || session == u32::MAX || kind != TokenPrimary || observed_session != session {
-        return Err(TokenUnverifiable);
+        return Err(F::SourceIdentity);
     }
-    let elevation_type: TOKEN_ELEVATION_TYPE = query(source.0, TokenElevationType)?.fixed()?;
-    let elevation = query_worker_flag(source.0, TokenElevation)?;
-    let token = match worker_token_selection(elevation_type, elevation)? {
+    let elevation_type: TOKEN_ELEVATION_TYPE = query(source.0, TokenElevationType)
+        .and_then(|info| info.fixed())
+        .map_err(|_| F::ElevationSelection)?;
+    let elevation =
+        query_worker_flag(source.0, TokenElevation).map_err(|_| F::ElevationSelection)?;
+    let token = match worker_token_selection(elevation_type, elevation)
+        .map_err(|_| F::ElevationSelection)?
+    {
         WorkerTokenSelection::Direct => source,
         WorkerTokenSelection::LinkedLimited => {
             // A full split token is never admitted. Only its OS-provided
             // limited counterpart for this same account/session is eligible.
-            let info = query(source.0, TokenUser)?;
-            let user: TOKEN_USER = info.fixed()?;
-            let source_sid = info.sid(user.User.Sid)?;
-            let linked = linked_worker_token(source.0)?;
-            let linked_type: TOKEN_ELEVATION_TYPE = query(linked.0, TokenElevationType)?.fixed()?;
-            let linked_info = query(linked.0, TokenUser)?;
-            let linked_user: TOKEN_USER = linked_info.fixed()?;
-            if linked_type != TokenElevationTypeLimited
-                || linked_info.sid(linked_user.User.Sid)? != source_sid
-            {
-                return Err(TokenUnverifiable);
-            }
+            let linked = (|| -> Result<Handle, TokenUnverifiable> {
+                let info = query(source.0, TokenUser)?;
+                let user: TOKEN_USER = info.fixed()?;
+                let source_sid = info.sid(user.User.Sid)?;
+                let linked = linked_worker_token(source.0)?;
+                let linked_type: TOKEN_ELEVATION_TYPE =
+                    query(linked.0, TokenElevationType)?.fixed()?;
+                let linked_info = query(linked.0, TokenUser)?;
+                let linked_user: TOKEN_USER = linked_info.fixed()?;
+                if linked_type != TokenElevationTypeLimited
+                    || linked_info.sid(linked_user.User.Sid)? != source_sid
+                {
+                    return Err(TokenUnverifiable);
+                }
+                Ok(linked)
+            })()
+            .map_err(|_| F::LinkedToken)?;
             linked
         }
     };
     // The entire existing policy (primary token, session, elevation,
     // integrity, owner, groups, privileges and logon stamp) is unchanged.
-    let stamp = observe_interactive_worker_token(token.0, session)?;
+    let stamp = observe_worker_token_policy(token.0, session)?;
     Ok((token, stamp))
 }
 
@@ -1151,7 +1183,15 @@ enum InteractiveTokenFailure {
     Issuer = 120,
     Session = 121,
     Query = 122,
-    Policy = 123,
+    SourceIdentity = 125,
+    ElevationSelection = 126,
+    LinkedToken = 127,
+    TokenShape = 128,
+    TokenIdentity = 129,
+    TokenOwner = 130,
+    TokenGroups = 131,
+    TokenPrivileges = 132,
+    TokenLogon = 133,
 }
 
 impl InteractiveWorkerToken {
@@ -1179,8 +1219,7 @@ impl InteractiveWorkerToken {
         if unsafe { WTSQueryUserToken(lease.session_id(), &mut raw) } == 0 || raw.is_null() {
             return Err(F::Query);
         }
-        let (token, stamp) = select_interactive_worker_token(Handle(raw), lease.session_id())
-            .map_err(|_| F::Policy)?;
+        let (token, stamp) = select_interactive_worker_token(Handle(raw), lease.session_id())?;
         lease.check().map_err(|_| F::Session)?;
         Ok(Self { token, stamp })
     }
@@ -1217,17 +1256,51 @@ impl InteractiveWorkerToken {
 mod interactive_worker_token_tests {
 
     #[test]
+    fn worker_token_policy_diagnosis_is_bounded_and_preserves_denial() {
+        use InteractiveTokenFailure as F;
+        assert_eq!(
+            observe_worker_token_policy(ptr::null_mut(), 0).err(),
+            Some(F::TokenShape)
+        );
+        assert_eq!(
+            observe_worker_token_policy(ptr::null_mut(), 1).err(),
+            Some(F::TokenShape)
+        );
+        let token = open_current_process_token().unwrap();
+        assert_eq!(
+            observe_worker_token_policy(token.0, u32::MAX).err(),
+            Some(F::TokenShape)
+        );
+        assert!(observe_interactive_worker_token(token.0, u32::MAX).is_err());
+        let codes = [
+            F::SourceIdentity,
+            F::ElevationSelection,
+            F::LinkedToken,
+            F::TokenShape,
+            F::TokenIdentity,
+            F::TokenOwner,
+            F::TokenGroups,
+            F::TokenPrivileges,
+            F::TokenLogon,
+        ];
+        assert_eq!(
+            codes.map(|v| v as u32),
+            [125, 126, 127, 128, 129, 130, 131, 132, 133]
+        );
+    }
+
+    #[test]
     fn elevated_or_session_zero_token_cannot_be_accepted_as_interactive_worker() {
         let token = open_current_process_token().unwrap();
         assert!(observe_interactive_worker_token(token.0, 0).is_err());
         // No token contents or names are serialized.
         assert_ne!(
             InteractiveTokenFailure::Issuer as u32,
-            InteractiveTokenFailure::Policy as u32
+            InteractiveTokenFailure::TokenShape as u32
         );
         assert_ne!(
             InteractiveTokenFailure::Query as u32,
-            InteractiveTokenFailure::Policy as u32
+            InteractiveTokenFailure::TokenShape as u32
         );
     }
 

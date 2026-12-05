@@ -151,6 +151,15 @@ enum PreparationFailure {
     TokenSession = 121,
     TokenQuery = 122,
     TokenPolicy = 123,
+    TokenSourceIdentity = 125,
+    TokenElevationSelection = 126,
+    TokenLinked = 127,
+    TokenShape = 128,
+    TokenIdentity = 129,
+    TokenOwner = 130,
+    TokenGroups = 131,
+    TokenPrivileges = 132,
+    TokenLogon = 133,
 }
 
 fn prepare(
@@ -172,6 +181,15 @@ fn prepare(
         120 => F::TokenIssuer,
         121 => F::TokenSession,
         122 => F::TokenQuery,
+        125 => F::TokenSourceIdentity,
+        126 => F::TokenElevationSelection,
+        127 => F::TokenLinked,
+        128 => F::TokenShape,
+        129 => F::TokenIdentity,
+        130 => F::TokenOwner,
+        131 => F::TokenGroups,
+        132 => F::TokenPrivileges,
+        133 => F::TokenLogon,
         _ => F::TokenPolicy,
     })?;
     let image = std::env::current_exe().map_err(|_| F::StagePath)?;

@@ -84,6 +84,91 @@ function validateIsolatedStorageJob(job) {
   }
 }
 
+// The interactive SCM proof is an independent nonshipping job. It may
+// neither export artifacts nor influence the reviewed producer.
+function validateIsolatedInteractionJob(job) {
+  const keys = ['name', 'runs-on', 'steps', 'timeout-minutes'];
+  if (Object.keys(job).sort().join(',') !== keys.join(',') ||
+      job['runs-on'] !== 'windows-2025' || job['timeout-minutes'] !== 20 ||
+      !Array.isArray(job.steps)) {
+    reject('isolated interaction job boundary changed');
+  }
+  const ids = ['scm_interaction_checkout', 'scm_interaction_rust',
+    'scm_interaction_dotnet', 'scm_interaction_build',
+    'scm_interaction_publish', 'windows_scm_interaction_acceptance'];
+  if (job.steps.map(step => step.id).join(',') !== ids.join(',')) {
+    reject('isolated interaction step inventory changed');
+  }
+  const [checkout, rust, dotnet, build, publish, acceptance] = job.steps;
+  for (const step of job.steps) {
+    const allowed = step === checkout || step === dotnet
+      ? ['id', 'name', 'uses', 'with']
+      : step === publish
+        ? ['id', 'name', 'run', 'shell', 'working-directory']
+        : ['id', 'name', 'run', 'shell'];
+    if (Object.keys(step).some(key => !allowed.includes(key))) {
+      reject('isolated interaction step configuration changed');
+    }
+  }
+  const exactRef = '$' + '{{ github.event.pull_request.head.sha || github.sha }}';
+  if (checkout.uses !== 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803' ||
+      checkout.with?.ref !== exactRef || checkout.with?.['persist-credentials'] !== false ||
+      Object.keys(checkout.with).length !== 2 ||
+      dotnet.uses !== 'actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68' ||
+      dotnet.with?.['global-json-file'] !== 'companion/windows-ui/global.json' ||
+      Object.keys(dotnet.with).length !== 1 ||
+      rust.run !== 'rustup toolchain install 1.91.1 --profile minimal --component clippy' ||
+      rust.shell !== undefined) {
+    reject('isolated interaction toolchain or source custody changed');
+  }
+  const cargo = 'cargo +1.91.1 ';
+  const base = ' --locked --manifest-path native/authority-service/Cargo.toml';
+  const checkExit = 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }';
+  const expectedBuild = [
+    "$ErrorActionPreference = 'Stop'",
+    cargo + 'clippy' + base + ' --all-targets --features scm-interaction-proof -- -D warnings',
+    checkExit,
+    cargo + 'test' + base + ' --features scm-interaction-proof --lib windows_interaction',
+    checkExit,
+    cargo + 'build' + base + ' --features scm-interaction-proof --bin jdc-interaction-scm-proof',
+    checkExit,
+    '',
+  ].join('\n');
+  const expectedPublish = [
+    "$ErrorActionPreference = 'Stop'",
+    'foreach ($item in @(',
+    "  @{Name='RDesktopCommander.InteractionWorker'; Output='scm-worker-publish'},",
+    "  @{Name='RDesktopCommander.InteractionFixture'; Output='scm-fixture-publish'}",
+    ')) {',
+    "  $project = Join-Path $item.Name ($item.Name + '.csproj')",
+    '  dotnet restore $project --locked-mode',
+    '  ' + checkExit,
+    "  $out = Join-Path $item.Name ('obj/' + $item.Output)",
+    '  dotnet publish $project -c Release --no-restore -o $out',
+    '  ' + checkExit,
+    '}',
+    '',
+  ].join('\n');
+  const expectedAcceptance = [
+    "$ErrorActionPreference = 'Stop'",
+    '$result = @(pwsh -NoProfile -File test/security/t011-windows-interaction-scm-acceptance.ps1)',
+    '$code = $LASTEXITCODE',
+    '$result | Write-Output',
+    'if ($code -ne 0) { exit $code }',
+    "if ($result -cnotcontains 'T011_WINDOWS_SCM_INTERACTION_ACTUAL_EFFECT_PASS_NONRELEASE' -or",
+    "    $result -cnotcontains 'T011_WINDOWS_SCM_INTERACTION_CLEANUP_PASS_NONRELEASE') {",
+    "  throw 'E_INTERACTION_SCM_ACCEPTANCE_VERDICT_MISSING'",
+    '}',
+    '',
+  ].join('\n');
+  if (build.shell !== 'pwsh' || publish.shell !== 'pwsh' || acceptance.shell !== 'pwsh' ||
+      publish['working-directory'] !== 'companion/windows-ui' ||
+      build.run !== expectedBuild || publish.run !== expectedPublish ||
+      acceptance.run !== expectedAcceptance) {
+    reject('mandatory isolated interaction acceptance changed');
+  }
+}
+
 /**
  * Validate the reviewed artifact upload surface, not general CI secrecy.
  * Never parse/execute shell, expand globs, or infer approved paths.
@@ -94,11 +179,12 @@ export function validateNativeArtifactPolicy(workflow) {
     reject('workflow permissions must be contents:read only');
   }
   const jobs = workflow?.jobs;
-  if (!jobs || Object.keys(jobs).length !== 2 || !jobs['native-probe'] ||
-      !jobs['scm-storage-nonrelease']) {
+  if (!jobs || Object.keys(jobs).length !== 3 || !jobs['native-probe'] ||
+      !jobs['scm-storage-nonrelease'] || !jobs['scm-interaction-nonrelease']) {
     reject('unexpected workflow job');
   }
   validateIsolatedStorageJob(jobs['scm-storage-nonrelease']);
+  validateIsolatedInteractionJob(jobs['scm-interaction-nonrelease']);
   const job = jobs['native-probe'];
   if (job.needs !== undefined) {
     reject('artifact producer must not depend on isolated research');

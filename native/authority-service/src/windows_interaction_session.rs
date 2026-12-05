@@ -130,6 +130,10 @@ impl SessionLease {
         })
     }
 
+    pub(crate) fn session_id(&self) -> u32 {
+        self.original.id
+    }
+
     pub fn check(&self) -> Result<(), IdentityDenied> {
         if self.revoked.load(Ordering::Acquire) {
             return Err(IdentityDenied);

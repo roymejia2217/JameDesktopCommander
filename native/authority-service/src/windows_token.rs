@@ -181,7 +181,10 @@ fn service_sid() -> Result<RawInfo, TokenUnverifiable> {
     fixture_role_sid(ScmFixtureRole::Authority)
 }
 fn fixture_role_sid(role: ScmFixtureRole) -> Result<RawInfo, TokenUnverifiable> {
-    let name: Vec<u16> = role.account().encode_utf16().chain(iter::once(0)).collect();
+    lookup_account_sid(role.account())
+}
+fn lookup_account_sid(account: &str) -> Result<RawInfo, TokenUnverifiable> {
+    let name: Vec<u16> = account.encode_utf16().chain(iter::once(0)).collect();
     let (mut sid_bytes, mut domain_chars, mut use_type) = (0u32, 0u32, 0 as SID_NAME_USE);
     let first = unsafe {
         LookupAccountNameW(
@@ -862,5 +865,356 @@ mod tests {
     #[test]
     fn invalid_kernel_token_handle_never_produces_a_snapshot() {
         assert!(query(ptr::null_mut(), TokenType).is_err());
+    }
+}
+
+// Kernel-observed token stamp, never a caller-supplied identity claim.
+#[derive(Clone, PartialEq, Eq)]
+struct InteractiveTokenStamp {
+    user: Vec<u8>,
+    authentication: (u32, i32),
+    session: u32,
+}
+
+fn require_interaction_launcher_identity() -> Result<(), TokenUnverifiable> {
+    use windows_sys::Win32::Security::TokenSessionId;
+    let token = open_current_process_token()?;
+    let info = query(token.0, TokenUser)?;
+    let user: TOKEN_USER = info.fixed()?;
+    info.sid(user.User.Sid)?;
+    let session: u32 = query(token.0, TokenSessionId)?.fixed()?;
+    let kind: TOKEN_TYPE = query(token.0, TokenType)?.fixed()?;
+    if session != 0
+        || kind != TokenPrimary
+        || unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) } == 0
+    {
+        return Err(TokenUnverifiable);
+    }
+    // LocalSystem alone is not the configured launcher identity. SCM
+    // must enable this fixed service SID in its own process token.
+    let service = lookup_account_sid(r"NT SERVICE\RDesktopCommanderInteractionLauncher")?;
+    let expected = service.sid(service.words.as_ptr().cast_mut().cast())?;
+    let groups = query(token.0, TokenGroups)?;
+    let mut matches = 0;
+    for group in groups.sid_groups()? {
+        let checked = groups.copied_sid_group(group)?;
+        if checked.sid == expected && checked.attributes & 4 != 0 {
+            matches += 1;
+        }
+    }
+    if matches != 1 {
+        return Err(TokenUnverifiable);
+    }
+    Ok(())
+}
+
+// TokenElevation and TokenUIAccess are documented DWORD outputs.
+// Read exact fixed-size fields without relying on the variable-length
+// sizing probe used for SID/group/privilege allocations.
+fn query_worker_flag(token: HANDLE, kind: i32) -> Result<u32, TokenUnverifiable> {
+    use windows_sys::Win32::Security::{TokenElevation, TokenUIAccess};
+    if kind != TokenElevation && kind != TokenUIAccess {
+        return Err(TokenUnverifiable);
+    }
+    let mut value = 0u32;
+    let mut used = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            token,
+            kind,
+            (&mut value as *mut u32).cast(),
+            mem::size_of::<u32>() as u32,
+            &mut used,
+        )
+    } == 0
+        || used != mem::size_of::<u32>() as u32
+    {
+        return Err(TokenUnverifiable);
+    }
+    Ok(value)
+}
+
+fn observe_interactive_worker_token(
+    token: HANDLE,
+    session: u32,
+) -> Result<InteractiveTokenStamp, TokenUnverifiable> {
+    use windows_sys::Win32::{
+        Foundation::LUID,
+        Security::{
+            LookupPrivilegeValueW, TokenElevation, TokenOwner, TokenSessionId, TokenStatistics,
+            TokenUIAccess, WinLocalServiceSid, WinNetworkServiceSid, TOKEN_OWNER, TOKEN_STATISTICS,
+        },
+    };
+    if session == 0 || session == u32::MAX {
+        return Err(TokenUnverifiable);
+    }
+    let kind: TOKEN_TYPE = query(token, TokenType)?.fixed()?;
+    let observed_session: u32 = query(token, TokenSessionId)?.fixed()?;
+    let elevation = query_worker_flag(token, TokenElevation)?;
+    let ui_access = query_worker_flag(token, TokenUIAccess)?;
+    let integrity = integrity_rid(&query(token, TokenIntegrityLevel)?)?;
+    if kind != TokenPrimary
+        || observed_session != session
+        || elevation != 0
+        || ui_access != 0
+        || !(0x2000..0x3000).contains(&integrity)
+    {
+        return Err(TokenUnverifiable);
+    }
+    let info = query(token, TokenUser)?;
+    let user: TOKEN_USER = info.fixed()?;
+    let sid = info.sid(user.User.Sid)?;
+    if [
+        WinLocalSystemSid,
+        WinLocalServiceSid,
+        WinNetworkServiceSid,
+        WinBuiltinAdministratorsSid,
+    ]
+    .iter()
+    .any(|&kind| unsafe { IsWellKnownSid(user.User.Sid, kind) } != 0)
+    {
+        return Err(TokenUnverifiable);
+    }
+    let owner_info = query(token, TokenOwner)?;
+    let owner: TOKEN_OWNER = owner_info.fixed()?;
+    if owner_info.sid(owner.Owner)? != sid {
+        return Err(TokenUnverifiable);
+    }
+    let groups = query(token, TokenGroups)?;
+    for group in groups.sid_groups()? {
+        let checked = groups.copied_sid_group(group)?;
+        if checked.attributes & 4 != 0
+            && unsafe {
+                IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(group.Sid, WinLocalSystemSid) != 0
+            }
+        {
+            return Err(TokenUnverifiable);
+        }
+    }
+    // A worker never needs powerful privileges, even disabled. No changes
+    // to the user's token, privilege assignments or desktop ACLs are made.
+    let (_, records) = native_privilege_records(&query(token, TokenPrivileges)?)?;
+    for name in [
+        "SeAssignPrimaryTokenPrivilege",
+        "SeIncreaseQuotaPrivilege",
+        "SeDebugPrivilege",
+        "SeTcbPrivilege",
+        "SeCreateTokenPrivilege",
+        "SeImpersonatePrivilege",
+        "SeLoadDriverPrivilege",
+        "SeBackupPrivilege",
+        "SeRestorePrivilege",
+        "SeTakeOwnershipPrivilege",
+        "SeSecurityPrivilege",
+        "SeManageVolumePrivilege",
+    ] {
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let mut luid = LUID::default();
+        if unsafe { LookupPrivilegeValueW(ptr::null(), name.as_ptr(), &mut luid) } == 0
+            || records
+                .iter()
+                .any(|r| r.luid_low == luid.LowPart && r.luid_high == luid.HighPart)
+        {
+            return Err(TokenUnverifiable);
+        }
+    }
+    let stats: TOKEN_STATISTICS = query(token, TokenStatistics)?.fixed()?;
+    let authentication = (
+        stats.AuthenticationId.LowPart,
+        stats.AuthenticationId.HighPart,
+    );
+    if authentication == (0, 0) {
+        return Err(TokenUnverifiable);
+    }
+    Ok(InteractiveTokenStamp {
+        user: sid.to_vec(),
+        authentication,
+        session,
+    })
+}
+
+/// Private token custody for the dedicated cross-session launcher. No token
+/// export, account/password selection, privilege enabling or automatic
+/// authorization. The issuer must separately hold an approved session grant.
+pub struct InteractiveWorkerToken {
+    token: Handle,
+    stamp: InteractiveTokenStamp,
+}
+impl InteractiveWorkerToken {
+    pub fn acquire(
+        lease: &crate::windows_interaction_session::SessionLease,
+    ) -> Result<Self, TokenUnverifiable> {
+        use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+        require_interaction_launcher_identity()?;
+        lease.check().map_err(|_| TokenUnverifiable)?;
+        let mut raw = ptr::null_mut();
+        if unsafe { WTSQueryUserToken(lease.session_id(), &mut raw) } == 0 || raw.is_null() {
+            return Err(TokenUnverifiable);
+        }
+        let token = Handle(raw);
+        let stamp = observe_interactive_worker_token(token.0, lease.session_id())?;
+        lease.check().map_err(|_| TokenUnverifiable)?;
+        Ok(Self { token, stamp })
+    }
+
+    pub(crate) fn borrow_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        // SAFETY: this view is tied to the owning token allocation.
+        unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.token.0) }
+    }
+
+    pub(crate) fn user_sid(&self) -> &[u8] {
+        &self.stamp.user
+    }
+
+    /// Observe the launched process through the retained creation handle,
+    /// including its actual logon LUID, not merely the same account SID.
+    pub fn verify_worker(
+        &self,
+        process: std::os::windows::io::BorrowedHandle<'_>,
+        lease: &crate::windows_interaction_session::SessionLease,
+    ) -> Result<(), TokenUnverifiable> {
+        use std::os::windows::io::AsRawHandle;
+        lease.check_worker(process).map_err(|_| TokenUnverifiable)?;
+        let token = open_process_token(process.as_raw_handle())?;
+        if observe_interactive_worker_token(self.token.0, lease.session_id())? != self.stamp
+            || observe_interactive_worker_token(token.0, lease.session_id())? != self.stamp
+        {
+            return Err(TokenUnverifiable);
+        }
+        lease.check_worker(process).map_err(|_| TokenUnverifiable)
+    }
+}
+
+#[cfg(test)]
+mod interactive_worker_token_tests {
+    use super::*;
+    use std::time::Duration;
+    use windows_sys::Win32::System::{
+        RemoteDesktop::ProcessIdToSessionId, Threading::GetCurrentProcessId,
+    };
+
+    #[test]
+    fn interactive_worker_launch_rejects_unapproved_image_before_token_acquisition() {
+        use crate::windows_issued_client::CrossSessionInteractionWorker;
+        let path = std::env::current_exe().unwrap();
+        assert!(CrossSessionInteractionWorker::validate_image_path(&path).is_err());
+        assert!(
+            CrossSessionInteractionWorker::validate_image_path(std::path::Path::new(
+                "DesktopCommander.UiBridge.exe"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_image_acl_requires_only_admin_system_and_bound_worker_read_execute() {
+        use crate::windows_issued_client::CrossSessionInteractionWorker;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        };
+        let system = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let admins = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        let worker = [1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0];
+        let ace = |sid: &[u8], rights: u32, flags: u8| {
+            let mut bytes = vec![0, flags];
+            bytes.extend_from_slice(&((8 + sid.len()) as u16).to_le_bytes());
+            bytes.extend_from_slice(&rights.to_le_bytes());
+            bytes.extend_from_slice(sid);
+            bytes
+        };
+        let mut aces = vec![
+            ace(&system, FILE_ALL_ACCESS, 0),
+            ace(&admins, FILE_ALL_ACCESS, 0),
+            ace(&worker, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, 0),
+        ];
+        assert!(CrossSessionInteractionWorker::exact_image_acl(
+            &aces, &worker
+        ));
+        aces[2] = ace(&worker, FILE_ALL_ACCESS, 0);
+        assert!(!CrossSessionInteractionWorker::exact_image_acl(
+            &aces, &worker
+        ));
+    }
+
+    #[test]
+    fn invalid_token_and_wrong_session_never_admit_worker() {
+        assert!(observe_interactive_worker_token(ptr::null_mut(), 1).is_err());
+        let token = open_current_process_token().unwrap();
+        assert!(observe_interactive_worker_token(token.0, 0).is_err());
+        assert!(observe_interactive_worker_token(token.0, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn ordinary_process_cannot_acquire_wts_worker_token() {
+        // A non-System caller must fail even before attempting to select a
+        // user token. No privilege is enabled or assigned by this test.
+        assert!(require_interaction_launcher_identity().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires non-elevated unlocked interactive Windows session"]
+    fn actual_worker_token_is_bound_to_session_and_logon() {
+        let mut session = 0;
+        assert_ne!(
+            unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) },
+            0
+        );
+        let token = open_current_process_token().unwrap();
+        use windows_sys::Win32::Security::{
+            TokenElevation, TokenOwner, TokenSessionId, TokenUIAccess, TOKEN_OWNER,
+        };
+        let token_session: u32 = query(token.0, TokenSessionId).unwrap().fixed().unwrap();
+        let elevation = query_worker_flag(token.0, TokenElevation).expect("fixed elevation query");
+        let ui_access = query_worker_flag(token.0, TokenUIAccess).expect("fixed UIAccess query");
+        let user_info = query(token.0, TokenUser).unwrap();
+        let user: TOKEN_USER = user_info.fixed().unwrap();
+        let owner_info = query(token.0, TokenOwner).unwrap();
+        let owner: TOKEN_OWNER = owner_info.fixed().unwrap();
+        eprintln!("WORKER_TOKEN_OBSERVATION session_match={} elevated={} ui_access={} medium_integrity={} owner_matches_user={}",
+            token_session == session, elevation != 0, ui_access != 0,
+            (0x2000..0x3000).contains(&integrity_rid(&query(token.0, TokenIntegrityLevel).unwrap()).unwrap()),
+            user_info.sid(user.User.Sid).unwrap() == owner_info.sid(owner.Owner).unwrap());
+        let groups = query(token.0, TokenGroups).unwrap();
+        for group in groups.sid_groups().unwrap() {
+            let checked = groups.copied_sid_group(group).unwrap();
+            if unsafe {
+                IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(group.Sid, WinLocalSystemSid) != 0
+            } {
+                eprintln!(
+                    "WORKER_ELEVATED_GROUP enabled={}",
+                    checked.attributes & 4 != 0
+                );
+            }
+        }
+        let (slots, _) =
+            native_privilege_records(&query(token.0, TokenPrivileges).unwrap()).unwrap();
+        for slot in slots {
+            let mut buf = [0u16; 256];
+            let mut chars = buf.len() as u32;
+            if unsafe {
+                LookupPrivilegeNameW(ptr::null(), &slot.Luid, buf.as_mut_ptr(), &mut chars)
+            } != 0
+            {
+                eprintln!(
+                    "WORKER_PRIVILEGE {} enabled={}",
+                    String::from_utf16_lossy(&buf[..chars as usize]),
+                    slot.Attributes & 2 != 0
+                );
+            }
+        }
+        let expected = observe_interactive_worker_token(token.0, session).unwrap();
+        assert!(observe_interactive_worker_token(token.0, session).unwrap() == expected);
+        assert!(observe_interactive_worker_token(token.0, session.saturating_add(1)).is_err());
+        let lease = crate::windows_interaction_session::SessionLease::admit(
+            session,
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        assert!(
+            InteractiveWorkerToken::acquire(&lease).is_err(),
+            "ordinary user cannot mint an issued WTS token"
+        );
     }
 }

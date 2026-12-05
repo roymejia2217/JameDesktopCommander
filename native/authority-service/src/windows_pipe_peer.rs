@@ -167,8 +167,7 @@ pub fn verify_live_issued_peer_after_read(
 }
 
 /// Observe the actual primary-token SID of a retained process handle.
-/// Nonshipping test fixture only; a matching SID does not grant authority.
-#[cfg(test)]
+/// A matching SID alone does not grant authority.
 pub(crate) fn observe_process_handle_sid(
     process: BorrowedHandle<'_>,
 ) -> Result<Vec<u8>, IdentityDenied> {

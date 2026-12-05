@@ -806,3 +806,189 @@ fn protected_issued_sdk_read_preserves_exact_bytes_and_rejects_same_sid() {
         "test-owned native sentinel bytes must remain unchanged"
     );
 }
+
+// Actual interactive WTS lease plus creation-time protected issued process.
+// The same-SID negative fixture connects to its own real request channel;
+// an unrelated process cannot consume the issued worker's authority.
+#[test]
+#[ignore = "requires an unlocked interactive Windows session"]
+fn issued_interaction_peer_binds_session_and_retires_on_foreign_connector() {
+    use jdc_authority_service::{
+        windows_interaction_session::SessionLease,
+        windows_issued_client::{IssuedClient, IssuedInteractionPeer},
+    };
+    use std::time::Duration;
+    use windows_sys::Win32::System::{
+        RemoteDesktop::ProcessIdToSessionId, Threading::GetCurrentProcessId,
+    };
+    fn channel(label: &str) -> (String, Handle) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(
+            r"\\.\pipe\JDC-T011-GUARDED-{}-{label}-{unique}",
+            std::process::id()
+        );
+        let server = Handle(unsafe {
+            CreateNamedPipeW(
+                wide(OsStr::new(&name)).as_ptr(),
+                0x0003 | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                128,
+                128,
+                0,
+                ptr::null(),
+            )
+        });
+        assert!(!server.0.is_null() && server.0 != INVALID_HANDLE_VALUE);
+        (name, server)
+    }
+    fn receive(server: &Handle) {
+        let event = Handle(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) });
+        assert!(!event.0.is_null());
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.0;
+        if unsafe { ConnectNamedPipe(server.0, &mut ov) } == 0 {
+            let error = unsafe { GetLastError() };
+            assert!(error == ERROR_IO_PENDING || error == ERROR_PIPE_CONNECTED);
+            if error == ERROR_IO_PENDING {
+                if unsafe { WaitForSingleObject(event.0, 7_000) } != WAIT_OBJECT_0 {
+                    unsafe { CancelIoEx(server.0, &ov) };
+                    let mut drained = 0;
+                    unsafe { GetOverlappedResult(server.0, &ov, &mut drained, 1) };
+                    panic!("issued interaction pipe did not connect");
+                }
+                let mut count = 0;
+                assert_ne!(
+                    unsafe { GetOverlappedResult(server.0, &ov, &mut count, 0) },
+                    0
+                );
+            }
+        }
+        let mut request = 0;
+        overlapped_byte(server.0, &mut request, true);
+        assert_eq!(request, b'R');
+    }
+    let mut session = 0;
+    assert_ne!(
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) },
+        0
+    );
+    let image = std::env::current_exe().unwrap();
+    let command = format!(
+        "\"{}\" --exact fixture_interaction_peer --nocapture",
+        image.display()
+    );
+    let system = std::env::var("SystemRoot").unwrap();
+
+    for reject_foreign in [false, true] {
+        let (name, server) = channel("issued");
+        let expected = if reject_foreign { "D" } else { "A" };
+        let child = IssuedClient::launch_suspended(
+            &image,
+            OsStr::new(&command),
+            &[
+                ("SystemRoot", &system),
+                ("JDC_T011_INTERACTION_PIPE", &name),
+                ("JDC_T011_INTERACTION_EXPECT", expected),
+            ],
+        )
+        .unwrap();
+        let pid = child.pid();
+        let tid = child.tid();
+        let lease = SessionLease::admit(session, Duration::from_secs(30)).unwrap();
+        let mut owner = IssuedInteractionPeer::bind(lease, child).unwrap();
+        owner.resume().unwrap();
+        receive(&server);
+        let pipe = unsafe { BorrowedHandle::borrow_raw(server.0) };
+        assert!(owner.verify_after_read(pipe).is_ok());
+        if reject_foreign {
+            let (other_name, other) = channel("foreign");
+            let intruder = Command::new(&image)
+                .args([
+                    "--exact",
+                    "fixture_guarded_same_sid_intruder",
+                    "--nocapture",
+                ])
+                .env("JDC_T011_GUARDED_PID", pid.to_string())
+                .env("JDC_T011_GUARDED_TID", tid.to_string())
+                .env("JDC_T011_EXPECTED_SID", sid_hex())
+                .env("JDC_T011_ATTACKER_PIPE", &other_name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut cleanup = PeerCleanup(intruder);
+            receive(&other);
+            let foreign = unsafe { BorrowedHandle::borrow_raw(other.0) };
+            assert_eq!(
+                observe_client_sid_after_read(foreign),
+                Ok(observe_process_sid().unwrap())
+            );
+            assert!(owner.verify_after_read(foreign).is_err());
+            assert!(
+                owner.verify_after_read(pipe).is_err(),
+                "retired owner cannot resume authority"
+            );
+            let mut denied = b'D';
+            overlapped_byte(other.0, &mut denied, false);
+            drop(other);
+            assert!(
+                cleanup.0.wait().unwrap().success(),
+                "same-SID fixture must reach the real channel and fail all forbidden handle opens"
+            );
+        }
+        let mut verdict = if reject_foreign { b'D' } else { b'A' };
+        overlapped_byte(server.0, &mut verdict, false);
+        owner.wait_for_exit(Duration::from_secs(7)).unwrap();
+        assert_eq!(owner.exit_code().unwrap(), 0);
+        assert!(
+            owner.verify_after_read(pipe).is_err(),
+            "dead issued worker cannot be reused"
+        );
+    }
+}
+
+#[test]
+fn fixture_interaction_peer() {
+    let Ok(name) = std::env::var("JDC_T011_INTERACTION_PIPE") else {
+        return;
+    };
+    let expected = std::env::var("JDC_T011_INTERACTION_EXPECT").unwrap();
+    let pipe = Handle(unsafe {
+        CreateFileW(
+            wide(OsStr::new(&name)).as_ptr(),
+            0x0003,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            ptr::null_mut(),
+        )
+    });
+    assert!(!pipe.0.is_null() && pipe.0 != INVALID_HANDLE_VALUE);
+    let mut count = 0;
+    assert_ne!(
+        unsafe { WriteFile(pipe.0, b"R".as_ptr().cast(), 1, &mut count, ptr::null_mut()) },
+        0
+    );
+    assert_eq!(count, 1);
+    let mut verdict = 0u8;
+    assert_ne!(
+        unsafe {
+            ReadFile(
+                pipe.0,
+                (&mut verdict as *mut u8).cast(),
+                1,
+                &mut count,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_eq!(count, 1);
+    assert_eq!(expected.as_bytes(), &[verdict]);
+}

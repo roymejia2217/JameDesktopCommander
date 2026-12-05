@@ -150,6 +150,115 @@ pub struct IssuedClient {
     terminate_on_drop: bool,
 }
 
+/// Composes a real creation-time issued worker with its WTS session lease.
+/// This is not a public launch API or an authority acquisition mechanism.
+/// The trusted issuer must establish protected image/launcher custody and
+/// independent policy consent before binding. It must close the channel and
+/// drop this owner on retirement. A connector PID and token alone cannot
+/// attest a writer of a delegated handle.
+pub struct IssuedInteractionPeer {
+    lease: crate::windows_interaction_session::SessionLease,
+    child: IssuedClient,
+    primary_sid: Vec<u8>,
+    initial_thread: ThreadIdentity,
+}
+
+impl IssuedInteractionPeer {
+    /// Takes ownership of the suspended child; no PID or arbitrary raw
+    /// process handle can construct this object.
+    pub fn bind(
+        lease: crate::windows_interaction_session::SessionLease,
+        child: IssuedClient,
+    ) -> Result<Self, IdentityDenied> {
+        if child.resumed {
+            return Err(IdentityDenied);
+        }
+        lease.check_worker(child.process_handle())?;
+        let initial_thread = child.primary_thread_identity()?;
+        let primary_sid =
+            crate::windows_pipe_peer::observe_process_handle_sid(child.process_handle())?;
+        lease.check_worker(child.process_handle())?;
+        Ok(Self {
+            lease,
+            child,
+            primary_sid,
+            initial_thread,
+        })
+    }
+
+    pub fn resume(&mut self) -> Result<(), IdentityDenied> {
+        let result = (|| {
+            self.lease.check_worker(self.child.process_handle())?;
+            if self.child.primary_thread_identity()? != self.initial_thread {
+                return Err(IdentityDenied);
+            }
+            self.child.resume()?;
+            self.check_live()
+        })();
+        if result.is_err() {
+            self.revoke();
+        }
+        result
+    }
+
+    /// Check immediately before entering the provider and before disclosing
+    /// the response. A failed check after provider entry is not a proof of
+    /// no effect; the session must retire, without retrying.
+    pub fn check_live(&self) -> Result<(), IdentityDenied> {
+        let result = (|| {
+            if !self.child.resumed {
+                return Err(IdentityDenied);
+            }
+            self.lease.check_worker(self.child.process_handle())?;
+            if crate::windows_pipe_peer::observe_process_handle_sid(self.child.process_handle())?
+                != self.primary_sid
+            {
+                return Err(IdentityDenied);
+            }
+            self.lease.check_worker(self.child.process_handle())
+        })();
+        if result.is_err() {
+            self.revoke();
+        }
+        result
+    }
+
+    /// Only after a complete bounded request was read on this thread.
+    /// The protected launcher must independently prevent delegation.
+    /// No caller-supplied PID, token, SID, or session stamp is trusted.
+    pub fn verify_after_read(&self, pipe: BorrowedHandle<'_>) -> Result<(), IdentityDenied> {
+        let result = (|| {
+            self.check_live()?;
+            verify_live_issued_peer_after_read(pipe, self.child.process_handle())?;
+            if observe_client_sid_after_read(pipe)? != self.primary_sid {
+                return Err(IdentityDenied);
+            }
+            verify_live_issued_peer_after_read(pipe, self.child.process_handle())?;
+            self.check_live()
+        })();
+        if result.is_err() {
+            self.revoke();
+        }
+        result
+    }
+
+    pub fn session_changed(&self, id: u32) {
+        self.lease.session_changed(id);
+    }
+
+    pub fn revoke(&self) {
+        self.lease.revoke();
+    }
+
+    pub fn wait_for_exit(&self, duration: Duration) -> Result<(), IdentityDenied> {
+        self.child.wait_for_exit(duration)
+    }
+
+    pub fn exit_code(&self) -> Result<u32, IdentityDenied> {
+        self.child.exit_code()
+    }
+}
+
 /// The fixed, suspended SCM fixture child holds only its own creation
 /// handles and the issuer's temporary assignment handle. Ordinary process
 /// launchers cannot construct this type or relinquish their cleanup duty.

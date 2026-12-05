@@ -18,6 +18,12 @@
 #if OperatorUiDir == ""
   #error JDC_OPERATOR_UI_SOURCE requires a validated native UI overlay
 #endif
+#ifdef JDC_PROTECTED_INSTALL
+#define InteractionWorkerDir GetEnv("JDC_INTERACTION_WORKER_SOURCE")
+#if InteractionWorkerDir == ""
+  #error JDC_INTERACTION_WORKER_SOURCE requires the locked published worker
+#endif
+#endif
 [Setup]
 #ifdef JDC_PROTECTED_INSTALL
 AppId={{B3A49286-DB7B-4BD1-B84D-9DC922260810}
@@ -67,6 +73,10 @@ Source: "{#TunnelClientSource}\*"; DestDir: "{app}\tools\tunnel-client"; Flags: 
 Source: "{#OperatorUiDir}\jdc-tunnel-operator-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#OperatorUiDir}\operator-ui-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#OperatorUiDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+#ifdef JDC_PROTECTED_INSTALL
+Source: "{#InteractionWorkerDir}\RDesktopCommander.InteractionWorker.exe"; DestDir: "{app}\interaction-worker"; Flags: ignoreversion
+#endif
 
 [Icons]
 #ifdef JDC_PROTECTED_INSTALL

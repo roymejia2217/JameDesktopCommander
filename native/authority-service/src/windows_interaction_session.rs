@@ -5,9 +5,12 @@
 use crate::IdentityDenied;
 use std::{
     mem::size_of,
-    os::windows::io::{AsRawHandle, BorrowedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
@@ -15,7 +18,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx,
     WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_UNLOCK,
 };
-use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{GetProcessId, SetEvent, WaitForSingleObject};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SessionObservation {
@@ -99,6 +102,68 @@ fn observe(id: u32) -> Result<SessionObservation, IdentityDenied> {
     unsafe { decode_observation(buffer.0.cast(), bytes as usize, id) }
 }
 
+/// Cloneable one-way revocation capability, not an admission capability.
+/// A trusted service control callback can signal it without borrowing or
+/// locking the worker, even during a pending native I/O operation.
+#[derive(Clone)]
+pub struct SessionRevocation {
+    session: u32,
+    state: Arc<RevocationState>,
+}
+struct RevocationState {
+    reason: AtomicU8,
+    event: OwnedHandle,
+}
+impl SessionRevocation {
+    pub(super) fn new(session: u32) -> Result<Self, IdentityDenied> {
+        Ok(Self {
+            session,
+            state: Arc::new(RevocationState {
+                reason: AtomicU8::new(0),
+                event: crate::windows_bounded_pipe_io::event()?,
+            }),
+        })
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.state.reason.load(Ordering::Acquire) != 0
+    }
+
+    pub fn revoke(&self) {
+        self.revoke_once(1);
+    }
+
+    pub(super) fn revoke_by_control(&self) {
+        self.revoke_once(2);
+    }
+
+    pub(super) fn stopped_by_control(&self) -> bool {
+        self.state.reason.load(Ordering::Acquire) == 2
+    }
+
+    fn revoke_once(&self, reason: u8) {
+        // Keep the first terminal cause. Later SCM stop cannot turn an
+        // uncertain exchange or failed liveness observation into success.
+        let _ = self
+            .state
+            .reason
+            .compare_exchange(0, reason, Ordering::AcqRel, Ordering::Acquire);
+        // The event is retained for every outstanding wait. If the OS
+        // refuses the signal, the atomic fence still denies later entry.
+        unsafe { SetEvent(self.state.event.as_raw_handle()) };
+    }
+
+    pub fn session_changed(&self, id: u32) {
+        if id == self.session {
+            self.revoke();
+        }
+    }
+
+    pub(super) fn event(&self) -> BorrowedHandle<'_> {
+        self.state.event.as_handle()
+    }
+}
+
 /// Terminal eligibility fence for one logon/connection incarnation.
 /// The caller is responsible for independent authorization and process custody.
 /// A successful check never authenticates a peer, and is not transferable.
@@ -107,7 +172,7 @@ fn observe(id: u32) -> Result<SessionObservation, IdentityDenied> {
 pub struct SessionLease {
     original: SessionObservation,
     expires: Instant,
-    revoked: AtomicBool,
+    revocation: SessionRevocation,
 }
 
 impl SessionLease {
@@ -126,12 +191,29 @@ impl SessionLease {
         Ok(Self {
             original,
             expires: now.checked_add(duration).ok_or(IdentityDenied)?,
-            revoked: AtomicBool::new(false),
+            revocation: SessionRevocation::new(original.id)?,
         })
     }
 
+    pub fn revocation(&self) -> SessionRevocation {
+        self.revocation.clone()
+    }
+
+    pub(crate) fn session_id(&self) -> u32 {
+        self.original.id
+    }
+
+    pub(crate) fn remaining_seconds(&self) -> Result<u32, IdentityDenied> {
+        self.check()?;
+        let remaining = self
+            .expires
+            .checked_duration_since(Instant::now())
+            .ok_or(IdentityDenied)?;
+        u32::try_from(remaining.as_secs()).map_err(|_| IdentityDenied)
+    }
+
     pub fn check(&self) -> Result<(), IdentityDenied> {
-        if self.revoked.load(Ordering::Acquire) {
+        if self.revocation.is_revoked() {
             return Err(IdentityDenied);
         }
         self.check_observation(observe(self.original.id), Instant::now())
@@ -156,8 +238,7 @@ impl SessionLease {
                 && session == self.original.id
                 && unsafe { WaitForSingleObject(raw, 0) } == WAIT_TIMEOUT
         };
-        if !matches() || self.check().is_err() || !matches() || self.revoked.load(Ordering::Acquire)
-        {
+        if !matches() || self.check().is_err() || !matches() || self.revocation.is_revoked() {
             self.revoke();
             return Err(IdentityDenied);
         }
@@ -173,7 +254,7 @@ impl SessionLease {
             self.revoke();
             return Err(IdentityDenied);
         }
-        if self.revoked.load(Ordering::Acquire) {
+        if self.revocation.is_revoked() {
             return Err(IdentityDenied);
         }
         Ok(())
@@ -183,17 +264,30 @@ impl SessionLease {
     /// Conservative: every change to the admitted session retires the grant.
     /// No reconnect/unlock event can restore it. Other sessions are irrelevant.
     pub fn session_changed(&self, id: u32) {
-        if id == self.original.id {
-            self.revoke();
-        }
+        self.revocation.session_changed(id);
     }
 
     /// Nonblocking so that the SCM handler never waits on a UIA provider.
     pub fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
+        self.revocation.revoke();
     }
 }
 
 #[cfg(test)]
 #[path = "windows_interaction_session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn explicit_control_stop_does_not_overwrite_an_existing_failure() {
+    let stopped = SessionRevocation::new(1).unwrap();
+    stopped.revoke_by_control();
+    stopped.revoke();
+    assert!(stopped.is_revoked());
+    assert!(stopped.stopped_by_control());
+    let failed = SessionRevocation::new(1).unwrap();
+    failed.revoke();
+    failed.revoke_by_control();
+    assert!(failed.is_revoked());
+    assert!(!failed.stopped_by_control());
+}

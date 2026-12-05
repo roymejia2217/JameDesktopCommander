@@ -3,17 +3,17 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { connect } from 'node:net';
-import { createIssuedScopedComputerOperation } from '../../dist/handlers/scoped-computer.js';
+import { createIssuedScopedComputerSession } from '../../dist/handlers/scoped-computer.js';
 import { startScopedInteractionMcpHttpsEndpoint } from '../../dist/server.js';
 import { withOfficialTunnelSdk } from '../security/support/t011-official-tunnel-read.mjs';
 
 const grant = new AbortController();
-const operation = createIssuedScopedComputerOperation(process.stdin, process.stdout, () => {});
+const computer = createIssuedScopedComputerSession(process.stdin, process.stdout, () => {});
 let endpoint;
 try {
   await withOfficialTunnelSdk(process.env.JDC_T011_OFFICIAL_TUNNEL_BIN, async pki => {
     endpoint = await startScopedInteractionMcpHttpsEndpoint(pki, {
-      computer: { execute: operation, close: () => { process.stdin.destroy(); process.stdout.end(); } },
+      computer,
     }, 0, grant.signal);
     return endpoint;
   }, () => {}, async sdk => {

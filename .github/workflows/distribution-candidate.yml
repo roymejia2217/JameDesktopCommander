@@ -320,6 +320,29 @@ jobs:
           name: UNPUBLISHED-jdc-operator-ui-linux-x64
           path: ${{ runner.temp }}/jdc-operator-ui-linux
 
+      - name: Set up pinned .NET SDK for protected worker
+        if: matrix.target == 'win32-x64'
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: companion/windows-ui/global.json
+
+      - name: Publish protected interaction worker
+        if: matrix.target == 'win32-x64'
+        shell: pwsh
+        working-directory: companion/windows-ui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $project = '.\RDesktopCommander.InteractionWorker\RDesktopCommander.InteractionWorker.csproj'
+          $output = Join-Path $env:RUNNER_TEMP 'rdc-protected-worker'
+          dotnet restore $project --locked-mode
+          if ($LASTEXITCODE -ne 0) { throw 'Worker restore failed' }
+          dotnet publish $project -c Release --no-restore -o $output
+          if ($LASTEXITCODE -ne 0) { throw 'Worker publish failed' }
+          $exe = Join-Path $output 'RDesktopCommander.InteractionWorker.exe'
+          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          "JDC_INTERACTION_WORKER_SOURCE=$output" >> $env:GITHUB_ENV
+          "JDC_INTERACTION_WORKER_SHA256=$digest" >> $env:GITHUB_ENV
+
       - name: Compile Inno Setup installer candidate
         if: matrix.target == 'win32-x64'
         shell: pwsh
@@ -363,7 +386,7 @@ jobs:
           $version = (node -p "require('./package.json').version").Trim()
           pwsh -NoProfile -NonInteractive -File test/security/windows-installer-acceptance-runner.ps1 `
             -InstallerPath $setup -SourceCommit $env:JDC_CANDIDATE_SOURCE_SHA -Version $version `
-            -ProtectedInstallerPath $protectedSetup
+            -ProtectedInstallerPath $protectedSetup -InteractionWorkerSha256 $env:JDC_INTERACTION_WORKER_SHA256
           if ($LASTEXITCODE -ne 0) { throw 'E_INSTALLER_ISOLATED_ACCEPTANCE_FAILED' }
 
       - name: Build nFPM Debian installer candidate

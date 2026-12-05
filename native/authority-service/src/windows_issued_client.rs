@@ -259,6 +259,475 @@ impl IssuedInteractionPeer {
     }
 }
 
+/// A fixed interactive worker launch is separate from the storage authority.
+/// The caller MUST be the independently authenticated protected launcher,
+/// with an installed admin-owned payload and a precreated, protected IPC
+/// endpoint. This type never accepts a command, executable, account, token
+/// or desktop name from an MCP request. There is no CLI activation path.
+pub struct CrossSessionInteractionWorker {
+    // Job closes first on Drop, before the process and image leases.
+    job: crate::windows_sdk_job::SdkJob,
+    peer: IssuedInteractionPeer,
+    token: crate::windows_token::InteractiveWorkerToken,
+    pipe: crate::windows_interaction_pipe::InteractionPipe,
+    _directory: File,
+    _image: File,
+}
+
+// Fixed local SCM diagnostics. No identity, paths, request data or Win32
+// error strings are disclosed. Each failure still retires the owned worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum WorkerStartupFailure {
+    Selection = 140,
+    Token = 141,
+    Payload = 142,
+    Pipe = 143,
+    Job = 144,
+    Creation = 145,
+    Verification = 146,
+    Resume = 147,
+    Handshake = 148,
+}
+
+impl CrossSessionInteractionWorker {
+    const IMAGE: &'static str = "RDesktopCommander.InteractionWorker.exe";
+
+    pub(crate) fn validate_image_path(path: &Path) -> Result<(), IdentityDenied> {
+        if !path.is_absolute()
+            || path.file_name() != Some(OsStr::new(Self::IMAGE))
+            || path.parent().and_then(Path::file_name) != Some(OsStr::new("interaction-worker"))
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(IdentityDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exact_image_acl(aces: &[Vec<u8>], worker: &[u8]) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        };
+        const SYSTEM: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        const ADMINS: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        if crate::token_policy::bounded_sid_bytes(worker) != Some(worker.len())
+            || worker == SYSTEM
+            || worker == ADMINS
+            || aces.len() != 3
+        {
+            return false;
+        }
+        let mut expected = vec![
+            (SYSTEM, FILE_ALL_ACCESS),
+            (ADMINS, FILE_ALL_ACCESS),
+            (worker, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE),
+        ];
+        for ace in aces {
+            if ace.len() < 16
+                || ace[0] != 0
+                || ace[1] != 0
+                || usize::from(u16::from_le_bytes([ace[2], ace[3]])) != ace.len()
+            {
+                return false;
+            }
+            let rights = u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]);
+            let Some(index) = expected
+                .iter()
+                .position(|(sid, mask)| *sid == &ace[8..] && *mask == rights)
+            else {
+                return false;
+            };
+            expected.swap_remove(index);
+        }
+        expected.is_empty()
+    }
+
+    pub(super) fn open_payload(
+        path: &Path,
+        directory: bool,
+        worker: &[u8],
+    ) -> Result<File, IdentityDenied> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(
+                FILE_FLAG_OPEN_REPARSE_POINT
+                    | if directory {
+                        FILE_FLAG_BACKUP_SEMANTICS
+                    } else {
+                        0
+                    },
+            )
+            .open(path)
+            .map_err(|_| IdentityDenied)?;
+        let metadata = file.metadata().map_err(|_| IdentityDenied)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || if directory {
+                !metadata.is_dir()
+            } else {
+                !metadata.is_file()
+            }
+        {
+            return Err(IdentityDenied);
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || (!directory && info.nNumberOfLinks != 1)
+        {
+            return Err(IdentityDenied);
+        }
+        let aces = crate::windows_acl_snapshot::trusted_file_aces(&file)?;
+        // The installer must explicitly provision noninherited exact ACLs
+        // on the directory and each worker file. No permissive inherited ACL.
+        if !Self::exact_image_acl(&aces, worker) {
+            return Err(IdentityDenied);
+        }
+        Ok(file)
+    }
+
+    /// Start only after independently authenticated selection and consent.
+    /// The retained target handle is supplied by that trusted control plane.
+    /// Never construct it from an MCP argument or ambient foreground window.
+    pub(crate) fn start(
+        lease: crate::windows_interaction_session::SessionLease,
+        channel_id: &str,
+        selected: OwnedHandle,
+        window: u64,
+    ) -> Result<AdmittedInteractionWorker, WorkerStartupFailure> {
+        use crate::windows_interaction_pipe::grant_bytes;
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetProcessId, GetProcessTimes},
+        };
+        use WorkerStartupFailure as F;
+        lease
+            .check_worker(selected.as_handle())
+            .map_err(|_| F::Selection)?;
+        let pid = unsafe { GetProcessId(selected.as_raw_handle()) };
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if unsafe {
+            GetProcessTimes(
+                selected.as_raw_handle(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return Err(F::Selection);
+        }
+        let creation = i64::try_from(
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
+        )
+        .map_err(|_| F::Selection)?;
+        // Reject malformed selection before starting a worker.
+        grant_bytes(pid, window, creation, 1).map_err(|_| F::Selection)?;
+        let mut owner = Self::launch(lease, channel_id)?;
+        owner.resume().map_err(|_| F::Resume)?;
+        // The startup exchange has one five-second deadline. Reserve that
+        // interval so the worker cannot extend the issuer's lease.
+        let seconds = owner
+            .peer
+            .lease
+            .remaining_seconds()
+            .map_err(|_| F::Handshake)?
+            .checked_sub(5)
+            .ok_or(F::Handshake)?;
+        let grant = grant_bytes(pid, window, creation, seconds).map_err(|_| F::Handshake)?;
+        owner
+            .pipe
+            .exchange(
+                &grant,
+                || owner.verify_after_read(owner.pipe.handle()),
+                || {
+                    owner.peer.lease.check_worker(selected.as_handle())?;
+                    owner.check_live()
+                },
+            )
+            .map_err(|_| F::Handshake)?;
+        Ok(AdmittedInteractionWorker { owner, selected })
+    }
+
+    /// Launch only the fixed dedicated worker beside the protected launcher.
+    /// The opaque channel id identifies a precreated protected pipe; it is
+    /// not a grant or secret. No handles are inherited across sessions.
+    /// Not called by the existing deny-only SCM or public v1 bridge.
+    fn launch(
+        lease: crate::windows_interaction_session::SessionLease,
+        channel_id: &str,
+    ) -> Result<Self, WorkerStartupFailure> {
+        use WorkerStartupFailure as F;
+        crate::windows_interaction_pipe::channel_name(channel_id).map_err(|_| F::Pipe)?;
+        let token =
+            crate::windows_token::InteractiveWorkerToken::acquire(&lease).map_err(|_| F::Token)?;
+        let launcher = std::env::current_exe().map_err(|_| F::Payload)?;
+        let directory = launcher
+            .parent()
+            .ok_or(F::Payload)?
+            .join("interaction-worker");
+        let image = directory.join(Self::IMAGE);
+        Self::validate_image_path(&image).map_err(|_| F::Payload)?;
+        let directory_pin =
+            Self::open_payload(&directory, true, token.user_sid()).map_err(|_| F::Payload)?;
+        let image_pin =
+            Self::open_payload(&image, false, token.user_sid()).map_err(|_| F::Payload)?;
+        let mut pipe =
+            crate::windows_interaction_pipe::InteractionPipe::create(channel_id, token.user_sid())
+                .map_err(|_| F::Pipe)?;
+        pipe.bind_revocation(lease.revocation());
+        let job = crate::windows_sdk_job::SdkJob::new_local().map_err(|_| F::Job)?;
+        let child =
+            Self::create_suspended(&token, &image, channel_id, &job).map_err(|_| F::Creation)?;
+        token
+            .verify_worker(child.process_handle(), &lease)
+            .map_err(|_| F::Verification)?;
+        job.verify_member(child.process_handle())
+            .map_err(|_| F::Verification)?;
+        let peer = IssuedInteractionPeer::bind(lease, child).map_err(|_| F::Verification)?;
+        Ok(Self {
+            job,
+            peer,
+            token,
+            pipe,
+            _directory: directory_pin,
+            _image: image_pin,
+        })
+    }
+
+    fn create_suspended(
+        token: &crate::windows_token::InteractiveWorkerToken,
+        image: &Path,
+        channel_id: &str,
+        job: &crate::windows_sdk_job::SdkJob,
+    ) -> Result<IssuedClient, IdentityDenied> {
+        use windows_sys::Win32::{
+            Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER},
+            System::{
+                Threading::{
+                    CreateProcessAsUserW, DeleteProcThreadAttributeList,
+                    InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
+                    EXTENDED_STARTUPINFO_PRESENT, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTUPINFOEXW,
+                },
+                WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
+            },
+        };
+        let app = wide(image.as_os_str())?;
+        let mut command = wide(OsStr::new(&format!(
+            "\"{}\" --issued-worker {channel_id}",
+            image.to_str().ok_or(IdentityDenied)?
+        )))?;
+        let work = wide(image.parent().ok_or(IdentityDenied)?.as_os_str())?;
+        let mut desktop = wide(OsStr::new(r"winsta0\default"))?;
+        let system = std::env::var("SystemRoot").map_err(|_| IdentityDenied)?;
+        let mut env = environment_block(&[("SystemRoot", &system)])?;
+        let descriptors =
+            OwnerRightsCreationDescriptors::from_primary_token(token.borrow_handle())?;
+        let attributes = descriptors.borrow_attributes();
+        let handles = [job.as_handle().as_raw_handle()];
+        let policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+        let mut needed = 0usize;
+        if unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut needed) } != 0
+            || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER
+            || !(1..=65536).contains(&needed)
+        {
+            return Err(IdentityDenied);
+        }
+        let mut storage = vec![0usize; needed.div_ceil(std::mem::size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut needed) } == 0 {
+            return Err(IdentityDenied);
+        }
+        struct Attributes(*mut std::ffi::c_void);
+        impl Drop for Attributes {
+            fn drop(&mut self) {
+                unsafe { DeleteProcThreadAttributeList(self.0) };
+            }
+        }
+        let _attributes = Attributes(list);
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                handles.as_ptr().cast(),
+                std::mem::size_of_val(&handles),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        } == 0
+            || unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY as usize,
+                    (&policy as *const u32).cast(),
+                    std::mem::size_of_val(&policy),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            } == 0
+        {
+            return Err(IdentityDenied);
+        }
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.lpDesktop = desktop.as_mut_ptr();
+        startup.lpAttributeList = list;
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe {
+            CreateProcessAsUserW(
+                token.borrow_handle().as_raw_handle(),
+                app.as_ptr(),
+                command.as_mut_ptr(),
+                attributes.process(),
+                attributes.primary_thread(),
+                0,
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                env.as_mut_ptr().cast(),
+                work.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        } == 0
+        {
+            return Err(IdentityDenied);
+        }
+        IssuedClient::from_process_information(info)
+    }
+
+    fn verify_custody(&self) -> Result<(), IdentityDenied> {
+        let result = (|| {
+            self.token
+                .verify_worker(self.peer.child.process_handle(), &self.peer.lease)
+                .map_err(|_| IdentityDenied)?;
+            self.job.verify_member(self.peer.child.process_handle())
+        })();
+        if result.is_err() {
+            self.peer.revoke();
+        }
+        result
+    }
+
+    pub fn resume(&mut self) -> Result<(), IdentityDenied> {
+        self.verify_custody()?;
+        self.peer.resume()?;
+        self.verify_custody()
+    }
+
+    pub fn verify_after_read(&self, pipe: BorrowedHandle<'_>) -> Result<(), IdentityDenied> {
+        self.verify_custody()?;
+        self.peer.verify_after_read(pipe)?;
+        self.verify_custody()
+    }
+
+    pub fn check_live(&self) -> Result<(), IdentityDenied> {
+        self.verify_custody()?;
+        self.peer.check_live()
+    }
+
+    pub fn session_changed(&self, id: u32) {
+        self.peer.session_changed(id);
+    }
+    pub fn revoke(&self) {
+        self.peer.revoke();
+    }
+
+    /// Run on the service worker, never inside the SCM control callback.
+    pub fn stop(self) -> Result<(), IdentityDenied> {
+        let Self {
+            job,
+            peer,
+            token: _token,
+            pipe,
+            _directory,
+            _image,
+        } = self;
+        peer.revoke();
+        drop(pipe);
+        job.terminate()?;
+        peer.wait_for_exit(Duration::from_secs(5))?;
+        // A signaled process is not yet necessarily accounted as zero
+        // active processes until the retained process/thread handles close.
+        drop(peer);
+        job.verify_finished()
+    }
+}
+
+/// Ready only after the actual issued worker acknowledges its bound window.
+/// This is a startup/ownership contract, not a public MCP dispatch surface.
+pub struct AdmittedInteractionWorker {
+    owner: CrossSessionInteractionWorker,
+    selected: OwnedHandle,
+}
+impl AdmittedInteractionWorker {
+    pub(super) fn remaining_seconds(&self) -> Result<u32, IdentityDenied> {
+        self.owner.peer.lease.remaining_seconds()
+    }
+
+    pub(super) fn liveness_pins(&self) -> Result<[OwnedHandle; 2], IdentityDenied> {
+        Ok([
+            self.selected
+                .as_handle()
+                .try_clone_to_owned()
+                .map_err(|_| IdentityDenied)?,
+            self.owner
+                .peer
+                .child
+                .process_handle()
+                .try_clone_to_owned()
+                .map_err(|_| IdentityDenied)?,
+        ])
+    }
+
+    /// For the protected control plane only. A failed roundtrip after entry
+    /// has unknown outcome; revoke and stop the worker, never retry.
+    pub fn exchange_semantic(&mut self, request: &[u8]) -> Result<Vec<u8>, IdentityDenied> {
+        let result = self.owner.pipe.roundtrip(
+            request,
+            || self.owner.verify_after_read(self.owner.pipe.handle()),
+            || self.check_live(),
+        );
+        if result.is_err() || !self.owner.pipe.is_ready() {
+            self.owner.revoke();
+        }
+        result
+    }
+
+    pub fn check_live(&self) -> Result<(), IdentityDenied> {
+        self.owner
+            .peer
+            .lease
+            .check_worker(self.selected.as_handle())?;
+        self.owner.check_live()
+    }
+    pub fn session_changed(&self, id: u32) {
+        self.owner.session_changed(id);
+    }
+    pub fn revoke(&self) {
+        self.owner.revoke();
+    }
+    pub fn stop(self) -> Result<(), IdentityDenied> {
+        self.owner.stop()
+    }
+}
+
 /// The fixed, suspended SCM fixture child holds only its own creation
 /// handles and the issuer's temporary assignment handle. Ordinary process
 /// launchers cannot construct this type or relinquish their cleanup duty.
@@ -785,7 +1254,31 @@ impl IssuedClient {
         )
     }
 
-    #[cfg(test)]
+    pub(crate) fn launch_interaction_host(
+        executable: &Path,
+        command_line: &OsStr,
+        environment: &[(&str, &str)],
+        endpoint: BorrowedHandle<'_>,
+        diagnostics: BorrowedHandle<'_>,
+        job: &crate::windows_sdk_job::SdkJob,
+    ) -> Result<Self, IdentityDenied> {
+        crate::windows_token::verify_interaction_host_current_identity()
+            .map_err(|_| IdentityDenied)?;
+        let child = Self::launch_suspended_with_inherited_channel(
+            executable,
+            command_line,
+            environment,
+            endpoint,
+            diagnostics,
+            None,
+            Some(job.as_handle()),
+        )?;
+        crate::windows_token::verify_interaction_host_process_identity(child.process_handle())
+            .map_err(|_| IdentityDenied)?;
+        job.verify_member(child.process_handle())?;
+        Ok(child)
+    }
+
     fn launch_suspended_with_inherited_channel(
         executable: &Path,
         command_line: &OsStr,

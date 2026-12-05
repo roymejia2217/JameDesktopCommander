@@ -2,7 +2,7 @@ import { addAbortListener } from 'node:events';
 import { z } from 'zod';
 import type { Readable, Writable } from 'node:stream';
 import type { ServerResult } from '../types.js';
-import { SnapshotSchema } from '../tools/computer-use.js';
+import { SnapshotSchema } from '../tools/computer-snapshot-schema.js';
 
 const elementId = z.string().regex(/^e[0-9]{1,3}$/u);
 const snapshotId = z.string().regex(/^[a-f0-9]{32}$/u);
@@ -108,24 +108,52 @@ export function createScopedComputerDispatcher(operation: ScopedComputerOperatio
     };
 }
 
+const authorityDispatchers = new WeakMap<ScopedComputerOperation, ReturnType<typeof createScopedComputerDispatcher>>();
+
+/** One dispatcher per startup-owned operation, independent of MCP composition. */
+export function getScopedComputerDispatcher(operation: ScopedComputerOperation) {
+    let dispatch = authorityDispatchers.get(operation);
+    if (!dispatch) {
+        dispatch = createScopedComputerDispatcher(operation);
+        authorityDispatchers.set(operation, dispatch);
+    }
+    return dispatch;
+}
+
 /** Bound, preconnected byte streams owned by an independently issued launcher.
  * There is deliberately no path, socket-name, reconnect or credential input. */
-export function createIssuedScopedComputerOperation(
+export function createIssuedScopedComputerSession(
     input: Readable, output: Writable, release: () => void,
-): ScopedComputerOperation {
+): Readonly<{ execute: ScopedComputerOperation; close: () => void; signal: AbortSignal }> {
     const maxRequest = 32 * 1024;
     const maxReply = 8 * 1024 * 1024;
     const reader = input[Symbol.asyncIterator]();
     let remainder: Buffer = Buffer.alloc(0);
     let retired = false;
     let busy = false;
+    const lifetime = new AbortController();
     const close = () => {
         if (retired) return;
         retired = true;
+        lifetime.abort();
         try { release(); } catch { /* Already retired. */ } finally { input.destroy(); output.destroy(); }
     };
+    const observeIdle = () => {
+        if (retired || busy) return;
+        // An issued peer may not send an unsolicited reply. Keep the stream
+        // paused, but observe idle EOF without waiting for the next MCP call.
+        if (input.readableLength > 0) close();
+        else input.read(0);
+    };
     input.on('error', close);
+    input.on('end', close);
+    input.on('close', close);
+    input.on('readable', observeIdle);
     output.on('error', close);
+    output.on('finish', close);
+    output.on('close', close);
+    if (input.destroyed || input.readableEnded || output.destroyed || output.writableEnded) close();
+    else observeIdle();
 
     async function exact(size: number, signal: AbortSignal): Promise<Buffer> {
         const result = Buffer.allocUnsafe(size);
@@ -147,7 +175,7 @@ export function createIssuedScopedComputerOperation(
         return result;
     }
 
-    return async (request, signal) => {
+    const execute: ScopedComputerOperation = async (request, signal) => {
         if (retired || busy || signal.aborted) throw Error('E_COMPUTER_CHANNEL_UNAVAILABLE');
         busy = true;
         const cancel = addAbortListener(signal, close);
@@ -164,13 +192,31 @@ export function createIssuedScopedComputerOperation(
             if (size < 1 || size > maxReply) throw Error('E_COMPUTER_FRAME');
             const bytes = await exact(size, signal);
             if (remainder.length || retired || signal.aborted) throw Error('E_COMPUTER_FRAME');
-            return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+            const reply = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+            const parsed = replySchema.safeParse(reply);
+            if (!parsed.success ||
+                (parsed.data.status === 'snapshot' && request.method !== 'inspect') ||
+                (parsed.data.status === 'applied' && request.method !== 'act')) {
+                throw Error('E_COMPUTER_FRAME');
+            }
+            if (parsed.data.status === 'outcomeUnknown') close();
+            return parsed.data;
         } catch (error) {
             close();
             throw error;
         } finally {
             cancel[Symbol.dispose]();
             busy = false;
+            observeIdle();
         }
     };
+    return Object.freeze({ execute, close, signal: lifetime.signal });
+}
+
+/** Compatibility for local test consumers that only own a dispatcher.
+ * An HTTPS endpoint must own the entire session and its revocation signal. */
+export function createIssuedScopedComputerOperation(
+    input: Readable, output: Writable, release: () => void,
+): ScopedComputerOperation {
+    return createIssuedScopedComputerSession(input, output, release).execute;
 }

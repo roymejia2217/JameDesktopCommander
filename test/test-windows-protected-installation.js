@@ -37,6 +37,38 @@ test('the existing CI installer acceptance includes an unprivileged custody gate
   assert.match(child, /WINDOWS_PROTECTED_INSTALL_CUSTODY=PASS/);
 });
 
+test('protected installer requires privileged lifecycle inventory at refusal, installed and uninstalled checkpoints', () => {
+  assert.match(runner, /\$protectedLifecycleBefore = Get-ProtectedLifecycleSnapshot/);
+  for (const phase of ['REDIRECT_REFUSED', 'INSTALLED', 'ADOPTION_REFUSED', 'UNINSTALLED']) {
+    assert.ok(runner.includes('Assert-ProtectedLifecycleUnchanged $protectedLifecycleBefore ' + phase), phase);
+  }
+  assert.match(runner, /WINDOWS_PROTECTED_INSTALL_LIFECYCLE=PASS/);
+});
+
+test('privileged lifecycle observer rejects account, group, profile, service, task and live process drift without disclosing values', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const start = runner.indexOf('function Assert-ProtectedLifecycleUnchanged(');
+  const end = runner.indexOf('\n}', start);
+  assert.ok(start >= 0 && end > start);
+  const guard = runner.slice(start, end + 2);
+  for (const kind of ['Accounts', 'Groups', 'Profiles', 'Services', 'Tasks', 'Processes']) {
+    const cmd = [
+      "$ErrorActionPreference='Stop'",
+      "$baseline = [ordered]@{ Accounts='same'; Groups='same'; Profiles='same'; Services='same'; Tasks='same'; Processes='same' }",
+      '$current = [ordered]@{}; foreach ($key in $baseline.Keys) { $current[$key] = $baseline[$key] }',
+      "$current['" + kind + "'] = 'PRIVATE_CANARY'",
+      'function Get-ProtectedLifecycleSnapshot { return $current }',
+      guard, 'Assert-ProtectedLifecycleUnchanged $baseline UNINSTALLED',
+    ].join('\n');
+    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd],
+      { encoding: 'utf8', timeout: 12000 });
+    assertInstallerProbeExit(result, 1);
+    assert.match(result.stderr, /E_PROTECTED_INSTALL_LIFECYCLE_UNINSTALLED/);
+    assert.doesNotMatch(result.stderr, /PRIVATE_CANARY/);
+  }
+});
+
 test('failed custody never authorizes an elevated package uninstaller', () => {
   assert.match(runner, /\$custodyVerified = \$false/);
   assert.match(runner, /\$custodyVerified = \$true/);
@@ -112,4 +144,15 @@ test('Windows mutation probe preserves the primary error and skips unneeded clea
   assert.match(result.stdout, /MUTATION_CLEANUP_PRIMARY_PRESERVED/);
   assert.match(result.stderr, /E_PROTECTED_MUTATION_CLEANUP_AFTER_PRIMARY_FAILURE/);
   assert.doesNotMatch(result.stderr, /SYNTHETIC_CLEANUP_FAILURE/);
+});
+
+
+test('dedicated interaction worker is installed only in the protected candidate and independently checked', () => {
+  assert.match(installer, /#ifdef JDC_PROTECTED_INSTALL\s*Source: "\{#InteractionWorkerDir\}\\RDesktopCommander\.InteractionWorker\.exe"; DestDir: "\{app\}\\interaction-worker"; Flags: ignoreversion\s*#endif/);
+  assert.match(workflow, /dotnet restore \$project --locked-mode/);
+  assert.match(workflow, /-InteractionWorkerSha256/);
+  assert.match(runner, /E_PROTECTED_WORKER_DIGEST_MISMATCH/);
+  assert.match(child, /interaction-worker\\RDesktopCommander\.InteractionWorker\.exe/);
+  assert.match(child, /E_PROTECTED_WORKER_UNISSUED_START/);
+  assert.match(child, /E_PER_USER_WORKER_PRESENT/);
 });

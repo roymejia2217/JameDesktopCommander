@@ -284,7 +284,7 @@ jobs:
         run: dotnet restore .\DesktopCommander.UiBridge.Tests\DesktopCommander.UiBridge.Tests.csproj --locked-mode
 
       - name: Test semantic action session contracts
-        run: dotnet test .\DesktopCommander.UiBridge.Tests\DesktopCommander.UiBridge.Tests.csproj -c Release --no-restore --filter 'TestCategory!=InteractiveDesktop' --verbosity minimal
+        run: dotnet test .\DesktopCommander.UiBridge.Tests\DesktopCommander.UiBridge.Tests.csproj -c Release --no-restore --filter 'TestCategory!=InteractiveDesktop&TestCategory!=PublishedWorker' --verbosity minimal
 
       - name: Publish Windows UI bridge
         shell: pwsh
@@ -302,6 +302,23 @@ jobs:
 
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
           Write-Output "UI bridge SHA-256: $hash"
+
+      - name: Restore and publish locked dedicated interaction worker
+        shell: pwsh
+        run: |
+          $project = '.\RDesktopCommander.InteractionWorker\RDesktopCommander.InteractionWorker.csproj'
+          $output = Join-Path $env:RUNNER_TEMP 'rdc-interaction-worker'
+          dotnet restore $project --locked-mode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish $project -c Release --no-restore -o $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RDC_ISSUED_WORKER_EXE = Join-Path $output 'RDesktopCommander.InteractionWorker.exe'
+          if (-not (Test-Path -LiteralPath $env:RDC_ISSUED_WORKER_EXE -PathType Leaf)) {
+            throw 'Issued interaction worker executable missing.'
+          }
+          Get-FileHash -LiteralPath $env:RDC_ISSUED_WORKER_EXE -Algorithm SHA256
+          dotnet test .\DesktopCommander.UiBridge.Tests\DesktopCommander.UiBridge.Tests.csproj -c Release --no-restore --filter 'TestCategory=PublishedWorker' --verbosity minimal
+          exit $LASTEXITCODE
 
   fuzzy-kernel:
     name: Rust WASM kernel (${{ matrix.os }})

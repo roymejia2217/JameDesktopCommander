@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { request } from 'node:https';
 import { once } from 'node:events';
-import { startScopedInteractionMcpHttpsEndpoint } from '../../dist/server.js';
+import { connect } from 'node:net';
+import { PassThrough } from 'node:stream';
+import { createIssuedScopedComputerSession } from '../../dist/handlers/scoped-computer.js';
+import { startScopedComputerMcpHttpsEndpoint } from '../../dist/security/scoped-computer-host.js';
 import { makeFixturePki } from './support/t011-pinned-mcp-https.mjs';
 
 test('cancelled startup retires the already issued native resource without starting the listener', async () => {
@@ -13,10 +16,58 @@ test('cancelled startup retires the already issued native resource without start
   grant.abort();
   let closed = 0;
   let calls = 0;
-  const computer = { execute: async () => { calls++; }, close: () => { closed++; } };
-  await assert.rejects(startScopedInteractionMcpHttpsEndpoint({}, { computer }, 0, grant.signal), { name: 'AbortError' });
+  const computer = { signal: new AbortController().signal, execute: async () => { calls++; }, close: () => { closed++; } };
+  await assert.rejects(startScopedComputerMcpHttpsEndpoint({}, computer, 0, grant.signal), { name: 'AbortError' });
   assert.equal(closed, 1);
   assert.equal(calls, 0);
+});
+
+test('native idle disconnect retires the authenticated MCP listener without another tool call', { timeout: 20000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'rdc-interaction-idle-'));
+  const grant = new AbortController();
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let releases = 0;
+  const computer = createIssuedScopedComputerSession(input, output, () => { releases++; });
+  let owner;
+  try {
+    const pki = await makeFixturePki(dir);
+    owner = await startScopedComputerMcpHttpsEndpoint(pki, computer, 0, grant.signal);
+    const tools = await new Promise((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: owner.port, path: '/mcp', method: 'POST',
+        ca: pki.ca, ...pki.host, agent: false,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' } }, res => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', value => { body += value; });
+        res.on('error', reject);
+        res.on('end', () => {
+          try {
+            assert.equal(res.statusCode, 200);
+            resolve(JSON.parse(body).result.tools.map(tool => tool.name).sort());
+          } catch (error) { reject(error); }
+        });
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }));
+    });
+    assert.deepEqual(tools, ['computer_inspect', 'computer_interact']);
+    input.end();
+    await owner.closed;
+    assert.equal(computer.signal.aborted, true);
+    assert.equal(grant.signal.aborted, false);
+    assert.equal(releases, 1);
+    const socket = connect({ host: '127.0.0.1', port: owner.port });
+    try {
+      await assert.rejects(once(socket, 'connect', { signal: AbortSignal.timeout(2000) }), { code: 'ECONNREFUSED' });
+    } finally { socket.destroy(); }
+    await owner.close();
+    assert.equal(releases, 1);
+  } finally {
+    computer.close();
+    await owner?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('interaction shutdown cancels an admitted in-flight operation and closes native resource once', { timeout: 20000 }, async () => {
@@ -30,6 +81,7 @@ test('interaction shutdown cancels an admitted in-flight operation and closes na
   try {
     const pki = await makeFixturePki(dir);
     const computer = {
+      signal: new AbortController().signal,
       execute: async (_request, signal) => {
         calls++;
         actionSignal = signal;
@@ -43,7 +95,7 @@ test('interaction shutdown cancels an admitted in-flight operation and closes na
       },
       close: () => { closed++; },
     };
-    owner = await startScopedInteractionMcpHttpsEndpoint(pki, { computer }, 0, grant.signal);
+    owner = await startScopedComputerMcpHttpsEndpoint(pki, computer, 0, grant.signal);
     req = request({ hostname: '127.0.0.1', port: owner.port, path: '/mcp', method: 'POST',
       ca: pki.ca, ...pki.host, agent: false,
       headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' } });

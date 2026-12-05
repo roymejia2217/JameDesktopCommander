@@ -130,3 +130,65 @@ rejectChange('rejects altered artifact naming', (job) => {
 rejectChange('rejects altered compression policy', (job) => {
   upload(job).with['compression-level'] = 9;
 });
+
+
+const interaction = doc => doc.jobs['scm-interaction-nonrelease'];
+test('SCM interaction proof has a mandatory separate artifact-free boundary', () => {
+  assert.ok(interaction(workflow));
+  assert.equal(validateNativeArtifactPolicy(workflow), true);
+  assert.ok(interaction(workflow).steps.every(s => !/upload-artifact|download-artifact|actions\/cache/i.test(s.uses ?? '')));
+});
+test('requires the independently restricted SCM host proof before graphical acceptance', () => {
+  const steps = interaction(workflow).steps;
+  const host = steps.findIndex(s => s.id === 'windows_scm_interaction_host_acceptance');
+  assert.ok(host > steps.findIndex(s => s.id === 'scm_interaction_build'));
+  assert.ok(host < steps.findIndex(s => s.id === 'windows_scm_interaction_acceptance'));
+});
+rejectChange('rejects omission of independent restricted host acceptance', (_job, doc) => {
+  interaction(doc).steps = interaction(doc).steps.filter(s => s.id !== 'windows_scm_interaction_host_acceptance');
+});
+rejectChange('rejects restricted host acceptance without cleanup evidence', (_job, doc) => {
+  const step = interaction(doc).steps.find(s => s.id === 'windows_scm_interaction_host_acceptance');
+  if (step) step.run = step.run.replace(" -or\n    $result -cnotcontains 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE'", '');
+});
+rejectChange('rejects omission of independent operator account acceptance', (_job, doc) => {
+  interaction(doc).steps = interaction(doc).steps.filter(s => s.id !== 'windows_scm_operator_account_acceptance');
+});
+rejectChange('rejects SCM operator account acceptance without cleanup evidence', (_job, doc) => {
+  const step = interaction(doc).steps.find(s => s.id === 'windows_scm_operator_account_acceptance');
+  if (step) step.run = step.run.replace(" -or\n    $result -cnotcontains 'T011_WINDOWS_OPERATOR_ACCOUNT_CLEANUP_PASS_NONRELEASE'", '');
+});
+rejectChange('rejects removal of mandatory SCM registration rollback proof', (_job, doc) => {
+  const step = interaction(doc).steps.find(s => s.id === 'windows_scm_operator_account_acceptance');
+  if (step) step.run = step.run.replace(' -RollbackAfterRegistration', '');
+});
+rejectChange('rejects omission of SCM interaction proof', (_job, doc) => {
+  delete doc.jobs['scm-interaction-nonrelease'];
+});
+rejectChange('rejects SCM interaction proof publishing native outputs', (job, doc) => {
+  interaction(doc).steps.push(structuredClone(upload(job)));
+});
+rejectChange('rejects SCM interaction proof on a persistent runner', (_job, doc) => {
+  interaction(doc)['runs-on'] = 'self-hosted';
+});
+rejectChange('rejects optional SCM interaction acceptance', (_job, doc) => {
+  interaction(doc)['continue-on-error'] = true;
+});
+rejectChange('rejects SCM interaction job output handoff', (_job, doc) => {
+  interaction(doc).outputs = { unreviewed: 'value' };
+});
+rejectChange('rejects SCM interaction proof bypass', (_job, doc) => {
+  interaction(doc).steps.at(-1).run = 'exit 0\n' + interaction(doc).steps.at(-1).run;
+});
+rejectChange('rejects omission of SCM interaction cleanup evidence', (_job, doc) => {
+  interaction(doc).steps.at(-1).run = interaction(doc).steps.at(-1).run.replace(" -or\n    $result -cnotcontains 'T011_WINDOWS_SCM_INTERACTION_CLEANUP_PASS_NONRELEASE'", '');
+});
+rejectChange('rejects SCM interaction producer dependency', (job) => {
+  job.needs = ['scm-interaction-nonrelease'];
+});
+rejectChange('rejects changed SCM interaction checkout', (_job, doc) => {
+  interaction(doc).steps[0].with.ref = 'main';
+});
+rejectChange('rejects SCM interaction proof step permission escalation', (_job, doc) => {
+  interaction(doc).steps[3].env = { UNREVIEWED: 'value' };
+});

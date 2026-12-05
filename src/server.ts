@@ -75,7 +75,7 @@ import { giveFeedbackToDesktopCommander } from './tools/feedback.js';
 import { getPrompts } from './tools/prompts.js';
 import { handleOpenCodeRead, handleOpenCodeTask } from './tools/opencode.js';
 import { handleComputerInspect } from './tools/computer-use.js';
-import { ScopedComputerActionSchema, ScopedComputerInspectionSchema, createScopedComputerDispatcher, type ScopedComputerOperation } from './handlers/scoped-computer.js';
+import { ScopedComputerActionSchema, ScopedComputerInspectionSchema, getScopedComputerDispatcher, type ScopedComputerOperation } from './handlers/scoped-computer.js';
 import { addAbortListener as subscribeInteractionRevocation } from 'node:events';
 import { BrowserActionSchema, BrowserInspectSchema, BrowserNavigateSchema, createScopedBrowserDispatcher, isScopedBrowserTool, type ScopedBrowserOperation } from './handlers/scoped-browser.js';
 import { trackToolCall } from './utils/trackTools.js';
@@ -1402,7 +1402,7 @@ import { createToolExecutionContext } from './tools/tool-execution-context.js';
 
 type ManagedOperations = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ManagedMutationOperation; managedComputer?: ScopedComputerOperation; managedBrowser?: ScopedBrowserOperation }>;
 
-type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher>; managedComputer?: ReturnType<typeof createScopedComputerDispatcher>; managedBrowser?: ReturnType<typeof createScopedBrowserDispatcher> }>;
+type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher>; managedComputer?: ReturnType<typeof getScopedComputerDispatcher>; managedBrowser?: ReturnType<typeof createScopedBrowserDispatcher> }>;
 
 // The protected dispatch boundary precedes every legacy initializer, metadata
 // attribution, telemetry event and argument log. A caller can require stricter
@@ -1961,8 +1961,6 @@ const authorityMutationDispatchers = new WeakMap<
     ManagedMutationOperation, ReturnType<typeof createManagedMutationDispatcher>
 >();
 
-const authorityComputerDispatchers = new WeakMap<ScopedComputerOperation, ReturnType<typeof createScopedComputerDispatcher>>();
-
 const authorityBrowserDispatchers = new WeakMap<ScopedBrowserOperation, ReturnType<typeof createScopedBrowserDispatcher>>();
 
 function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispatchers {
@@ -1973,11 +1971,7 @@ function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispat
         authorityMutationDispatchers.set(operation, mutation);
     }
     const computerOperation = operations.managedComputer;
-    let computer = computerOperation && authorityComputerDispatchers.get(computerOperation);
-    if (computerOperation && !computer) {
-        computer = createScopedComputerDispatcher(computerOperation);
-        authorityComputerDispatchers.set(computerOperation, computer);
-    }
+    const computer = computerOperation && getScopedComputerDispatcher(computerOperation);
     const browserOperation = operations.managedBrowser;
     let browser = browserOperation && authorityBrowserDispatchers.get(browserOperation);
     if (browserOperation && !browser) {
@@ -2092,12 +2086,15 @@ export async function startScopedInteractionMcpHttpsEndpoint(
     pki: ManagedMcpTls,
     options: Readonly<{
         browser?: Readonly<{ origin: string; channel?: 'chrome' | 'msedge' }>;
-        computer?: Readonly<{ execute: ScopedComputerOperation; close: () => void | Promise<void> }>;
+        computer?: Readonly<{ execute: ScopedComputerOperation; close: () => void | Promise<void>; signal: AbortSignal }>;
     }>,
     port: number,
     grant: AbortSignal,
 ) {
     const computer = options.computer;
+    // Losing the independently issued native channel is terminal, even
+    // when no MCP request is active. No reconnect or stale advertised grant.
+    const effectiveGrant = computer ? AbortSignal.any([grant, computer.signal]) : grant;
     const browserOptions = options.browser;
     let browser: Awaited<ReturnType<typeof import('./security/owned-browser-session.js').startOwnedBrowserSession>> | undefined;
     let listener: Awaited<ReturnType<typeof startManagedMcpListener>> | undefined;
@@ -2132,21 +2129,21 @@ export async function startScopedInteractionMcpHttpsEndpoint(
         return closed;
     };
     try {
-        grant.throwIfAborted();
+        effectiveGrant.throwIfAborted();
         if (!computer && !browserOptions) throw new Error('E_INTERACTION_AUTHORITY_UNAVAILABLE');
         if (browserOptions) {
             const { startOwnedBrowserSession } = await import('./security/owned-browser-session.js');
             browser = await startOwnedBrowserSession(browserOptions);
         }
-        grant.throwIfAborted();
+        effectiveGrant.throwIfAborted();
         listener = await startManagedMcpListener(createManagedMcpHttpsEndpoint(pki, {
-            managedComputer: computer ? (request, signal) => closing || grant.aborted
-                ? Promise.resolve({ status: 'denied' }) : computer.execute(request, AbortSignal.any([signal, grant, lifetime.signal])) : undefined,
-            managedBrowser: browser ? (request, signal) => closing || grant.aborted
-                ? Promise.resolve({ status: 'denied' }) : browser!.execute(request, AbortSignal.any([signal, grant, lifetime.signal])) : undefined,
-        }), port, grant);
-        subscription = subscribeInteractionRevocation(grant, () => { void close().catch(() => {}); });
-        grant.throwIfAborted();
+            managedComputer: computer ? (request, signal) => closing || effectiveGrant.aborted
+                ? Promise.resolve({ status: 'denied' }) : computer.execute(request, AbortSignal.any([signal, effectiveGrant, lifetime.signal])) : undefined,
+            managedBrowser: browser ? (request, signal) => closing || effectiveGrant.aborted
+                ? Promise.resolve({ status: 'denied' }) : browser!.execute(request, AbortSignal.any([signal, effectiveGrant, lifetime.signal])) : undefined,
+        }), port, effectiveGrant);
+        subscription = subscribeInteractionRevocation(effectiveGrant, () => { void close().catch(() => {}); });
+        effectiveGrant.throwIfAborted();
         return Object.freeze({ port: listener.port, close, closed });
     } catch (error) {
         await close().catch(() => {});

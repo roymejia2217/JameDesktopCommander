@@ -37,8 +37,28 @@ path = "src/linux_systemd_issued_proof.rs"
 name = "jdc-authority-systemd-issued-client"
 path = "src/linux_systemd_issued_client.rs"
 
-# Opt-in, CI-only SCM storage proof. Default builds remain deny-only.
+[[bin]]
+name = "jdc-interaction-scm-proof"
+path = "src/windows_interaction_scm_proof.rs"
+required-features = ["scm-interaction-proof"]
+
+# Fixed protected interaction service entrypoints. Not registered or packaged
+# until installed custody and independent-host acceptance are proven.
+[[bin]]
+name = "rdc-interaction-launcher"
+path = "src/windows_interaction_launcher_main.rs"
+
+[[bin]]
+name = "rdc-interaction-host"
+path = "src/windows_interaction_host_main.rs"
+
+[[bin]]
+name = "rdc-interaction-operator"
+path = "src/windows_interaction_operator_main.rs"
+
+# Opt-in non-release fixtures.
 [features]
+scm-interaction-proof = []
 scm-storage-proof = ["dep:sha2", "dep:rusqlite", "windows-sys/Wdk_Foundation", "windows-sys/Wdk_Storage_FileSystem"]
 
 [dependencies]
@@ -68,7 +88,7 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = { version = "=0.8.1" }
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "=0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_WindowsProgramming"] }

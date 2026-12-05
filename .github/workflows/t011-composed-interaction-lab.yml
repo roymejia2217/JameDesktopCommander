@@ -1,0 +1,96 @@
+# Called by an explicitly approved private lab repository only.
+# Never attach a persistent or personal machine to the public RDC repository.
+name: Composed Windows interaction lab (nonrelease)
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Independently reviewed immutable RDC source commit
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Reject public or automatic callers before allocating a lab
+        env:
+          CALLER_PRIVATE: ${{ github.event.repository.private }}
+          CALLER_EVENT: ${{ github.event_name }}
+          CALLER_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CALLER_PRIVATE" = true
+          test "$CALLER_EVENT" = workflow_dispatch
+          test "$CALLER_REPO" != roymejia2217/RDesktopCommander
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+  acceptance:
+    needs: admission
+    runs-on: [self-hosted, Windows, X64, rdc-disposable-ui-lab]
+    environment: rdc-interactive-lab
+    timeout-minutes: 30
+    steps:
+      - name: Checkout reviewed source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: roymejia2217/RDesktopCommander
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Verify exact source and clean interactive lab
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -cne $env:SOURCE_SHA -or (git status --porcelain)) { throw 'E_LAB_SOURCE' }
+          if ((Get-Process -Id $PID).SessionId -eq 0 -or ![Environment]::UserInteractive) { throw 'E_LAB_INTERACTIVE_REQUIRED' }
+          if (!(Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Git/usr/bin/openssl.exe') -PathType Leaf)) { throw 'E_LAB_OPENSSL_REQUIRED' }
+          if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA -ne 1) { throw 'E_LAB_UAC_REQUIRED' }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: companion/windows-ui/global.json
+      - name: Build locked test and production binaries
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.91.1 --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = 'native/authority-service/Cargo.toml'
+          cargo +1.91.1 clippy --locked --manifest-path $manifest --all-targets --features scm-interaction-proof -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.91.1 build --locked --manifest-path $manifest --features scm-interaction-proof --bin jdc-interaction-scm-proof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.91.1 build --locked --manifest-path $manifest --bin rdc-interaction-launcher --bin rdc-interaction-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($kind in @('Fixture','Worker')) {
+            $base = 'companion/windows-ui/RDesktopCommander.Interaction' + $kind
+            $project = Join-Path $base ('RDesktopCommander.Interaction' + $kind + '.csproj')
+            dotnet restore $project --locked-mode
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            dotnet publish $project -c Release --no-restore -o (Join-Path $base ('obj/scm-' + $kind.ToLowerInvariant() + '-publish'))
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Require real effect and complete cleanup
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $result = @(powershell.exe -NoProfile -File test/security/t011-windows-interaction-host-acceptance.ps1 -DedicatedLabFixture)
+          $code = $LASTEXITCODE
+          $result | Write-Output
+          if ($code -ne 0) { exit $code }
+          if ($result -cnotcontains 'T011_WINDOWS_COMPOSED_INTERACTION_EFFECT_PASS_NONRELEASE' -or
+              $result -cnotcontains 'T011_WINDOWS_COMPOSED_INTERACTION_CLEANUP_PASS_NONRELEASE') {
+            throw 'E_COMPOSED_LAB_VERDICT_MISSING'
+          }

@@ -37,8 +37,14 @@ path = "src/linux_systemd_issued_proof.rs"
 name = "jdc-authority-systemd-issued-client"
 path = "src/linux_systemd_issued_client.rs"
 
-# Opt-in, CI-only SCM storage proof. Default builds remain deny-only.
+[[bin]]
+name = "jdc-interaction-scm-proof"
+path = "src/windows_interaction_scm_proof.rs"
+required-features = ["scm-interaction-proof"]
+
+# Opt-in non-release fixtures.
 [features]
+scm-interaction-proof = []
 scm-storage-proof = ["dep:sha2", "dep:rusqlite", "windows-sys/Wdk_Foundation", "windows-sys/Wdk_Storage_FileSystem"]
 
 [dependencies]

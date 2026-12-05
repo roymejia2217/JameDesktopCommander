@@ -331,7 +331,11 @@ impl CrossSessionInteractionWorker {
         expected.is_empty()
     }
 
-    fn open_payload(path: &Path, directory: bool, worker: &[u8]) -> Result<File, IdentityDenied> {
+    pub(super) fn open_payload(
+        path: &Path,
+        directory: bool,
+        worker: &[u8],
+    ) -> Result<File, IdentityDenied> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,

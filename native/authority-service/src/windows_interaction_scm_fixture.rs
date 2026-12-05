@@ -1,0 +1,274 @@
+//! Non-release SCM-to-UIA acceptance fixture. No production grant source.
+//! This target cannot select any application other than the protected test
+//! fixture shipped beside it, and it executes exactly one fixed button action.
+use super::{run_authorized_session, status, SERVICE_NAME};
+use crate::{
+    windows_interaction_session::SessionLease,
+    windows_issued_client::CrossSessionInteractionWorker, windows_token::InteractiveWorkerToken,
+    IdentityDenied,
+};
+use std::{
+    ffi::OsString,
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::PathBuf,
+    time::Duration,
+};
+use windows_service::{
+    service::{ServiceControl, ServiceExitCode, ServiceState},
+    service_control_handler::{self, ServiceControlHandlerResult},
+};
+use windows_sys::Win32::{
+    Foundation::{FILETIME, WAIT_OBJECT_0},
+    System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    },
+};
+
+struct FixtureSelection {
+    session: u32,
+    pid: u32,
+    hwnd: u64,
+    created: i64,
+    channel: String,
+}
+impl FixtureSelection {
+    fn parse(args: &[OsString]) -> Result<Self, IdentityDenied> {
+        if args.len() != 6 || args[0] != SERVICE_NAME {
+            return Err(IdentityDenied);
+        }
+        let text = |i: usize| args[i].to_str().ok_or(IdentityDenied);
+        let session: u32 = text(1)?.parse().map_err(|_| IdentityDenied)?;
+        let pid: u32 = text(2)?.parse().map_err(|_| IdentityDenied)?;
+        let hwnd: u64 = text(3)?.parse().map_err(|_| IdentityDenied)?;
+        let created: i64 = text(4)?.parse().map_err(|_| IdentityDenied)?;
+        let channel = text(5)?.to_owned();
+        crate::windows_interaction_pipe::channel_name(&channel)?;
+        crate::windows_interaction_pipe::grant_bytes(pid, hwnd, created, 30)?;
+        if session == 0 || session == u32::MAX {
+            return Err(IdentityDenied);
+        }
+        Ok(Self {
+            session,
+            pid,
+            hwnd,
+            created,
+            channel,
+        })
+    }
+}
+
+fn prepare(
+    args: &[OsString],
+) -> Result<
+    (
+        FixtureSelection,
+        SessionLease,
+        OwnedHandle,
+        Vec<std::fs::File>,
+    ),
+    IdentityDenied,
+> {
+    let selection = FixtureSelection::parse(args)?;
+    let lease = SessionLease::admit(selection.session, Duration::from_secs(60))?;
+    let token = InteractiveWorkerToken::acquire(&lease).map_err(|_| IdentityDenied)?;
+    let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
+    let root = image.parent().ok_or(IdentityDenied)?;
+    let program_files = PathBuf::from(std::env::var_os("ProgramFiles").ok_or(IdentityDenied)?);
+    let leaf = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(IdentityDenied)?;
+    let suffix = leaf
+        .strip_prefix("RDC-410-Interaction-")
+        .ok_or(IdentityDenied)?;
+    crate::windows_interaction_pipe::channel_name(suffix)?;
+    if image.file_name().and_then(|n| n.to_str()) != Some("jdc-interaction-scm-proof.exe")
+        || root.parent() != Some(program_files.as_path())
+    {
+        return Err(IdentityDenied);
+    }
+    let fixture_directory = root.join("interaction-fixture");
+    let fixture = fixture_directory.join("RDesktopCommander.InteractionFixture.exe");
+    let pins = vec![
+        CrossSessionInteractionWorker::open_payload(root, true, token.user_sid())?,
+        CrossSessionInteractionWorker::open_payload(&image, false, token.user_sid())?,
+        CrossSessionInteractionWorker::open_payload(&fixture_directory, true, token.user_sid())?,
+        CrossSessionInteractionWorker::open_payload(&fixture, false, token.user_sid())?,
+    ];
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            selection.pid,
+        )
+    };
+    if raw.is_null() {
+        return Err(IdentityDenied);
+    }
+    let selected = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut buffer = vec![0u16; 32768];
+    let mut len = buffer.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(selected.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut len)
+    } == 0
+        || len == 0
+        || len as usize >= buffer.len()
+    {
+        return Err(IdentityDenied);
+    }
+    let actual = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
+    if std::fs::canonicalize(actual).map_err(|_| IdentityDenied)?
+        != std::fs::canonicalize(&fixture).map_err(|_| IdentityDenied)?
+    {
+        return Err(IdentityDenied);
+    }
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    if unsafe {
+        GetProcessTimes(
+            selected.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(IdentityDenied);
+    }
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    if ticks != selection.created as u64 {
+        return Err(IdentityDenied);
+    }
+    token
+        .verify_worker(selected.as_handle(), &lease)
+        .map_err(|_| IdentityDenied)?;
+    Ok((selection, lease, selected, pins))
+}
+
+pub fn run_fixture(args: Vec<OsString>) -> Result<(), IdentityDenied> {
+    let (selection, lease, selected, _pins) = match prepare(&args) {
+        Ok(value) => value,
+        Err(error) => {
+            let handler =
+                service_control_handler::register(SERVICE_NAME, |control| match control {
+                    ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                    _ => ServiceControlHandlerResult::NotImplemented,
+                })
+                .map_err(|_| IdentityDenied)?;
+            handler
+                .set_service_status(status(
+                    ServiceState::Stopped,
+                    ServiceExitCode::ServiceSpecific(1),
+                ))
+                .map_err(|_| IdentityDenied)?;
+            return Err(error);
+        }
+    };
+    run_authorized_session(
+        lease,
+        &selection.channel,
+        selected,
+        selection.hwnd,
+        |worker, revocation| {
+            let reply = worker
+                .exchange_semantic(br#"{"method":"inspect","maxDepth":4,"maxElements":50}"#)?;
+            let reply: serde_json::Value =
+                serde_json::from_slice(&reply).map_err(|_| IdentityDenied)?;
+            if reply["status"] != "snapshot"
+                || reply["snapshot"]["foregroundProcessId"].as_u64()
+                    != Some(u64::from(selection.pid))
+                || !reply["snapshot"]["screenshot"].is_null()
+            {
+                return Err(IdentityDenied);
+            }
+            let snapshot = reply["snapshot"]["snapshotId"]
+                .as_str()
+                .ok_or(IdentityDenied)?;
+            let elements = reply["snapshot"]["elements"]
+                .as_array()
+                .ok_or(IdentityDenied)?;
+            let mut buttons = elements
+                .iter()
+                .filter(|e| e["name"] == "RDC SCM acceptance button");
+            let button = buttons.next().ok_or(IdentityDenied)?;
+            if buttons.next().is_some() {
+                return Err(IdentityDenied);
+            }
+            let action = serde_json::to_vec(&serde_json::json!({"method":"act","snapshotId":snapshot,"elementId":button["id"],"kind":"invoke"}))
+            .map_err(|_| IdentityDenied)?;
+            let reply = worker.exchange_semantic(&action)?;
+            let reply: serde_json::Value =
+                serde_json::from_slice(&reply).map_err(|_| IdentityDenied)?;
+            if reply["status"] != "applied" {
+                return Err(IdentityDenied);
+            }
+            worker.check_live()?;
+            // Only SYSTEM/admin may signal this precreated test witness.
+            // The fixture's Click event alone does not prove the broker received
+            // the applied response, and must not race service stop.
+            use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+            let event_name: Vec<u16> = format!(r"Global\RDC-410-{}-applied", selection.channel)
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
+            if event.is_null() {
+                return Err(IdentityDenied);
+            }
+            let event = unsafe { OwnedHandle::from_raw_handle(event) };
+            if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+                return Err(IdentityDenied);
+            }
+            // One bounded wait for the actual service-control revocation.
+            if unsafe { WaitForSingleObject(revocation.event().as_raw_handle(), 20_000) }
+                != WAIT_OBJECT_0
+                || !revocation.is_revoked()
+            {
+                return Err(IdentityDenied);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proof_selection_is_exact_and_nonzero() {
+        let args: Vec<OsString> = [
+            SERVICE_NAME,
+            "1",
+            "42",
+            "123",
+            "256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        assert!(FixtureSelection::parse(&args).is_ok());
+        assert!(FixtureSelection::parse(&args[..5]).is_err());
+        for (index, value) in [
+            (0, "other"),
+            (1, "0"),
+            (2, "0"),
+            (3, "0"),
+            (4, "-1"),
+            (5, "../../other"),
+        ] {
+            let mut bad = args.clone();
+            bad[index] = value.into();
+            assert!(FixtureSelection::parse(&bad).is_err());
+        }
+    }
+}

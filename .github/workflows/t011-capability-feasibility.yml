@@ -625,3 +625,65 @@ jobs:
               $result -cnotcontains 'T011_WINDOWS_REVOKED_MUTATION_ADMISSION_DENIED_NONRELEASE') {
             throw 'E_STORAGE_SCM_ADMITTED_VERDICT_MISSING'
           }
+
+  # Fixed, nonshipping SCM -> issued worker -> real WinForms acceptance.
+  # A runner without an eligible interactive desktop cannot supply evidence.
+  scm-interaction-nonrelease:
+    name: SCM interactive worker (nonrelease)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Rust compiler
+        run: rustup toolchain install 1.91.1 --profile minimal --component clippy
+
+      - name: Set up pinned .NET SDK
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: companion/windows-ui/global.json
+
+      - name: Build the non-release SCM proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo +1.91.1 clippy --locked --manifest-path native/authority-service/Cargo.toml --all-targets --features scm-interaction-proof -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.91.1 test --locked --manifest-path native/authority-service/Cargo.toml --features scm-interaction-proof --lib windows_interaction
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.91.1 build --locked --manifest-path native/authority-service/Cargo.toml --features scm-interaction-proof --bin jdc-interaction-scm-proof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish locked worker and disposable UI fixture
+        shell: pwsh
+        working-directory: companion/windows-ui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($item in @(
+            @{Name='RDesktopCommander.InteractionWorker'; Output='scm-worker-publish'},
+            @{Name='RDesktopCommander.InteractionFixture'; Output='scm-fixture-publish'}
+          )) {
+            $project = Join-Path $item.Name ($item.Name + '.csproj')
+            dotnet restore $project --locked-mode
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $out = Join-Path $item.Name ('obj/' + $item.Output)
+            dotnet publish $project -c Release --no-restore -o $out
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Require actual cross-session action and terminal cleanup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $result = @(pwsh -NoProfile -File test/security/t011-windows-interaction-scm-acceptance.ps1)
+          $code = $LASTEXITCODE
+          $result | Write-Output
+          if ($code -ne 0) { exit $code }
+          if ($result -cnotcontains 'T011_WINDOWS_SCM_INTERACTION_ACTUAL_EFFECT_PASS_NONRELEASE' -or
+              $result -cnotcontains 'T011_WINDOWS_SCM_INTERACTION_CLEANUP_PASS_NONRELEASE') {
+            throw 'E_INTERACTION_SCM_ACCEPTANCE_VERDICT_MISSING'
+          }

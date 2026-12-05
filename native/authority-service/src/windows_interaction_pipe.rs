@@ -159,6 +159,25 @@ impl InteractionPipe {
         self.revocation.as_ref().map(SessionRevocation::event)
     }
 
+    fn read(
+        &self,
+        bytes: &mut [u8],
+        end: Instant,
+        attest: &mut impl FnMut() -> Result<(), IdentityDenied>,
+    ) -> Result<(), IdentityDenied> {
+        match self.cancel() {
+            Some(cancel) => bounded_io::read_checked_cancellable(
+                self.handle(),
+                bytes,
+                end,
+                Some(cancel),
+                &mut |_| {},
+                attest,
+            ),
+            None => bounded_io::read_checked(self.handle(), bytes, end, &mut |_| {}, attest),
+        }
+    }
+
     fn write(&self, bytes: &[u8], end: Instant) -> Result<(), IdentityDenied> {
         use windows_sys::Win32::{Storage::FileSystem::WriteFile, System::IO::OVERLAPPED};
         if self
@@ -208,30 +227,19 @@ impl InteractionPipe {
         }
         let end = bounded_io::deadline(Duration::from_secs(5))?;
         live()?;
-        bounded_io::connect_cancellable(self.handle(), end, self.cancel())?;
+        match self.cancel() {
+            Some(cancel) => bounded_io::connect_cancellable(self.handle(), end, Some(cancel))?,
+            None => bounded_io::connect(self.handle(), end)?,
+        }
         let mut ready = [0u8; 1];
-        bounded_io::read_checked_cancellable(
-            self.handle(),
-            &mut ready,
-            end,
-            self.cancel(),
-            &mut |_| {},
-            &mut attest,
-        )?;
+        self.read(&mut ready, end, &mut attest)?;
         if ready != *b"R" {
             return Err(IdentityDenied);
         }
         live()?;
         self.write(grant, end)?;
         let mut ack = [0u8; 1];
-        bounded_io::read_checked_cancellable(
-            self.handle(),
-            &mut ack,
-            end,
-            self.cancel(),
-            &mut |_| {},
-            &mut attest,
-        )?;
+        self.read(&mut ack, end, &mut attest)?;
         if ack != *b"A" || Instant::now() >= end {
             return Err(IdentityDenied);
         }
@@ -266,27 +274,13 @@ impl InteractionPipe {
             self.write(chunk, end)?;
         }
         let mut header = [0; 4];
-        bounded_io::read_checked_cancellable(
-            self.handle(),
-            &mut header,
-            end,
-            self.cancel(),
-            &mut |_| {},
-            &mut attest,
-        )?;
+        self.read(&mut header, end, &mut attest)?;
         let length = u32::from_be_bytes(header) as usize;
         if !(1..=8 * 1024 * 1024).contains(&length) {
             return Err(IdentityDenied);
         }
         let mut bytes = vec![0; length];
-        bounded_io::read_checked_cancellable(
-            self.handle(),
-            &mut bytes,
-            end,
-            self.cancel(),
-            &mut |_| {},
-            &mut attest,
-        )?;
+        self.read(&mut bytes, end, &mut attest)?;
         live()?;
         if Instant::now() >= end {
             return Err(IdentityDenied);

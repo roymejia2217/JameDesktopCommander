@@ -17,6 +17,10 @@ use windows_service::{
 
 const SERVICE_NAME: &str = "RDesktopCommanderInteractionLauncher";
 
+#[cfg(feature = "scm-interaction-proof")]
+#[path = "windows_interaction_scm_fixture.rs"]
+pub mod fixture;
+
 fn apply_control(
     revocation: &SessionRevocation,
     control: ServiceControl,

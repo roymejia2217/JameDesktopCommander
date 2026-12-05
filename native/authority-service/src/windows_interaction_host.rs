@@ -4,6 +4,7 @@ use crate::{
     windows_bounded_pipe_io as io,
     windows_interaction_authorization::set_observation_dacl,
     windows_interaction_session::SessionRevocation,
+    windows_interaction_startup::MAX_PAYLOAD_ENTRIES,
     windows_issued_client::{CrossSessionInteractionWorker, IssuedClient},
     windows_sdk_job::SdkJob,
     windows_token, IdentityDenied,
@@ -17,7 +18,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_service::{
     service::{
@@ -35,7 +36,7 @@ use windows_sys::Win32::{
         SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
     },
     System::{
-        Pipes::GetNamedPipeServerProcessId,
+        Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe},
         Threading::{
             GetCurrentProcess, GetProcessId, OpenProcess, WaitForMultipleObjects,
             WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -73,10 +74,14 @@ fn status(state: ServiceState, exit: ServiceExitCode) -> ServiceStatus {
 /// All code and key files must be administrator-owned, exact read-only
 /// host ACL, non-reparse and single-link. No user-writable module search
 /// paths or runtime-selected entrypoint. The root remains pinned.
-fn verify_tree(root: &Path, sid: &[u8]) -> Result<File, IdentityDenied> {
+fn verify_tree(
+    root: &Path,
+    sid: &[u8],
+    mut completed: impl FnMut(u32, bool) -> Result<(), IdentityDenied>,
+) -> Result<File, IdentityDenied> {
     let root_pin = CrossSessionInteractionWorker::open_payload(root, true, sid)?;
     let mut directories = vec![(root.to_owned(), 0usize)];
-    let mut entries = 0usize;
+    let mut entries = 0u32;
     while let Some((directory, depth)) = directories.pop() {
         if depth > 64 {
             return Err(IdentityDenied);
@@ -84,7 +89,7 @@ fn verify_tree(root: &Path, sid: &[u8]) -> Result<File, IdentityDenied> {
         for entry in fs::read_dir(directory).map_err(|_| IdentityDenied)? {
             let entry = entry.map_err(|_| IdentityDenied)?;
             entries += 1;
-            if entries > 50000 {
+            if entries > MAX_PAYLOAD_ENTRIES {
                 return Err(IdentityDenied);
             }
             let ty = entry.file_type().map_err(|_| IdentityDenied)?;
@@ -96,8 +101,10 @@ fn verify_tree(root: &Path, sid: &[u8]) -> Result<File, IdentityDenied> {
             if ty.is_dir() {
                 directories.push((path, depth + 1));
             }
+            completed(entries, false)?;
         }
     }
+    completed(entries, true)?;
     Ok(root_pin)
 }
 
@@ -108,7 +115,10 @@ struct HostPayload {
     _pins: Vec<File>,
 }
 impl HostPayload {
-    fn installed(sid: &[u8]) -> Result<Self, IdentityDenied> {
+    fn installed(
+        sid: &[u8],
+        completed: impl FnMut(u32, bool) -> Result<(), IdentityDenied>,
+    ) -> Result<Self, IdentityDenied> {
         let image = std::env::current_exe().map_err(|_| IdentityDenied)?;
         let root = image.parent().ok_or(IdentityDenied)?;
         let install = root.parent().ok_or(IdentityDenied)?;
@@ -128,7 +138,7 @@ impl HostPayload {
         {
             return Err(IdentityDenied);
         }
-        let mut pins = vec![verify_tree(root, sid)?];
+        let mut pins = vec![verify_tree(root, sid, completed)?];
         let node = root.join("runtime/node.exe");
         let entry = root.join("dist/interaction-host.js");
         for file in [
@@ -261,13 +271,97 @@ fn connect_launcher(
     Ok((pipe, process))
 }
 
+fn startup_live(
+    revocation: &SessionRevocation,
+    pipe: &OwnedHandle,
+    launcher: &OwnedHandle,
+) -> Result<(), IdentityDenied> {
+    let mut available = 0u32;
+    if revocation.is_revoked()
+        || unsafe { WaitForSingleObject(launcher.as_raw_handle(), 0) } != WAIT_TIMEOUT
+        || unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        } == 0
+        || available != 0
+    {
+        return Err(IdentityDenied);
+    }
+    Ok(())
+}
+
+fn write_checkpoint(
+    pipe: &OwnedHandle,
+    revocation: &SessionRevocation,
+    marker: u8,
+    count: u32,
+) -> Result<(), IdentityDenied> {
+    if revocation.is_revoked() {
+        return Err(IdentityDenied);
+    }
+    let mut frame = [0u8; 5];
+    frame[0] = marker;
+    frame[1..].copy_from_slice(&count.to_be_bytes());
+    let event = io::event()?;
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = event.as_raw_handle();
+    let started = unsafe {
+        WriteFile(
+            pipe.as_raw_handle(),
+            frame.as_ptr(),
+            5,
+            ptr::null_mut(),
+            &mut ov,
+        )
+    };
+    if io::finish_cancellable(
+        pipe.as_handle(),
+        &mut ov,
+        started,
+        10_000,
+        Some(revocation.event()),
+        |_| {},
+    )? != frame.len()
+    {
+        return Err(IdentityDenied);
+    }
+    if revocation.is_revoked() {
+        return Err(IdentityDenied);
+    }
+    Ok(())
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum HostStage {
+    Identity = 41,
+    ProcessCustody = 42,
+    ControlReady = 43,
+    LauncherChannel = 44,
+    PayloadCustody = 45,
+    VerifiedCheckpoint = 46,
+    RuntimePreparation = 47,
+    JobCustody = 48,
+    IssuedChild = 49,
+    Resume = 50,
+    Terminal = 51,
+}
+
 fn run_host(
     handler: &ServiceStatusHandle,
     revocation: &SessionRevocation,
+    stage: &mut HostStage,
 ) -> Result<(), IdentityDenied> {
     windows_token::verify_interaction_host_current_identity().map_err(|_| IdentityDenied)?;
     let sid = windows_token::interaction_host_sid().map_err(|_| IdentityDenied)?;
     let sid_text = crate::windows_interaction_pipe::sid_string(&sid)?;
+    *stage = HostStage::ProcessCustody;
     // Seal the SCM process before the connected capability exists. The
     // virtual account is exclusive to this fixed service; its child is
     // additionally created with explicit owner-rights ACLs and job custody.
@@ -275,11 +369,37 @@ fn run_host(
         unsafe { GetCurrentProcess() },
         &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00101000;;;{sid_text})(A;;RC;;;OW)"),
     )?;
-    let payload = HostPayload::installed(&sid)?;
+    *stage = HostStage::ControlReady;
+    // The control handler is ready to accept STOP. No MCP endpoint or child
+    // exists yet; functional readiness is a separate authenticated marker.
     handler
         .set_service_status(status(ServiceState::Running, ServiceExitCode::Win32(0)))
         .map_err(|_| IdentityDenied)?;
+    *stage = HostStage::LauncherChannel;
     let (endpoint, launcher) = connect_launcher(revocation)?;
+    *stage = HostStage::PayloadCustody;
+    let mut last_report = Instant::now();
+    let mut last_count = 0;
+    let payload = HostPayload::installed(&sid, |count, final_checkpoint| {
+        startup_live(revocation, &endpoint, &launcher)?;
+        // Report only completed custody checks, never artificial timer ticks.
+        if final_checkpoint
+            || count - last_count >= 128
+            || last_report.elapsed() >= Duration::from_secs(1)
+        {
+            // 'V' is sent after the remaining fixed payload pins are checked.
+            if !final_checkpoint {
+                write_checkpoint(&endpoint, revocation, b'P', count)?;
+                last_report = Instant::now();
+            }
+            last_count = count;
+        }
+        Ok(())
+    })?;
+    *stage = HostStage::VerifiedCheckpoint;
+    startup_live(revocation, &endpoint, &launcher)?;
+    write_checkpoint(&endpoint, revocation, b'V', last_count)?;
+    *stage = HostStage::RuntimePreparation;
     let diagnostics = OpenOptions::new()
         .read(true)
         .write(true)
@@ -293,7 +413,9 @@ fn run_host(
     }
     let command = format!("\"{node}\" \"{entry}\"");
     let system = std::env::var("SystemRoot").map_err(|_| IdentityDenied)?;
+    *stage = HostStage::JobCustody;
     let job = SdkJob::new_local()?;
+    *stage = HostStage::IssuedChild;
     let mut child = IssuedClient::launch_interaction_host(
         &payload.node,
         OsStr::new(&command),
@@ -312,11 +434,13 @@ fn run_host(
         diagnostics.as_handle(),
         &job,
     )?;
+    *stage = HostStage::Resume;
+    // The child is still suspended. Recheck the actual channel as well as
+    // the retained launcher before allowing any Node code to execute.
+    startup_live(revocation, &endpoint, &launcher)?;
     drop(endpoint);
-    if revocation.is_revoked() {
-        return Err(IdentityDenied);
-    }
     child.resume()?;
+    *stage = HostStage::Terminal;
     let handles = [
         revocation.event().as_raw_handle(),
         launcher.as_raw_handle(),
@@ -357,13 +481,14 @@ pub fn run_interaction_host_service() -> Result<(), IdentityDenied> {
         _ => ServiceControlHandlerResult::NotImplemented,
     })
     .map_err(|_| IdentityDenied)?;
+    let mut stage = HostStage::Identity;
     let result = handler
         .set_service_status(status(
             ServiceState::StartPending,
             ServiceExitCode::Win32(0),
         ))
         .map_err(|_| IdentityDenied)
-        .and_then(|_| run_host(&handler, &revocation));
+        .and_then(|_| run_host(&handler, &revocation, &mut stage));
     revocation.revoke();
     let terminal = handler
         .set_service_status(status(
@@ -371,7 +496,7 @@ pub fn run_interaction_host_service() -> Result<(), IdentityDenied> {
             if result.is_ok() {
                 ServiceExitCode::Win32(0)
             } else {
-                ServiceExitCode::ServiceSpecific(41)
+                ServiceExitCode::ServiceSpecific(stage as u32)
             },
         ))
         .map_err(|_| IdentityDenied);

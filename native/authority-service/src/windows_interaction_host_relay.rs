@@ -1,9 +1,12 @@
 //! Native host relay for a single independently authorized interaction lease.
 //! No caller-selected process, filesystem authority or ambient shell access.
 use crate::{
-    windows_bounded_pipe_io as io, windows_interaction_pipe::InteractionPipe,
+    windows_bounded_pipe_io as io,
+    windows_interaction_pipe::InteractionPipe,
     windows_interaction_session::SessionRevocation,
-    windows_issued_client::AdmittedInteractionWorker, IdentityDenied,
+    windows_interaction_startup::{StartupBudget, StartupTiming},
+    windows_issued_client::AdmittedInteractionWorker,
+    IdentityDenied,
 };
 use serde::{Deserialize, Deserializer};
 use std::{
@@ -222,21 +225,15 @@ impl<'a> HostPeer<'a> {
     }
 }
 
-fn watch_liveness(
-    revocation: &SessionRevocation,
-    pins: &[OwnedHandle; 2],
-    host: &OwnedHandle,
-    seconds: u32,
-) {
+fn watch_liveness(revocation: &SessionRevocation, pins: &[OwnedHandle; 2], seconds: u32) {
     let handles = [
         revocation.event().as_raw_handle(),
         pins[0].as_raw_handle(),
         pins[1].as_raw_handle(),
-        host.as_raw_handle(),
     ];
-    // One kernel wait covers STOP/session change, both process deaths,
-    // host death and absolute lease expiry. No periodic status query.
-    unsafe { WaitForMultipleObjects(4, handles.as_ptr(), 0, seconds.saturating_mul(1000)) };
+    // Watch from before SCM startup, including while connecting or verifying
+    // payload. Host death closes the owned pipe/job; no periodic status query.
+    unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, seconds.saturating_mul(1000)) };
     revocation.revoke();
 }
 
@@ -247,41 +244,37 @@ pub(super) fn serve(
     worker: &mut AdmittedInteractionWorker,
     revocation: &SessionRevocation,
 ) -> Result<(), IdentityDenied> {
+    let seconds = worker.remaining_seconds()?;
+    let ceiling = Instant::now()
+        .checked_add(Duration::from_secs(u64::from(seconds)))
+        .ok_or(IdentityDenied)?;
+    let pins = worker.liveness_pins()?;
     let worker = RefCell::new(worker);
-    with_owned_host(
-        revocation,
-        || worker.borrow().check_live(),
-        |pipe, peer| {
-            let pins = worker.borrow().liveness_pins()?;
-            let seconds = worker.borrow().remaining_seconds()?;
-            std::thread::scope(|scope| {
-                let host = &peer.process;
-                let pins = &pins;
-                scope.spawn(move || watch_liveness(revocation, pins, host, seconds));
-                let outcome: Result<(), IdentityDenied> = (|| loop {
-                    worker.borrow().check_live()?;
-                    peer.check()?;
-                    let end = Instant::now()
-                        .checked_add(Duration::from_secs(u64::from(
-                            worker.borrow().remaining_seconds()?,
-                        )))
-                        .ok_or(IdentityDenied)?;
-                    relay_once(
-                        pipe,
-                        end,
-                        || peer.after_read(pipe),
-                        || {
-                            peer.check()?;
-                            worker.borrow().check_live()
-                        },
-                        |request| worker.borrow_mut().exchange_semantic(request),
-                    )?;
-                })();
-                revocation.revoke();
-                outcome
-            })
-        },
-    )
+    std::thread::scope(|scope| {
+        let pins = &pins;
+        scope.spawn(move || watch_liveness(revocation, pins, seconds));
+        let result = with_owned_host(
+            revocation,
+            ceiling,
+            || worker.borrow().check_live(),
+            |pipe, peer| loop {
+                worker.borrow().check_live()?;
+                peer.check()?;
+                relay_once(
+                    pipe,
+                    ceiling,
+                    || peer.after_read(pipe),
+                    || {
+                        peer.check()?;
+                        worker.borrow().check_live()
+                    },
+                    |request| worker.borrow_mut().exchange_semantic(request),
+                )?;
+            },
+        );
+        revocation.revoke();
+        result
+    })
 }
 
 // Shared ownership boundary. Only the fixed, gated non-release fixture may
@@ -289,6 +282,7 @@ pub(super) fn serve(
 // a real operator-admitted worker.
 fn with_owned_host(
     revocation: &SessionRevocation,
+    ceiling: Instant,
     live: impl Fn() -> Result<(), IdentityDenied>,
     serve: impl FnOnce(&InteractionPipe, &HostPeer<'_>) -> Result<(), IdentityDenied>,
 ) -> Result<(), IdentityDenied> {
@@ -338,10 +332,11 @@ fn with_owned_host(
     pipe.bind_revocation(revocation.clone());
     live()?;
     // No startup or adoption before the operator's admitted worker exists.
+    let mut budget = StartupBudget::new(Instant::now(), ceiling, StartupTiming::default())?;
     service.start::<&OsStr>(&[]).map_err(|_| IdentityDenied)?;
     let mut pinned_host = None;
     let result = (|| {
-        let startup_end = io::deadline(Duration::from_secs(15))?;
+        let startup_end = budget.deadline(Instant::now())?;
         io::connect_cancellable(pipe.handle(), startup_end, Some(revocation.event()))?;
         let peer = HostPeer::capture(&service, sid)?;
         pinned_host = Some(
@@ -358,11 +353,11 @@ fn with_owned_host(
         live()?;
         peer.check()?;
         pipe.write(b"A", startup_end)?;
-        let mut ready = [0; 1];
-        pipe.read(&mut ready, startup_end, &mut || peer.after_read(&pipe))?;
-        if ready != *b"R" {
-            return Err(IdentityDenied);
-        }
+        // Connection and custody are separate stages, both bounded by the
+        // original lease. A slow SCM launch does not consume the entire
+        // initial inactivity window of the next stage.
+        budget = StartupBudget::new(Instant::now(), ceiling, StartupTiming::default())?;
+        await_startup_ready(&pipe, &mut budget, || peer.after_read(&pipe), &live)?;
         live()?;
         serve(&pipe, &peer)
     })();
@@ -374,39 +369,44 @@ fn with_owned_host(
     result.and(cleanup)
 }
 
+fn await_startup_ready(
+    pipe: &InteractionPipe,
+    budget: &mut StartupBudget,
+    mut attest: impl FnMut() -> Result<(), IdentityDenied>,
+    live: impl Fn() -> Result<(), IdentityDenied>,
+) -> Result<(), IdentityDenied> {
+    loop {
+        live()?;
+        let end = budget.deadline(Instant::now())?;
+        let mut marker = [0; 1];
+        pipe.read(&mut marker, end, &mut attest)?;
+        live()?;
+        match marker[0] {
+            b'P' | b'V' => {
+                let mut count = [0; 4];
+                pipe.read(&mut count, end, &mut attest)?;
+                live()?;
+                budget.progress(Instant::now(), u32::from_be_bytes(count), marker[0] == b'V')?;
+            }
+            b'R' => return budget.ready(Instant::now()),
+            _ => return Err(IdentityDenied),
+        }
+    }
+}
+
 fn stop_owned_host(service: &Service, host: Option<&OwnedHandle>) -> Result<(), IdentityDenied> {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    // Cleanup has its own bounded safety budget, not an extension of access.
+    let end = Instant::now()
+        .checked_add(StartupTiming::default().max_idle)
+        .ok_or(IdentityDenied)?;
+    crate::windows_interaction_startup::retire_service(service, end)?;
     if let Some(host) = host {
-        if unsafe { WaitForSingleObject(host.as_raw_handle(), 5000) } == WAIT_OBJECT_0
-            && service
-                .query_status()
-                .map_err(|_| IdentityDenied)?
-                .current_state
-                == ServiceState::Stopped
+        if unsafe { WaitForSingleObject(host.as_raw_handle(), io::remaining(end)?) }
+            != WAIT_OBJECT_0
         {
-            return Ok(());
-        }
-    }
-    if service
-        .query_status()
-        .map_err(|_| IdentityDenied)?
-        .current_state
-        != ServiceState::Stopped
-    {
-        service.stop().map_err(|_| IdentityDenied)?;
-    }
-    if let Some(host) = host {
-        if unsafe { WaitForSingleObject(host.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
             return Err(IdentityDenied);
         }
-    }
-    if service
-        .query_status()
-        .map_err(|_| IdentityDenied)?
-        .current_state
-        != ServiceState::Stopped
-    {
-        return Err(IdentityDenied);
     }
     Ok(())
 }
@@ -420,6 +420,7 @@ pub(super) fn serve_denial_fixture(
 ) -> Result<(), IdentityDenied> {
     with_owned_host(
         revocation,
+        Instant::now() + Duration::from_secs(120),
         || {
             if revocation.is_revoked() {
                 Err(IdentityDenied)

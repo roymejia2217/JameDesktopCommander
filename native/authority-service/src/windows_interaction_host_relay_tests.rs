@@ -257,3 +257,164 @@ fn local_inherited_duplex_host_reaches_native_relay_and_retires() {
     drop(diagnostics);
     println!("T011_WINDOWS_INHERITED_INTERACTION_HOST_RELAY_PASS_NONRELEASE");
 }
+
+#[test]
+fn startup_budget_extends_only_on_verified_progress_with_absolute_ceiling() {
+    use super::super::windows_interaction_startup::{StartupBudget, StartupTiming};
+    let now = Instant::now();
+    let ceiling = now + Duration::from_secs(100);
+    let timing = StartupTiming::default();
+    let mut budget = StartupBudget::new(now, ceiling, timing).unwrap();
+    let first = budget.deadline(now).unwrap();
+    let late = now + Duration::from_secs(20);
+    budget.progress(late, 128, false).unwrap();
+    assert!(budget.deadline(late).unwrap() > first);
+    assert!(budget.progress(late, 128, false).is_err());
+    assert!(budget.progress(late, 127, false).is_err());
+    assert!(budget.ready(late).is_err());
+    let next = late + Duration::from_secs(40);
+    budget.progress(next, 256, false).unwrap();
+    assert_eq!(budget.deadline(next).unwrap(), ceiling);
+    budget.progress(next, 256, true).unwrap();
+    assert!(budget.progress(next, 257, false).is_err());
+    assert!(budget.ready(ceiling).is_err());
+    budget.ready(next).unwrap();
+    assert!(budget.ready(next).is_err());
+}
+
+#[test]
+fn startup_budget_never_revives_a_stalled_session() {
+    use super::super::windows_interaction_startup::{StartupBudget, StartupTiming};
+    let now = Instant::now();
+    let mut budget = StartupBudget::new(
+        now,
+        now + Duration::from_secs(120),
+        StartupTiming::default(),
+    )
+    .unwrap();
+    let expired = budget.deadline(now).unwrap();
+    assert!(budget.progress(expired, 128, false).is_err());
+    assert!(budget.deadline(expired).is_err());
+}
+
+#[test]
+fn startup_wire_requires_verified_payload_and_respects_cancellation() {
+    for (frames, allowed, cancel) in [
+        (vec![b'P', 0, 0, 0, 1, b'V', 0, 0, 0, 1, b'R'], true, false),
+        (vec![b'R'], false, false),
+        (vec![b'P', 0, 0, 0, 1, b'P', 0, 0, 0, 1], false, false),
+        (vec![b'V', 0, 0, 0, 1, b'R'], false, true),
+    ] {
+        let name = format!(
+            r"\\.\pipe\RDC-410-startup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let revocation = SessionRevocation::new(1).unwrap();
+        let mut pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
+        pipe.bind_revocation(revocation.clone());
+        let child = thread::spawn(move || {
+            let mut client = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                .open(name)
+                .unwrap();
+            client.write_all(&frames).unwrap();
+            assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
+        });
+        io::connect_cancellable(
+            pipe.handle(),
+            io::deadline(Duration::from_secs(3)).unwrap(),
+            Some(revocation.event()),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let mut budget =
+            StartupBudget::new(now, now + Duration::from_secs(3), StartupTiming::default())
+                .unwrap();
+        if cancel {
+            revocation.revoke();
+        }
+        let result = await_startup_ready(
+            &pipe,
+            &mut budget,
+            || Ok(()),
+            || {
+                if revocation.is_revoked() {
+                    Err(IdentityDenied)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result.is_ok(), allowed);
+        drop(pipe);
+        child.join().unwrap();
+    }
+}
+
+#[test]
+fn cancellation_after_verified_progress_retires_startup_without_ready_marker() {
+    let name = format!(
+        r"\\.\pipe\RDC-410-startup-cancel-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let revocation = SessionRevocation::new(1).unwrap();
+    let mut pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
+    pipe.bind_revocation(revocation.clone());
+    let (verified, verification) = std::sync::mpsc::channel();
+    let cancel = revocation.clone();
+    let child = thread::spawn(move || {
+        let mut client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(name)
+            .unwrap();
+        client.write_all(&[b'P', 0, 0, 0, 1]).unwrap();
+        verification.recv_timeout(Duration::from_secs(3)).unwrap();
+        cancel.revoke();
+        assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
+    });
+    io::connect_cancellable(
+        pipe.handle(),
+        io::deadline(Duration::from_secs(3)).unwrap(),
+        Some(revocation.event()),
+    )
+    .unwrap();
+    let now = Instant::now();
+    let mut budget =
+        StartupBudget::new(now, now + Duration::from_secs(30), StartupTiming::default()).unwrap();
+    let mut read_count = 0;
+    let result = await_startup_ready(
+        &pipe,
+        &mut budget,
+        || {
+            read_count += 1;
+            if read_count == 2 {
+                verified.send(()).unwrap();
+            }
+            Ok(())
+        },
+        || {
+            if revocation.is_revoked() {
+                Err(IdentityDenied)
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(result.is_err());
+    assert!(revocation.is_revoked());
+    assert!(now.elapsed() < Duration::from_secs(5));
+    drop(pipe);
+    child.join().unwrap();
+}

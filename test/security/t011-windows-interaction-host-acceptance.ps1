@@ -157,7 +157,27 @@ try {
     }
     if (!$created) { throw 'E_HOST_EVENT_COLLISION' }
     Invoke-Sc @('start',$launcher,'host-relay',$identity.User.Value,$id)
-    if (!$ready.WaitOne([TimeSpan]::FromSeconds(45))) {
+    # Wait on authenticated readiness OR the retained launcher's exit.
+    # A terminal rejection must not burn the entire fixture watchdog.
+    $launcherState = Get-CimInstance Win32_Service -Filter "Name='$launcher'"
+    $launcherProcess = $null
+    $exitWait = $null
+    $signalled = -1
+    try {
+        if ($launcherState.ProcessId -gt 0) {
+            $launcherProcess = Get-Process -Id $launcherState.ProcessId -ErrorAction SilentlyContinue
+            if ($launcherProcess) {
+                if ($launcherProcess.Path -ine $launcherExe) { throw 'E_LAUNCHER_PROCESS_ORIGIN' }
+                $exitWait = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset)
+                $exitWait.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($launcherProcess.Handle,$false)
+                $signalled = [Threading.WaitHandle]::WaitAny(@($ready,$exitWait),[TimeSpan]::FromSeconds(190))
+            }
+        }
+    } finally {
+        if ($exitWait) { $exitWait.Dispose() }
+        if ($launcherProcess) { $launcherProcess.Dispose() }
+    }
+    if ($signalled -ne 0) {
         Get-CimInstance Win32_Service | Where-Object { $_.Name -in @($launcher,$hostService) } | Select-Object Name,State,ExitCode,ServiceSpecificExitCode | Format-Table | Out-String | Write-Output
         throw 'E_HOST_READY'
     }
@@ -190,6 +210,16 @@ try {
     if ($ready) { $ready.Dispose() }
     Remove-Item Env:JDC_T011_RELAY_PKI -ErrorAction SilentlyContinue
 }
+if ($cleanupFailure) {
+    if ($failure) { Write-Output ('HOST_FIXTURE_PRIMARY_FAILURE=' + $failure.FullyQualifiedErrorId) }
+    throw $cleanupFailure
+}
+foreach ($owned in @(@{Name=$launcher;Created=$createdLauncher},@{Name=$hostService;Created=$createdHost})) {
+    if ($owned.Created -and ((Get-Service -Name $owned.Name -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $owned.Name)))) {
+        throw 'E_HOST_SERVICE_RESIDUE'
+    }
+}
+if ($createdStage -and (Test-Path -LiteralPath $stage)) { throw 'E_HOST_STAGE_RESIDUE' }
 if ($failure) { throw $failure }
-if ($cleanupFailure) { throw $cleanupFailure }
 Write-Output 'T011_WINDOWS_RESTRICTED_INTERACTION_HOST_CLEANUP_PASS_NONRELEASE'

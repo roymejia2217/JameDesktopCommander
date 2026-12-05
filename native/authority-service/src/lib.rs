@@ -107,6 +107,8 @@ pub mod windows_interaction_host;
 mod windows_interaction_host_relay;
 #[cfg(windows)]
 mod windows_interaction_pipe;
+#[cfg(windows)]
+mod windows_interaction_startup;
 
 #[cfg(windows)]
 mod windows_bounded_pipe_io;

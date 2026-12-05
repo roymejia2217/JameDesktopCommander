@@ -316,6 +316,7 @@ fn startup_wire_requires_verified_payload_and_respects_cancellation() {
         let revocation = SessionRevocation::new(1).unwrap();
         let mut pipe = InteractionPipe::create_raw(&name, std::ptr::null()).unwrap();
         pipe.bind_revocation(revocation.clone());
+        let (queued, queued_receipt) = std::sync::mpsc::channel();
         let child = thread::spawn(move || {
             let mut client = OpenOptions::new()
                 .read(true)
@@ -324,6 +325,7 @@ fn startup_wire_requires_verified_payload_and_respects_cancellation() {
                 .open(name)
                 .unwrap();
             client.write_all(&frames).unwrap();
+            queued.send(()).unwrap();
             assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
         });
         io::connect_cancellable(
@@ -336,6 +338,9 @@ fn startup_wire_requires_verified_payload_and_respects_cancellation() {
         let mut budget =
             StartupBudget::new(now, now + Duration::from_secs(3), StartupTiming::default())
                 .unwrap();
+        // Establish that the complete frame is actually queued before testing
+        // revocation. Otherwise the sender can race the intended pipe closure.
+        queued_receipt.recv_timeout(Duration::from_secs(3)).unwrap();
         if cancel {
             revocation.revoke();
         }

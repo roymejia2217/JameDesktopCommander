@@ -1161,49 +1161,6 @@ mod interactive_worker_token_tests {
             0
         );
         let token = open_current_process_token().unwrap();
-        use windows_sys::Win32::Security::{
-            TokenElevation, TokenOwner, TokenSessionId, TokenUIAccess, TOKEN_OWNER,
-        };
-        let token_session: u32 = query(token.0, TokenSessionId).unwrap().fixed().unwrap();
-        let elevation = query_worker_flag(token.0, TokenElevation).expect("fixed elevation query");
-        let ui_access = query_worker_flag(token.0, TokenUIAccess).expect("fixed UIAccess query");
-        let user_info = query(token.0, TokenUser).unwrap();
-        let user: TOKEN_USER = user_info.fixed().unwrap();
-        let owner_info = query(token.0, TokenOwner).unwrap();
-        let owner: TOKEN_OWNER = owner_info.fixed().unwrap();
-        eprintln!("WORKER_TOKEN_OBSERVATION session_match={} elevated={} ui_access={} medium_integrity={} owner_matches_user={}",
-            token_session == session, elevation != 0, ui_access != 0,
-            (0x2000..0x3000).contains(&integrity_rid(&query(token.0, TokenIntegrityLevel).unwrap()).unwrap()),
-            user_info.sid(user.User.Sid).unwrap() == owner_info.sid(owner.Owner).unwrap());
-        let groups = query(token.0, TokenGroups).unwrap();
-        for group in groups.sid_groups().unwrap() {
-            let checked = groups.copied_sid_group(group).unwrap();
-            if unsafe {
-                IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0
-                    || IsWellKnownSid(group.Sid, WinLocalSystemSid) != 0
-            } {
-                eprintln!(
-                    "WORKER_ELEVATED_GROUP enabled={}",
-                    checked.attributes & 4 != 0
-                );
-            }
-        }
-        let (slots, _) =
-            native_privilege_records(&query(token.0, TokenPrivileges).unwrap()).unwrap();
-        for slot in slots {
-            let mut buf = [0u16; 256];
-            let mut chars = buf.len() as u32;
-            if unsafe {
-                LookupPrivilegeNameW(ptr::null(), &slot.Luid, buf.as_mut_ptr(), &mut chars)
-            } != 0
-            {
-                eprintln!(
-                    "WORKER_PRIVILEGE {} enabled={}",
-                    String::from_utf16_lossy(&buf[..chars as usize]),
-                    slot.Attributes & 2 != 0
-                );
-            }
-        }
         let expected = observe_interactive_worker_token(token.0, session).unwrap();
         assert!(observe_interactive_worker_token(token.0, session).unwrap() == expected);
         assert!(observe_interactive_worker_token(token.0, session.saturating_add(1)).is_err());

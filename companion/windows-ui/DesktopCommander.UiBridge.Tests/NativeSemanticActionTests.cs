@@ -24,11 +24,13 @@ public sealed class NativeSemanticActionTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     [TestCategory("InteractiveDesktop")]
-    [Timeout(30000, CooperativeCancellation = true)]
-    public async Task RealProviderInvokesAndSetsValueWithoutCoordinateInput()
+    [Timeout(90000, CooperativeCancellation = true)]
+    public async Task RealProviderInvokesAndSetsValueWithoutCoordinateInput(bool officialTunnel)
     {
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(70));
         var cancellationToken = cancellation.Token;
         Assert.IsTrue(Environment.UserInteractive, "An interactive test session is required.");
         var ready = new TaskCompletionSource<(Form Window, nint Root, nint Foreign)>(
@@ -41,7 +43,10 @@ public sealed class NativeSemanticActionTests
         {
             try
             {
-                using var form = new TestForm { Text = "RDC semantic action test fixture", Width = 380, Height = 275 };
+                using Form form = officialTunnel ? new Form() : new TestForm();
+                form.Text = "RDC semantic action test fixture";
+                form.Width = 380;
+                form.Height = 275;
                 var button = new Button { Text = "Fixture action", Left = 8, Top = 8, Width = 140 };
                 var edit = new TextBox { AccessibleName = "Fixture text", Left = 8, Top = 42, Width = 180 };
                 var password = new TextBox { AccessibleName = "Fixture protected", Left = 8, Top = 76, Width = 180, UseSystemPasswordChar = true };
@@ -91,12 +96,17 @@ public sealed class NativeSemanticActionTests
                 Assert.IsFalse(capture.Snapshot.Elements.Any(element => element.Name == "Foreign fixture button"));
                 return owner.PublishCapture(capture);
             }
+            using var selectedOwner = officialTunnel
+                ? new SemanticWindowActionOwner(System.Diagnostics.Process.GetCurrentProcess(), fixture.Root,
+                    () => !cancellationToken.IsCancellationRequested, TimeProvider.System)
+                : null;
             // Launch only the checked-in SDK acceptance client. All control
             // targets are owned by this disposable WinForms test process.
             var repo = new DirectoryInfo(AppContext.BaseDirectory);
             while (repo is not null && !File.Exists(Path.Combine(repo.FullName, "package.json"))) repo = repo.Parent;
             Assert.IsNotNull(repo, "Repository root not found.");
-            var script = Path.Combine(repo.FullName, "test", "fixtures", "scoped-computer-native-client.mjs");
+            var script = Path.Combine(repo.FullName, "test", "fixtures",
+                officialTunnel ? "scoped-computer-official-client.mjs" : "scoped-computer-native-client.mjs");
             Assert.IsTrue(File.Exists(script));
             var config = Directory.CreateTempSubdirectory("rdc-ui-acceptance-");
             try
@@ -116,26 +126,26 @@ public sealed class NativeSemanticActionTests
                 var stderr = child.StandardError.ReadToEndAsync(cancellationToken);
                 try
                 {
-                    var protocol = new SemanticActionProtocol(Inspect, owner.Execute);
+                    var protocol = selectedOwner?.CreateProtocol() ?? new SemanticActionProtocol(Inspect, owner.Execute);
                     new SemanticActionStream(protocol).Serve(child.StandardOutput.BaseStream, child.StandardInput.BaseStream, cancellationToken);
-                    await child.WaitForExitAsync(cancellationToken);
-                    await stderr;
-                    Assert.AreEqual(0, child.ExitCode, "The real SDK client did not complete its semantic action contract.");
+                    child.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
+                    var diagnostic = stderr.GetAwaiter().GetResult();
+                    Assert.AreEqual(0, child.ExitCode, "The real SDK client did not complete its semantic action contract: " + diagnostic);
                 }
                 finally
                 {
                     if (!child.HasExited)
                     {
                         child.Kill(entireProcessTree: true);
-                        await child.WaitForExitAsync(CancellationToken.None);
+                        child.WaitForExitAsync(CancellationToken.None).GetAwaiter().GetResult();
                     }
                 }
             }
             finally { config.Delete(recursive: true); }
-            await clicked.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
-            Assert.AreEqual("RDC fixture text", await changed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
-            Assert.IsTrue(await checkedValue.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
-            Assert.AreEqual("Fixture option B", await selectedValue.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
+            clicked.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).GetAwaiter().GetResult();
+            Assert.AreEqual("RDC fixture text", changed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).GetAwaiter().GetResult());
+            Assert.IsTrue(checkedValue.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).GetAwaiter().GetResult());
+            Assert.AreEqual("Fixture option B", selectedValue.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).GetAwaiter().GetResult());
         }
         finally
         {

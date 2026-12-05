@@ -76,7 +76,11 @@ fn sid_string(bytes: &[u8]) -> Result<String, IdentityDenied> {
     Ok(text)
 }
 
-pub(super) struct InteractionPipe(OwnedHandle);
+pub(super) struct InteractionPipe {
+    handle: OwnedHandle,
+    started: std::cell::Cell<bool>,
+    ready: std::cell::Cell<bool>,
+}
 impl InteractionPipe {
     pub(super) fn create(id: &str, worker_sid: &[u8]) -> Result<Self, IdentityDenied> {
         let name = channel_name(id)?;
@@ -133,11 +137,15 @@ impl InteractionPipe {
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(IdentityDenied);
         }
-        Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+        Ok(Self {
+            handle: unsafe { OwnedHandle::from_raw_handle(raw) },
+            started: false.into(),
+            ready: false.into(),
+        })
     }
 
     pub(super) fn handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
-        self.0.as_handle()
+        self.handle.as_handle()
     }
 
     /// One startup exchange under an absolute deadline; callers must drop
@@ -148,6 +156,9 @@ impl InteractionPipe {
         mut attest: impl FnMut() -> Result<(), IdentityDenied>,
         mut live: impl FnMut() -> Result<(), IdentityDenied>,
     ) -> Result<(), IdentityDenied> {
+        if self.started.replace(true) {
+            return Err(IdentityDenied);
+        }
         let end = bounded_io::deadline(Duration::from_secs(5))?;
         live()?;
         bounded_io::connect(self.handle(), end)?;
@@ -163,7 +174,59 @@ impl InteractionPipe {
         if ack != *b"A" || Instant::now() >= end {
             return Err(IdentityDenied);
         }
-        live()
+        live()?;
+        self.ready.set(true);
+        Ok(())
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready.get()
+    }
+
+    /// One bounded exchange over the already admitted private worker.
+    /// Any transport or attestation failure after entry retires the channel;
+    /// callers must treat an action's outcome as unknown and never replay it.
+    pub(super) fn roundtrip(
+        &self,
+        request: &[u8],
+        mut attest: impl FnMut() -> Result<(), IdentityDenied>,
+        mut live: impl FnMut() -> Result<(), IdentityDenied>,
+    ) -> Result<Vec<u8>, IdentityDenied> {
+        if !self.ready.replace(false) || !(1..=32 * 1024).contains(&request.len()) {
+            return Err(IdentityDenied);
+        }
+        let end = bounded_io::deadline(Duration::from_secs(15))?;
+        live()?;
+        let mut frame = Vec::with_capacity(4 + request.len());
+        frame.extend_from_slice(&(request.len() as u32).to_be_bytes());
+        frame.extend_from_slice(request);
+        for chunk in frame.chunks(16 * 1024) {
+            live()?;
+            write_chunk(self.handle(), chunk, bounded_io::remaining(end)?)?;
+        }
+        let mut header = [0; 4];
+        bounded_io::read_checked(self.handle(), &mut header, end, &mut |_| {}, &mut attest)?;
+        let length = u32::from_be_bytes(header) as usize;
+        if !(1..=8 * 1024 * 1024).contains(&length) {
+            return Err(IdentityDenied);
+        }
+        let mut bytes = vec![0; length];
+        bounded_io::read_checked(self.handle(), &mut bytes, end, &mut |_| {}, &mut attest)?;
+        live()?;
+        if Instant::now() >= end {
+            return Err(IdentityDenied);
+        }
+        let reply: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| IdentityDenied)?;
+        match reply.get("status").and_then(serde_json::Value::as_str) {
+            Some(
+                "snapshot" | "applied" | "invalidRequest" | "staleSnapshot" | "denied"
+                | "unsupported" | "cancelled",
+            ) => self.ready.set(true),
+            Some("outcomeUnknown") => {}
+            _ => return Err(IdentityDenied),
+        }
+        Ok(bytes)
     }
 }
 

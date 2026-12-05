@@ -81,3 +81,95 @@ fn real_pipe_bootstrap_authenticates_before_grant_and_requires_exact_ack() {
         child.join().unwrap();
     }
 }
+
+#[test]
+fn admitted_pipe_roundtrip_is_bounded_and_terminal_after_unattested_reply() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!(r"\\.\pipe\RDC-410-roundtrip-{}-{stamp}", std::process::id());
+    let pipe = InteractionPipe::create_raw(&name, ptr::null()).unwrap();
+    let grant = grant_bytes(42, 123, 256, 60).unwrap();
+    let request = br#"{"method":"inspect","maxDepth":3,"maxElements":20}"#;
+    let response = br#"{"status":"denied"}"#;
+    let child = thread::spawn(move || {
+        let mut client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(name)
+            .unwrap();
+        client.write_all(b"R").unwrap();
+        let mut received = [0; 28];
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(received, grant);
+        client.write_all(b"A").unwrap();
+        for _ in 0..2 {
+            let mut header = [0; 4];
+            client.read_exact(&mut header).unwrap();
+            let mut input = vec![0; u32::from_be_bytes(header) as usize];
+            client.read_exact(&mut input).unwrap();
+            assert_eq!(input, request);
+            client
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            client.write_all(response).unwrap();
+        }
+        assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
+    });
+    pipe.exchange(&grant, || Ok(()), || Ok(())).unwrap();
+    assert_eq!(
+        pipe.roundtrip(request, || Ok(()), || Ok(())).unwrap(),
+        response
+    );
+    assert!(pipe
+        .roundtrip(request, || Err(IdentityDenied), || Ok(()))
+        .is_err());
+    assert!(pipe.roundtrip(request, || Ok(()), || Ok(())).is_err());
+    drop(pipe);
+    child.join().unwrap();
+}
+
+#[test]
+fn unknown_outcome_retires_the_channel_without_replay() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!(r"\\.\pipe\RDC-410-unknown-{}-{stamp}", std::process::id());
+    let pipe = InteractionPipe::create_raw(&name, ptr::null()).unwrap();
+    let grant = grant_bytes(42, 123, 256, 60).unwrap();
+    let request = br#"{"method":"act","snapshotId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","elementId":"e1","kind":"invoke"}"#;
+    let response = br#"{"status":"outcomeUnknown"}"#;
+    let child = thread::spawn(move || {
+        let mut client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(name)
+            .unwrap();
+        client.write_all(b"R").unwrap();
+        let mut received = [0; 28];
+        client.read_exact(&mut received).unwrap();
+        client.write_all(b"A").unwrap();
+        let mut header = [0; 4];
+        client.read_exact(&mut header).unwrap();
+        let mut input = vec![0; u32::from_be_bytes(header) as usize];
+        client.read_exact(&mut input).unwrap();
+        assert_eq!(input, request);
+        client
+            .write_all(&(response.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(response).unwrap();
+        assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
+    });
+    pipe.exchange(&grant, || Ok(()), || Ok(())).unwrap();
+    assert_eq!(
+        pipe.roundtrip(request, || Ok(()), || Ok(())).unwrap(),
+        response
+    );
+    assert!(pipe.roundtrip(request, || Ok(()), || Ok(())).is_err());
+    drop(pipe);
+    child.join().unwrap();
+}

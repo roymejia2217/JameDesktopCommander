@@ -643,6 +643,20 @@ pub struct AdmittedInteractionWorker {
     selected: OwnedHandle,
 }
 impl AdmittedInteractionWorker {
+    /// For the protected control plane only. A failed roundtrip after entry
+    /// has unknown outcome; revoke and stop the worker, never retry.
+    pub fn exchange_semantic(&mut self, request: &[u8]) -> Result<Vec<u8>, IdentityDenied> {
+        let result = self.owner.pipe.roundtrip(
+            request,
+            || self.owner.verify_after_read(self.owner.pipe.handle()),
+            || self.check_live(),
+        );
+        if result.is_err() || !self.owner.pipe.is_ready() {
+            self.owner.revoke();
+        }
+        result
+    }
+
     pub fn check_live(&self) -> Result<(), IdentityDenied> {
         self.owner
             .peer

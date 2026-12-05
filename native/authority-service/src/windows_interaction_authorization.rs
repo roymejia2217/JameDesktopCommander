@@ -673,6 +673,11 @@ pub struct OperatorWindowSelection {
     pub channel: [u8; 16],
 }
 impl OperatorWindowSelection {
+    /// Validate the exact wire bounds before asking an operator to approve.
+    pub fn validate(&self) -> Result<(), IdentityDenied> {
+        self.encode().map(|_| ())
+    }
+
     fn encode(&self) -> Result<[u8; REQUEST_BYTES], IdentityDenied> {
         let mut frame = [0; REQUEST_BYTES];
         frame[..4].copy_from_slice(b"RDO1");

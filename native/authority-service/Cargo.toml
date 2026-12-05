@@ -52,6 +52,10 @@ path = "src/windows_interaction_launcher_main.rs"
 name = "rdc-interaction-host"
 path = "src/windows_interaction_host_main.rs"
 
+[[bin]]
+name = "rdc-interaction-operator"
+path = "src/windows_interaction_operator_main.rs"
+
 # Opt-in non-release fixtures.
 [features]
 scm-interaction-proof = []

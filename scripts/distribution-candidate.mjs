@@ -28,11 +28,14 @@ const permittedRootFiles = new Set([
 ]);
 
 // One required-payload contract for the builder and the independent verifier.
-function requiredCandidatePaths(runtimeExecutable) {
+const fuzzyKernelPaths = ['dist/tools/fuzzy-kernel/fuzzy_kernel.cjs', 'dist/tools/fuzzy-kernel/fuzzy_kernel_bg.wasm'];
+
+function requiredCandidatePaths(runtimeExecutable, fuzzyKernel = false) {
   return [
     runtimeExecutable, 'NODE-LICENSE', 'LICENSE', 'package.json',
     'package-lock.json', 'dist/index.js',
     'dist/npm-scripts/verify-ripgrep.js', 'dist/build-provenance.json',
+    ...(fuzzyKernel ? fuzzyKernelPaths : []),
   ];
 }
 
@@ -149,7 +152,7 @@ async function validatedSource(source, sourceCommit) {
   return { source: absolute, pkg };
 }
 
-export async function buildCandidate({ source, destination, nodeExecutable, nodeLicense, target, sourceCommit, runId, attempt, nativeAddon }) {
+export async function buildCandidate({ source, destination, nodeExecutable, nodeLicense, target, sourceCommit, runId, attempt, nativeAddon, fuzzyKernel = false }) {
   validTarget(target);
   assert.match(sourceCommit, shaPattern);
   assert.match(String(runId), /^[0-9]+$/);
@@ -185,7 +188,7 @@ export async function buildCandidate({ source, destination, nodeExecutable, node
 
   const files = await scanRegularFiles(destination, target, nativeAddon !== undefined);
   assert.ok(files.length > 100, 'Candidate has an unexpectedly small runtime payload');
-  for (const mandatory of requiredCandidatePaths(binary)) {
+  for (const mandatory of requiredCandidatePaths(binary, fuzzyKernel)) {
     assert.ok(files.some(file => file.path === mandatory), 'Missing required runtime file');
   }
   const manifest = {
@@ -199,6 +202,7 @@ export async function buildCandidate({ source, destination, nodeExecutable, node
     entrypoint: 'dist/index.js',
     runtimeExecutable: binary,
     ...(nativeAddon === undefined ? {} : { nativeCapabilityAddon: nativeAddonName }),
+    ...(fuzzyKernel ? { fuzzyKernel: 'rust-wasm-v1' } : {}),
     fileCount: files.length,
     files,
   };
@@ -206,7 +210,7 @@ export async function buildCandidate({ source, destination, nodeExecutable, node
   return manifest;
 }
 
-export async function verifyCandidate({ destination, target, sourceCommit, runId, attempt, nativeAddon }) {
+export async function verifyCandidate({ destination, target, sourceCommit, runId, attempt, nativeAddon, fuzzyKernel = false }) {
   validTarget(target);
   const manifest = JSON.parse(await readFile(join(destination, manifestName), 'utf8'));
   assert.equal(manifest.schemaVersion, 1);
@@ -227,12 +231,13 @@ export async function verifyCandidate({ destination, target, sourceCommit, runId
     assert.equal(manifest.nativeCapabilityAddon, undefined,
       'Native addon must never be silently added to an unapproved candidate');
   }
+  assert.equal(manifest.fuzzyKernel, fuzzyKernel ? 'rust-wasm-v1' : undefined, 'WASM kernel manifest mismatch');
   assert.ok(Array.isArray(manifest.files) && manifest.fileCount === manifest.files.length);
   for (const record of manifest.files) {
     assert.ok(safeRelative(record.path) && Number.isSafeInteger(record.byteLength) &&
       record.byteLength >= 0 && digestPattern.test(record.sha256), 'Invalid manifest file entry');
   }
-  for (const mandatory of requiredCandidatePaths(manifest.runtimeExecutable)) {
+  for (const mandatory of requiredCandidatePaths(manifest.runtimeExecutable, fuzzyKernel)) {
     assert.ok(manifest.files.some(file => file.path === mandatory), 'Missing required runtime file');
   }
   const observed = await scanRegularFiles(destination, target, nativeAddon !== undefined);
@@ -277,6 +282,20 @@ export async function smokeCandidate(destination, manifest) {
     runTool(executable, ['-e', nativeSmoke, join(destination, nativeAddonName)], destination);
   }
   assert.equal(runTool(executable, ['--version'], destination), manifest.nodeVersion);
+  if (manifest.fuzzyKernel === 'rust-wasm-v1') {
+    const check = [
+      "import { tryRustFuzzySearch } from './dist/tools/fuzzySearchWasm.js';",
+      "import { runFuzzySearch } from './dist/tools/fuzzySearchCore.js';",
+      "import assert from 'node:assert/strict';",
+      "const text = 'header\\r\\nabcdefghijklmnop\\r\\nfooter';",
+      "const query = 'abcdefghijklmnox';",
+      "const actual = tryRustFuzzySearch(text, query);",
+      "assert.ok(actual);",
+      "assert.deepEqual(actual.result, runFuzzySearch(text, query).result);",
+      "assert.equal(actual.result.distance, 1);",
+    ].join('\n');
+    runTool(executable, ['--input-type=module', '--eval', check], destination);
+  }
   runTool(executable, ['--check', join(destination, 'dist/index.js')], destination);
   const script = [
     "import { getRipgrepPath } from './dist/utils/ripgrep-resolver.js';",
@@ -380,6 +399,7 @@ async function main() {
     sourceCommit: process.env.JDC_CANDIDATE_SOURCE_SHA,
     runId: process.env.GITHUB_RUN_ID,
     attempt: process.env.GITHUB_RUN_ATTEMPT,
+    fuzzyKernel: process.env.JDC_CANDIDATE_FUZZY_KERNEL === '1',
   };
   const archiveName = 'UNPUBLISHED-jdc-portable-' + target + '.tar';
   const archivePath = join(await realpath(temp), archiveName);

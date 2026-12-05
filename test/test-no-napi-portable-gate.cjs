@@ -15,7 +15,9 @@ test('portable package never opts into the unapproved N-API binary', () => {
   assert.doesNotMatch(workflow, /^\s+JDC_CANDIDATE_INCLUDE_NATIVE: '1'$/m);
   assert.doesNotMatch(workflow, /\bCompile deny-only native addon from locked source\b/);
   assert.doesNotMatch(workflow, /\bVerify deny-only native addon surface before staging\b/);
-  assert.doesNotMatch(workflow, /\b(?:rustup toolchain|cargo \+1\.91\.1)\b/,
+  const allowedWasmToolchain = 'rustup toolchain install 1.97.0 --profile minimal --target wasm32-unknown-unknown';
+  assert.equal(workflow.split(allowedWasmToolchain).length, 2);
+  assert.doesNotMatch(workflow.replace(allowedWasmToolchain, ''), /\b(?:rustup toolchain|cargo \+1\.91\.1)\b/,
     'Portable candidate must not compile an excluded Rust addon');
   assert.doesNotMatch(workflow, /\bStage Node runtime and native capability\b/);
   assert.match(workflow, /node scripts\/distribution-candidate\.mjs verify/);

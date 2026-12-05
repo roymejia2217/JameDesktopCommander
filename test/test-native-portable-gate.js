@@ -44,10 +44,27 @@ test('portable distribution excludes native authority and retains separate secur
   assert.match(consumerSteps[downloaded].uses, /^actions\/download-artifact@/);
   assert.ok(downloaded < verify, 'the original uploaded archive must be validated before extraction');
   assert.match(consumerSteps[verify].run, /distribution-candidate\.mjs roundtrip/);
+  // The only Rust toolchain commands allowed here install the pinned
+  // compiler and generator for the CPU-only WASM kernel. Native authority
+  // and N-API compilation remain excluded, including from the consumer.
+  const allowedWasmTools = [
+    'rustup toolchain install 1.97.0 --profile minimal --target wasm32-unknown-unknown',
+    "cargo +1.97.0 install wasm-bindgen-cli --version '=0.2.130' --locked",
+  ];
+  assert.equal(config.env?.JDC_CANDIDATE_FUZZY_KERNEL, '1');
+  assert.deepEqual(producerSteps.map(step => step.run ?? '').filter(run => /\b(?:cargo|rustup)\b/.test(run)), allowedWasmTools);
+  assert.ok(producerSteps.some(step => step.run?.trim() === 'npm run build\nnpm run build:fuzzy-kernel'));
+  assert.ok(consumerSteps.some(step => step.env?.RDC_FUZZY_ENGINE === 'wasm' &&
+    step.run?.includes('test/integration/fuzzy-search-mcp.mjs --candidate')));
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['build:fuzzy-kernel'],
+    'cargo +1.97.0 build --locked --manifest-path native/fuzzy-kernel/Cargo.toml --release --target wasm32-unknown-unknown && wasm-bindgen --target nodejs --out-dir dist/tools/fuzzy-kernel --out-name fuzzy_kernel native/fuzzy-kernel/target/wasm32-unknown-unknown/release/rdc_fuzzy_kernel.wasm && shx mv dist/tools/fuzzy-kernel/fuzzy_kernel.js dist/tools/fuzzy-kernel/fuzzy_kernel.cjs');
   for (const steps of [producerSteps, consumerSteps]) {
     assertNoResearchBuild(steps);
-    assert.ok(steps.every(step => !/\b(?:cargo|rustup)\b/.test(step.run ?? '')),
-      'Portable distribution must not build experimental Rust authority');
+    if (steps === consumerSteps) {
+      assert.ok(steps.every(step => !/\b(?:cargo|rustup)\b/.test(step.run ?? '')),
+        'Independent package acceptance must never rebuild Rust authority');
+    }
     assert.ok(steps.every(step =>
       !/native addon from locked source|native dependency lock|native addon surface before staging/i.test(step.name ?? '')),
     'Native ownership proofs belong only to dedicated T011 feasibility CI');

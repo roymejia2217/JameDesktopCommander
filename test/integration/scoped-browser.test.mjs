@@ -85,6 +85,44 @@ test('owned Playwright session drives actual browser controls without ambient pr
   }
 });
 
+test('unowned popup navigation is blocked before HTTP delivery, including redirect endpoints', { timeout: 60000 }, async () => {
+  let popupHits = 0;
+  let foreignHits = 0;
+  const foreign = createServer((_req, res) => { foreignHits++; res.end('foreign'); });
+  foreign.listen(0, '127.0.0.1');
+  await once(foreign, 'listening');
+  const host = createServer((req, res) => {
+    if (req.url === '/popup-hop') {
+      popupHits++;
+      res.writeHead(302, { Location: 'http://127.0.0.1:' + foreign.address().port + '/' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><button onclick="window.open(\'/popup-hop\',\'_blank\')">Open popup</button>');
+  });
+  host.listen(0, '127.0.0.1');
+  await once(host, 'listening');
+  let owner;
+  const signal = new AbortController().signal;
+  try {
+    const origin = 'http://127.0.0.1:' + host.address().port;
+    owner = await startOwnedBrowserSession({ origin, channel: process.env.JDC_BROWSER_ACCEPTANCE_CHANNEL });
+    assert.equal((await owner.execute({ method: 'navigate', url: origin }, signal)).status, 'applied');
+    const snapshot = await owner.execute({ method: 'inspect' }, signal);
+    assert.equal(snapshot.status, 'snapshot');
+    const button = snapshot.elements.find(element => element.name === 'Open popup');
+    assert.ok(button);
+    await owner.execute({ method: 'act', snapshotId: snapshot.snapshotId, elementId: button.id, kind: 'click' }, signal);
+    await owner.close();
+    assert.equal(popupHits, 0, 'An unowned page must not initiate even same-origin HTTP requests');
+    assert.equal(foreignHits, 0, 'An unowned page must not follow a foreign redirect');
+  } finally {
+    await owner?.close();
+    await Promise.all([host, foreign].map(server => new Promise(resolve => server.close(resolve))));
+  }
+});
+
 for (const chained of [false, true]) test('foreign ' + (chained ? 'chained ' : '') + 'redirect is blocked before HTTP delivery', { timeout: 60000 }, async () => {
   let outsideHits = 0;
   const outside = createServer((_req, res) => {

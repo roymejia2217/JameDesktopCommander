@@ -89,7 +89,15 @@ export async function startOwnedBrowserSession(options: Readonly<{ origin: strin
     try {
         browser = await chromium.launch({ channel: options.channel, headless: true, chromiumSandbox: true, timeout: 20000 });
         context = await browser.newContext({ acceptDownloads: false, serviceWorkers: 'block' });
-        await context.route('**/*', route => admittedUrl(route.request().url(), origin) ? route.continue() : route.abort());
+        await context.route('**/*', route => {
+            const request = route.request();
+            // A popup's initial request can precede the context's page event.
+            // Missing frame ownership is not evidence of an admitted page.
+            let owned = false;
+            try { owned = request.frame().page() === page; }
+            catch { /* No independently observed frame: deny. */ }
+            return owned && admittedUrl(request.url(), origin) ? route.continue() : route.abort();
+        });
         await context.routeWebSocket('**/*', socket => socket.close());
         page = await context.newPage();
         // Playwright routes the initial request only. Use the Chromium

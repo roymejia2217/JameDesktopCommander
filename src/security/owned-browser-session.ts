@@ -92,6 +92,17 @@ export async function startOwnedBrowserSession(options: Readonly<{ origin: strin
         await context.route('**/*', route => admittedUrl(route.request().url(), origin) ? route.continue() : route.abort());
         await context.routeWebSocket('**/*', socket => socket.close());
         page = await context.newPage();
+        // Playwright routes the initial request only. Use the Chromium
+        // request-stage Fetch domain on the assigned page for redirect hops.
+        // This does not replace an independently enforced OS egress policy.
+        const fetchSession = await context.newCDPSession(page);
+        fetchSession.on('Fetch.requestPaused', event => {
+            const decision = admittedUrl(event.request.url, origin)
+                ? fetchSession.send('Fetch.continueRequest', { requestId: event.requestId })
+                : fetchSession.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' });
+            void decision.catch(() => { void close().catch(() => {}); });
+        });
+        await fetchSession.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
         page.setDefaultTimeout(actionTimeout);
         page.setDefaultNavigationTimeout(actionTimeout);
         context.on('page', candidate => { if (candidate !== page) void close().catch(() => {}); });

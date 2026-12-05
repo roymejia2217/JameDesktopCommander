@@ -9,6 +9,11 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 test('owned Playwright session drives actual browser controls without ambient profiles', { timeout: 60000 }, async () => {
   const host = createServer((req, res) => {
+    if (req.url === '/same-origin-redirect') {
+      res.writeHead(302, { Location: '/' });
+      res.end();
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html><title>RDC browser fixture</title>
       <label for="name">Fixture name</label><input id="name">
@@ -40,7 +45,7 @@ test('owned Playwright session drives actual browser controls without ambient pr
       const result = await client.callTool({ name, arguments: args });
       return result.structuredContent;
     };
-    assert.equal((await run({ method: 'navigate', url: origin + '/' })).status, 'applied');
+    assert.equal((await run({ method: 'navigate', url: origin + '/same-origin-redirect' })).status, 'applied');
     async function act(name, kind, value) {
       const snapshot = await run({ method: 'inspect' });
       assert.equal(snapshot.status, 'snapshot');
@@ -80,14 +85,15 @@ test('owned Playwright session drives actual browser controls without ambient pr
   }
 });
 
-test('cross-origin redirect retires the browser action session (not a network-isolation proof)', { timeout: 60000 }, async () => {
+for (const chained of [false, true]) test('foreign ' + (chained ? 'chained ' : '') + 'redirect is blocked before HTTP delivery', { timeout: 60000 }, async () => {
   let outsideHits = 0;
   const outside = createServer((_req, res) => {
     outsideHits++;
     res.end('<!doctype html><title>Foreign fixture</title><button>Not admitted</button>');
   });
-  const admitted = createServer((_req, res) => {
-    res.writeHead(302, { Location: 'http://127.0.0.1:' + outside.address().port + '/' });
+  const admitted = createServer((req, res) => {
+    const location = chained && req.url === '/' ? '/hop' : 'http://127.0.0.1:' + outside.address().port + '/';
+    res.writeHead(302, { Location: location });
     res.end();
   });
   outside.listen(0, '127.0.0.1');
@@ -104,9 +110,8 @@ test('cross-origin redirect retires the browser action session (not a network-is
     assert.equal((await owner.execute({ method: 'navigate', url: origin }, signal)).status, 'outcomeUnknown');
     assert.equal((await owner.execute({ method: 'inspect' }, signal)).status, 'outcomeUnknown');
     assert.equal((await owner.execute({ method: 'navigate', url: origin }, signal)).status, 'outcomeUnknown');
-    // The route API is not an egress firewall. Record the measured behavior
-    // without treating a network request to the foreign fixture as success.
-    console.info('BROWSER_REDIRECT_DIAGNOSTIC_FOREIGN_HTTP_REQUESTS=' + outsideHits);
+    // This verifies HTTP redirect delivery, not an OS network isolation boundary.
+    assert.equal(outsideHits, 0, 'Foreign redirect target must never receive a request');
   } finally {
     await owner?.close();
     await Promise.all([outside, admitted].map(server => new Promise(resolve => server.close(resolve))));

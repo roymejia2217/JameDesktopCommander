@@ -8,7 +8,7 @@ namespace DesktopCommander.UiBridge;
 /// session's UIA worker. Stream ownership and authenticated peer custody
 /// remain the responsibility of the protected launcher.
 /// </summary>
-internal sealed class SemanticActionStream(SemanticActionProtocol protocol)
+internal sealed class SemanticActionStream(SemanticActionProtocol protocol, TimeSpan? frameDeadline = null)
 {
     private const int MaxRequest = 32 * 1024;
     private const int MaxReply = 8 * 1024 * 1024;
@@ -24,11 +24,13 @@ internal sealed class SemanticActionStream(SemanticActionProtocol protocol)
             var header = new byte[4];
             while (true)
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-                deadline.CancelAfter(TimeSpan.FromSeconds(15));
-                var signal = deadline.Token;
-                var first = input.ReadAsync(header.AsMemory(0, 1), signal).AsTask().GetAwaiter().GetResult();
+                // Idle is bounded by the independently owned session grant;
+                // only an entered frame consumes its transmission deadline.
+                var first = input.ReadAsync(header.AsMemory(0, 1), cancellation).AsTask().GetAwaiter().GetResult();
                 if (first == 0) return;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                deadline.CancelAfter(frameDeadline ?? TimeSpan.FromSeconds(15));
+                var signal = deadline.Token;
                 input.ReadExactlyAsync(header.AsMemory(1), signal).AsTask().GetAwaiter().GetResult();
                 var length = BinaryPrimitives.ReadUInt32BigEndian(header);
                 if (length is < 1 or > MaxRequest) throw new InvalidDataException("Invalid semantic frame.");

@@ -5,9 +5,12 @@
 use crate::IdentityDenied;
 use std::{
     mem::size_of,
-    os::windows::io::{AsRawHandle, BorrowedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
@@ -15,7 +18,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx,
     WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_UNLOCK,
 };
-use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{GetProcessId, SetEvent, WaitForSingleObject};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SessionObservation {
@@ -99,6 +102,51 @@ fn observe(id: u32) -> Result<SessionObservation, IdentityDenied> {
     unsafe { decode_observation(buffer.0.cast(), bytes as usize, id) }
 }
 
+/// Cloneable one-way revocation capability, not an admission capability.
+/// A trusted service control callback can signal it without borrowing or
+/// locking the worker, even during a pending native I/O operation.
+#[derive(Clone)]
+pub struct SessionRevocation {
+    session: u32,
+    state: Arc<RevocationState>,
+}
+struct RevocationState {
+    revoked: AtomicBool,
+    event: OwnedHandle,
+}
+impl SessionRevocation {
+    pub(super) fn new(session: u32) -> Result<Self, IdentityDenied> {
+        Ok(Self {
+            session,
+            state: Arc::new(RevocationState {
+                revoked: AtomicBool::new(false),
+                event: crate::windows_bounded_pipe_io::event()?,
+            }),
+        })
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.state.revoked.load(Ordering::Acquire)
+    }
+
+    pub fn revoke(&self) {
+        self.state.revoked.store(true, Ordering::Release);
+        // The event is retained for every outstanding wait. If the OS
+        // refuses the signal, the atomic fence still denies later entry.
+        unsafe { SetEvent(self.state.event.as_raw_handle()) };
+    }
+
+    pub fn session_changed(&self, id: u32) {
+        if id == self.session {
+            self.revoke();
+        }
+    }
+
+    pub(super) fn event(&self) -> BorrowedHandle<'_> {
+        self.state.event.as_handle()
+    }
+}
+
 /// Terminal eligibility fence for one logon/connection incarnation.
 /// The caller is responsible for independent authorization and process custody.
 /// A successful check never authenticates a peer, and is not transferable.
@@ -107,7 +155,7 @@ fn observe(id: u32) -> Result<SessionObservation, IdentityDenied> {
 pub struct SessionLease {
     original: SessionObservation,
     expires: Instant,
-    revoked: AtomicBool,
+    revocation: SessionRevocation,
 }
 
 impl SessionLease {
@@ -126,8 +174,12 @@ impl SessionLease {
         Ok(Self {
             original,
             expires: now.checked_add(duration).ok_or(IdentityDenied)?,
-            revoked: AtomicBool::new(false),
+            revocation: SessionRevocation::new(original.id)?,
         })
+    }
+
+    pub fn revocation(&self) -> SessionRevocation {
+        self.revocation.clone()
     }
 
     pub(crate) fn session_id(&self) -> u32 {
@@ -144,7 +196,7 @@ impl SessionLease {
     }
 
     pub fn check(&self) -> Result<(), IdentityDenied> {
-        if self.revoked.load(Ordering::Acquire) {
+        if self.revocation.is_revoked() {
             return Err(IdentityDenied);
         }
         self.check_observation(observe(self.original.id), Instant::now())
@@ -169,8 +221,7 @@ impl SessionLease {
                 && session == self.original.id
                 && unsafe { WaitForSingleObject(raw, 0) } == WAIT_TIMEOUT
         };
-        if !matches() || self.check().is_err() || !matches() || self.revoked.load(Ordering::Acquire)
-        {
+        if !matches() || self.check().is_err() || !matches() || self.revocation.is_revoked() {
             self.revoke();
             return Err(IdentityDenied);
         }
@@ -186,7 +237,7 @@ impl SessionLease {
             self.revoke();
             return Err(IdentityDenied);
         }
-        if self.revoked.load(Ordering::Acquire) {
+        if self.revocation.is_revoked() {
             return Err(IdentityDenied);
         }
         Ok(())
@@ -196,14 +247,12 @@ impl SessionLease {
     /// Conservative: every change to the admitted session retires the grant.
     /// No reconnect/unlock event can restore it. Other sessions are irrelevant.
     pub fn session_changed(&self, id: u32) {
-        if id == self.original.id {
-            self.revoke();
-        }
+        self.revocation.session_changed(id);
     }
 
     /// Nonblocking so that the SCM handler never waits on a UIA provider.
     pub fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
+        self.revocation.revoke();
     }
 }
 

@@ -173,3 +173,60 @@ fn unknown_outcome_retires_the_channel_without_replay() {
     drop(pipe);
     child.join().unwrap();
 }
+
+#[test]
+fn pending_reply_cancels_when_service_revokes_session() {
+    use std::sync::mpsc;
+    // A private kernel event from the same revocation implementation that
+    // SCM will hold; this fixture does not acquire a desktop grant.
+    let revocation = crate::windows_interaction_session::SessionRevocation::new(1).unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!(r"\\.\pipe\RDC-410-cancel-{}-{stamp}", std::process::id());
+    let mut pipe = InteractionPipe::create_raw(&name, ptr::null()).unwrap();
+    pipe.bind_revocation(revocation.clone());
+    let grant = grant_bytes(42, 123, 256, 60).unwrap();
+    let (entered, observed) = mpsc::sync_channel(0);
+    let (release, released) = mpsc::sync_channel(0);
+    let child = thread::spawn(move || {
+        let mut client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(name)
+            .unwrap();
+        client.write_all(b"R").unwrap();
+        let mut received = [0; 28];
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(received, grant);
+        client.write_all(b"A").unwrap();
+        let mut header = [0; 4];
+        client.read_exact(&mut header).unwrap();
+        let mut input = vec![0; u32::from_be_bytes(header) as usize];
+        client.read_exact(&mut input).unwrap();
+        entered.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(matches!(client.read(&mut [0; 1]), Ok(0) | Err(_)));
+    });
+    pipe.exchange(&grant, || Ok(()), || Ok(())).unwrap();
+    let signal = thread::spawn(move || {
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        revocation.session_changed(2);
+        assert!(!revocation.is_revoked());
+        revocation.session_changed(1);
+        assert!(revocation.is_revoked());
+    });
+    let start = Instant::now();
+    assert!(pipe.roundtrip(b"{}", || Ok(()), || Ok(())).is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "revocation must interrupt the pending reply, not wait for the 15s deadline"
+    );
+    assert!(pipe.roundtrip(b"{}", || Ok(()), || Ok(())).is_err());
+    drop(pipe);
+    release.send(()).unwrap();
+    signal.join().unwrap();
+    child.join().unwrap();
+}

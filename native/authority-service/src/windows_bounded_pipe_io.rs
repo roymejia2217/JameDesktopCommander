@@ -15,7 +15,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::ReadFile,
     System::{
         Pipes::ConnectNamedPipe,
-        Threading::{CreateEventW, WaitForSingleObject},
+        Threading::{CreateEventW, WaitForMultipleObjects, WaitForSingleObject},
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     },
 };
@@ -67,6 +67,17 @@ pub(super) fn finish(
     millis: u32,
     on_failure: impl FnOnce(Progress),
 ) -> Result<usize, IdentityDenied> {
+    finish_cancellable(pipe, ov, started, millis, None, on_failure)
+}
+
+pub(super) fn finish_cancellable(
+    pipe: BorrowedHandle<'_>,
+    ov: &mut OVERLAPPED,
+    started: i32,
+    millis: u32,
+    cancel: Option<BorrowedHandle<'_>>,
+    on_failure: impl FnOnce(Progress),
+) -> Result<usize, IdentityDenied> {
     if started == 0 {
         let error = unsafe { GetLastError() };
         if error != ERROR_IO_PENDING {
@@ -75,8 +86,16 @@ pub(super) fn finish(
             }
             return Err(IdentityDenied);
         }
-        let wait = unsafe { WaitForSingleObject(ov.hEvent, millis) };
-        if wait != WAIT_OBJECT_0 {
+        let (wait, completed) = if let Some(cancel) = cancel {
+            // Cancellation first: if both events are signaled, discard.
+            let handles = [cancel.as_raw_handle(), ov.hEvent];
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) };
+            (wait, wait == WAIT_OBJECT_0 + 1)
+        } else {
+            let wait = unsafe { WaitForSingleObject(ov.hEvent, millis) };
+            (wait, wait == WAIT_OBJECT_0)
+        };
+        if !completed {
             unsafe { CancelIoEx(pipe.as_raw_handle(), ov) };
             if unsafe { WaitForSingleObject(ov.hEvent, 5000) } != WAIT_OBJECT_0 {
                 std::process::abort();
@@ -113,28 +132,61 @@ pub(super) fn finish(
         }
         return Err(IdentityDenied);
     }
+    check_cancel(cancel)?;
     Ok(count as usize)
 }
+
+fn check_cancel(cancel: Option<BorrowedHandle<'_>>) -> Result<(), IdentityDenied> {
+    if cancel.is_some_and(|h| unsafe { WaitForSingleObject(h.as_raw_handle(), 0) } != WAIT_TIMEOUT)
+    {
+        return Err(IdentityDenied);
+    }
+    Ok(())
+}
+
 pub(super) fn connect(pipe: BorrowedHandle<'_>, end: Instant) -> Result<(), IdentityDenied> {
+    connect_cancellable(pipe, end, None)
+}
+pub(super) fn connect_cancellable(
+    pipe: BorrowedHandle<'_>,
+    end: Instant,
+    cancel: Option<BorrowedHandle<'_>>,
+) -> Result<(), IdentityDenied> {
+    check_cancel(cancel)?;
     let event = event()?;
     let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
     ov.hEvent = event.as_raw_handle();
     let millis = remaining(end)?;
     let started = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), &mut ov) };
     if started == 0 && unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
-        return Ok(());
+        return check_cancel(cancel);
     }
-    finish(pipe, &mut ov, started, millis, |_| {})?;
+    if cancel.is_some() {
+        finish_cancellable(pipe, &mut ov, started, millis, cancel, |_| {})?;
+    } else {
+        finish(pipe, &mut ov, started, millis, |_| {})?;
+    }
     Ok(())
 }
 pub(super) fn read_checked(
     pipe: BorrowedHandle<'_>,
+    data: &mut [u8],
+    end: Instant,
+    progress: &mut impl FnMut(Progress),
+    attest: impl FnMut() -> Result<(), IdentityDenied>,
+) -> Result<(), IdentityDenied> {
+    read_checked_cancellable(pipe, data, end, None, progress, attest)
+}
+pub(super) fn read_checked_cancellable(
+    pipe: BorrowedHandle<'_>,
     mut data: &mut [u8],
     end: Instant,
+    cancel: Option<BorrowedHandle<'_>>,
     progress: &mut impl FnMut(Progress),
     mut attest: impl FnMut() -> Result<(), IdentityDenied>,
 ) -> Result<(), IdentityDenied> {
     while !data.is_empty() {
+        check_cancel(cancel)?;
         let event = event()?;
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = event.as_raw_handle();
@@ -149,7 +201,11 @@ pub(super) fn read_checked(
                 &mut ov,
             )
         };
-        let count = finish(pipe, &mut ov, started, millis, &mut *progress)?;
+        let count = if cancel.is_some() {
+            finish_cancellable(pipe, &mut ov, started, millis, cancel, &mut *progress)?
+        } else {
+            finish(pipe, &mut ov, started, millis, &mut *progress)?
+        };
         if count == 0 || count > capacity || Instant::now() >= end {
             return Err(IdentityDenied);
         }

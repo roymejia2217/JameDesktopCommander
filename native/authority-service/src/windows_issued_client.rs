@@ -457,8 +457,9 @@ impl CrossSessionInteractionWorker {
         Self::validate_image_path(&image)?;
         let directory_pin = Self::open_payload(&directory, true, token.user_sid())?;
         let image_pin = Self::open_payload(&image, false, token.user_sid())?;
-        let pipe =
+        let mut pipe =
             crate::windows_interaction_pipe::InteractionPipe::create(channel_id, token.user_sid())?;
+        pipe.bind_revocation(lease.revocation());
         let job = crate::windows_sdk_job::SdkJob::new_local()?;
         let child = Self::create_suspended(&token, &image, channel_id, &job)?;
         token

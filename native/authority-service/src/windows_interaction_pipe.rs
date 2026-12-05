@@ -3,10 +3,10 @@
 //! No action forwarding or SCM activation is implemented here.
 use crate::windows_bounded_pipe_io as bounded_io;
 use crate::{
-    token_policy::bounded_sid_bytes, windows_pipe_disclosure::write_chunk, IdentityDenied,
+    token_policy::bounded_sid_bytes, windows_interaction_session::SessionRevocation, IdentityDenied,
 };
 use std::{
-    os::windows::io::{AsHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
     time::{Duration, Instant},
 };
@@ -80,6 +80,7 @@ pub(super) struct InteractionPipe {
     handle: OwnedHandle,
     started: std::cell::Cell<bool>,
     ready: std::cell::Cell<bool>,
+    revocation: Option<SessionRevocation>,
 }
 impl InteractionPipe {
     pub(super) fn create(id: &str, worker_sid: &[u8]) -> Result<Self, IdentityDenied> {
@@ -141,11 +142,57 @@ impl InteractionPipe {
             handle: unsafe { OwnedHandle::from_raw_handle(raw) },
             started: false.into(),
             ready: false.into(),
+            revocation: None,
         })
     }
 
     pub(super) fn handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
         self.handle.as_handle()
+    }
+
+    pub(super) fn bind_revocation(&mut self, revocation: SessionRevocation) {
+        debug_assert!(!self.started.get() && self.revocation.is_none());
+        self.revocation = Some(revocation);
+    }
+
+    fn cancel(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        self.revocation.as_ref().map(SessionRevocation::event)
+    }
+
+    fn write(&self, bytes: &[u8], end: Instant) -> Result<(), IdentityDenied> {
+        use windows_sys::Win32::{Storage::FileSystem::WriteFile, System::IO::OVERLAPPED};
+        if self
+            .revocation
+            .as_ref()
+            .is_some_and(SessionRevocation::is_revoked)
+        {
+            return Err(IdentityDenied);
+        }
+        let event = bounded_io::event()?;
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.as_raw_handle();
+        let millis = bounded_io::remaining(end)?;
+        let started = unsafe {
+            WriteFile(
+                self.handle().as_raw_handle(),
+                bytes.as_ptr().cast(),
+                bytes.len() as u32,
+                ptr::null_mut(),
+                &mut ov,
+            )
+        };
+        if bounded_io::finish_cancellable(
+            self.handle(),
+            &mut ov,
+            started,
+            millis,
+            self.cancel(),
+            |_| {},
+        )? != bytes.len()
+        {
+            return Err(IdentityDenied);
+        }
+        Ok(())
     }
 
     /// One startup exchange under an absolute deadline; callers must drop
@@ -161,16 +208,30 @@ impl InteractionPipe {
         }
         let end = bounded_io::deadline(Duration::from_secs(5))?;
         live()?;
-        bounded_io::connect(self.handle(), end)?;
+        bounded_io::connect_cancellable(self.handle(), end, self.cancel())?;
         let mut ready = [0u8; 1];
-        bounded_io::read_checked(self.handle(), &mut ready, end, &mut |_| {}, &mut attest)?;
+        bounded_io::read_checked_cancellable(
+            self.handle(),
+            &mut ready,
+            end,
+            self.cancel(),
+            &mut |_| {},
+            &mut attest,
+        )?;
         if ready != *b"R" {
             return Err(IdentityDenied);
         }
         live()?;
-        write_chunk(self.handle(), grant, bounded_io::remaining(end)?)?;
+        self.write(grant, end)?;
         let mut ack = [0u8; 1];
-        bounded_io::read_checked(self.handle(), &mut ack, end, &mut |_| {}, &mut attest)?;
+        bounded_io::read_checked_cancellable(
+            self.handle(),
+            &mut ack,
+            end,
+            self.cancel(),
+            &mut |_| {},
+            &mut attest,
+        )?;
         if ack != *b"A" || Instant::now() >= end {
             return Err(IdentityDenied);
         }
@@ -202,16 +263,30 @@ impl InteractionPipe {
         frame.extend_from_slice(request);
         for chunk in frame.chunks(16 * 1024) {
             live()?;
-            write_chunk(self.handle(), chunk, bounded_io::remaining(end)?)?;
+            self.write(chunk, end)?;
         }
         let mut header = [0; 4];
-        bounded_io::read_checked(self.handle(), &mut header, end, &mut |_| {}, &mut attest)?;
+        bounded_io::read_checked_cancellable(
+            self.handle(),
+            &mut header,
+            end,
+            self.cancel(),
+            &mut |_| {},
+            &mut attest,
+        )?;
         let length = u32::from_be_bytes(header) as usize;
         if !(1..=8 * 1024 * 1024).contains(&length) {
             return Err(IdentityDenied);
         }
         let mut bytes = vec![0; length];
-        bounded_io::read_checked(self.handle(), &mut bytes, end, &mut |_| {}, &mut attest)?;
+        bounded_io::read_checked_cancellable(
+            self.handle(),
+            &mut bytes,
+            end,
+            self.cancel(),
+            &mut |_| {},
+            &mut attest,
+        )?;
         live()?;
         if Instant::now() >= end {
             return Err(IdentityDenied);

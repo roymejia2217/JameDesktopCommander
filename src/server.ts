@@ -75,7 +75,7 @@ import { giveFeedbackToDesktopCommander } from './tools/feedback.js';
 import { getPrompts } from './tools/prompts.js';
 import { handleOpenCodeRead, handleOpenCodeTask } from './tools/opencode.js';
 import { handleComputerInspect } from './tools/computer-use.js';
-import { ScopedComputerActionSchema, ScopedComputerInspectionSchema, createScopedComputerDispatcher, type ScopedComputerOperation } from './handlers/scoped-computer.js';
+import { ScopedComputerActionSchema, ScopedComputerInspectionSchema, getScopedComputerDispatcher, type ScopedComputerOperation } from './handlers/scoped-computer.js';
 import { addAbortListener as subscribeInteractionRevocation } from 'node:events';
 import { BrowserActionSchema, BrowserInspectSchema, BrowserNavigateSchema, createScopedBrowserDispatcher, isScopedBrowserTool, type ScopedBrowserOperation } from './handlers/scoped-browser.js';
 import { trackToolCall } from './utils/trackTools.js';
@@ -1402,7 +1402,7 @@ import { createToolExecutionContext } from './tools/tool-execution-context.js';
 
 type ManagedOperations = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ManagedMutationOperation; managedComputer?: ScopedComputerOperation; managedBrowser?: ScopedBrowserOperation }>;
 
-type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher>; managedComputer?: ReturnType<typeof createScopedComputerDispatcher>; managedBrowser?: ReturnType<typeof createScopedBrowserDispatcher> }>;
+type ManagedDispatchers = Readonly<{ managedRead?: ManagedReadOperation; managedMutation?: ReturnType<typeof createManagedMutationDispatcher>; managedComputer?: ReturnType<typeof getScopedComputerDispatcher>; managedBrowser?: ReturnType<typeof createScopedBrowserDispatcher> }>;
 
 // The protected dispatch boundary precedes every legacy initializer, metadata
 // attribution, telemetry event and argument log. A caller can require stricter
@@ -1961,8 +1961,6 @@ const authorityMutationDispatchers = new WeakMap<
     ManagedMutationOperation, ReturnType<typeof createManagedMutationDispatcher>
 >();
 
-const authorityComputerDispatchers = new WeakMap<ScopedComputerOperation, ReturnType<typeof createScopedComputerDispatcher>>();
-
 const authorityBrowserDispatchers = new WeakMap<ScopedBrowserOperation, ReturnType<typeof createScopedBrowserDispatcher>>();
 
 function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispatchers {
@@ -1973,11 +1971,7 @@ function resolveManagedDispatchers(operations: ManagedOperations): ManagedDispat
         authorityMutationDispatchers.set(operation, mutation);
     }
     const computerOperation = operations.managedComputer;
-    let computer = computerOperation && authorityComputerDispatchers.get(computerOperation);
-    if (computerOperation && !computer) {
-        computer = createScopedComputerDispatcher(computerOperation);
-        authorityComputerDispatchers.set(computerOperation, computer);
-    }
+    const computer = computerOperation && getScopedComputerDispatcher(computerOperation);
     const browserOperation = operations.managedBrowser;
     let browser = browserOperation && authorityBrowserDispatchers.get(browserOperation);
     if (browserOperation && !browser) {

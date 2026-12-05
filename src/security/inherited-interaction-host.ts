@@ -1,7 +1,7 @@
 import { Socket } from 'node:net';
 import type { ManagedMcpTls } from './managed-mcp-http.js';
 import { createIssuedScopedComputerSession } from '../handlers/scoped-computer.js';
-import { startScopedInteractionMcpHttpsEndpoint } from '../server.js';
+import { startScopedComputerMcpHttpsEndpoint } from './scoped-computer-host.js';
 
 /**
  * The native SCM host passes its already authenticated, connected duplex
@@ -15,9 +15,9 @@ export async function startInheritedInteractionHost(
     signal.throwIfAborted();
     const channel = new Socket({ fd: 0, readable: true, writable: true });
     const computer = createIssuedScopedComputerSession(channel, channel, () => {});
-    let owner: Awaited<ReturnType<typeof startScopedInteractionMcpHttpsEndpoint>> | undefined;
+    let owner: Awaited<ReturnType<typeof startScopedComputerMcpHttpsEndpoint>> | undefined;
     try {
-        owner = await startScopedInteractionMcpHttpsEndpoint(pki, { computer }, port, signal);
+        owner = await startScopedComputerMcpHttpsEndpoint(pki, computer, port, signal);
         // Exact ready marker before any framed request. The native service
         // does not enter its relay loop until the listener is actually bound.
         await new Promise<void>((resolve, reject) => {

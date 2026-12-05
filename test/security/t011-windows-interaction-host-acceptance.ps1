@@ -65,7 +65,7 @@ function Remove-OwnedService([string]$name) {
 try {
     if ((Test-Path -LiteralPath $stage) -or (Get-Service -Name $launcher,$hostService -ErrorAction SilentlyContinue)) { throw 'E_HOST_FIXTURE_COLLISION' }
     $native = Join-Path $repo 'native/authority-service/target/debug'
-    foreach ($source in @((Join-Path $native 'jdc-interaction-scm-proof.exe'),(Join-Path $native 'rdc-interaction-host.exe'),(Join-Path $repo 'dist/interaction-host.js'))) {
+    foreach ($source in @((Join-Path $native 'jdc-interaction-scm-proof.exe'),(Join-Path $native 'rdc-interaction-host.exe'),(Join-Path $repo 'dist/interaction-host.bundle.mjs'))) {
         if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw 'E_HOST_ARTIFACT_MISSING' }
     }
     New-Item -ItemType Directory -Path $stage | Out-Null
@@ -90,15 +90,10 @@ try {
     $hostSid = ([Security.Principal.NTAccount]::new($hostAccount)).Translate([Security.Principal.SecurityIdentifier])
     Set-ExactRoot $stage @($hostSid)
     Set-ExactRoot $launcherExe @()
-    # Standard locked production dependency installation, no lifecycle scripts.
-    Copy-Item -LiteralPath (Join-Path $repo 'package.json'),(Join-Path $repo 'package-lock.json') -Destination $hostRoot
-    Push-Location $hostRoot
-    try {
-        npm ci --omit=dev --ignore-scripts --no-audit --no-fund --prefer-offline
-        if ($LASTEXITCODE -ne 0) { throw 'E_HOST_NPM_CI' }
-    } finally { Pop-Location }
-    Copy-Item -LiteralPath (Join-Path $repo 'dist') -Destination $hostRoot -Recurse
-    New-Item -ItemType Directory -Path (Join-Path $hostRoot 'runtime'),(Join-Path $hostRoot 'pki') | Out-Null
+    # The locked build's isolated esbuild artifact has no external npm
+    # modules. Never stage or load the ambient application dependency tree.
+    New-Item -ItemType Directory -Path (Join-Path $hostRoot 'dist'),(Join-Path $hostRoot 'runtime'),(Join-Path $hostRoot 'pki') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repo 'dist/interaction-host.bundle.mjs') -Destination (Join-Path $hostRoot 'dist/interaction-host.bundle.mjs')
     Copy-Item -LiteralPath $node -Destination (Join-Path $hostRoot 'runtime/node.exe')
     $pki = Join-Path $stage 'fixture-pki'
     New-Item -ItemType Directory -Path $pki | Out-Null
@@ -124,7 +119,7 @@ try {
     # Verify critical objects before SCM; the native service verifies every
     # payload descendant again at startup.
     $expected = @('S-1-5-18','S-1-5-32-544',$hostSid.Value)
-    foreach ($item in @(Get-Item -LiteralPath $hostRoot,$hostExe,(Join-Path $hostRoot 'runtime/node.exe'),(Join-Path $hostRoot 'dist/interaction-host.js'),(Join-Path $hostRoot 'pki/server.key'))) {
+    foreach ($item in @(Get-Item -LiteralPath $hostRoot,$hostExe,(Join-Path $hostRoot 'runtime/node.exe'),(Join-Path $hostRoot 'dist/interaction-host.bundle.mjs'),(Join-Path $hostRoot 'pki/server.key'))) {
         $acl = Get-Acl -LiteralPath $item.FullName
         $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
         if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $admin.Value -or $rules.Count -ne 3) { throw 'E_HOST_EXACT_ACL' }

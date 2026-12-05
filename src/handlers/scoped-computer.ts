@@ -2,7 +2,7 @@ import { addAbortListener } from 'node:events';
 import { z } from 'zod';
 import type { Readable, Writable } from 'node:stream';
 import type { ServerResult } from '../types.js';
-import { SnapshotSchema } from '../tools/computer-use.js';
+import { SnapshotSchema } from '../tools/computer-snapshot-schema.js';
 
 const elementId = z.string().regex(/^e[0-9]{1,3}$/u);
 const snapshotId = z.string().regex(/^[a-f0-9]{32}$/u);
@@ -106,6 +106,18 @@ export function createScopedComputerDispatcher(operation: ScopedComputerOperatio
             busy = false;
         }
     };
+}
+
+const authorityDispatchers = new WeakMap<ScopedComputerOperation, ReturnType<typeof createScopedComputerDispatcher>>();
+
+/** One dispatcher per startup-owned operation, independent of MCP composition. */
+export function getScopedComputerDispatcher(operation: ScopedComputerOperation) {
+    let dispatch = authorityDispatchers.get(operation);
+    if (!dispatch) {
+        dispatch = createScopedComputerDispatcher(operation);
+        authorityDispatchers.set(operation, dispatch);
+    }
+    return dispatch;
 }
 
 /** Bound, preconnected byte streams owned by an independently issued launcher.

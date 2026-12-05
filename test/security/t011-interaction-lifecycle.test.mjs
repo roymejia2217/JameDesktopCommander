@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { connect } from 'node:net';
 import { PassThrough } from 'node:stream';
 import { createIssuedScopedComputerSession } from '../../dist/handlers/scoped-computer.js';
-import { startScopedInteractionMcpHttpsEndpoint } from '../../dist/server.js';
+import { startScopedComputerMcpHttpsEndpoint } from '../../dist/security/scoped-computer-host.js';
 import { makeFixturePki } from './support/t011-pinned-mcp-https.mjs';
 
 test('cancelled startup retires the already issued native resource without starting the listener', async () => {
@@ -17,7 +17,7 @@ test('cancelled startup retires the already issued native resource without start
   let closed = 0;
   let calls = 0;
   const computer = { signal: new AbortController().signal, execute: async () => { calls++; }, close: () => { closed++; } };
-  await assert.rejects(startScopedInteractionMcpHttpsEndpoint({}, { computer }, 0, grant.signal), { name: 'AbortError' });
+  await assert.rejects(startScopedComputerMcpHttpsEndpoint({}, computer, 0, grant.signal), { name: 'AbortError' });
   assert.equal(closed, 1);
   assert.equal(calls, 0);
 });
@@ -32,7 +32,7 @@ test('native idle disconnect retires the authenticated MCP listener without anot
   let owner;
   try {
     const pki = await makeFixturePki(dir);
-    owner = await startScopedInteractionMcpHttpsEndpoint(pki, { computer }, 0, grant.signal);
+    owner = await startScopedComputerMcpHttpsEndpoint(pki, computer, 0, grant.signal);
     const tools = await new Promise((resolve, reject) => {
       const req = request({ hostname: '127.0.0.1', port: owner.port, path: '/mcp', method: 'POST',
         ca: pki.ca, ...pki.host, agent: false,
@@ -95,7 +95,7 @@ test('interaction shutdown cancels an admitted in-flight operation and closes na
       },
       close: () => { closed++; },
     };
-    owner = await startScopedInteractionMcpHttpsEndpoint(pki, { computer }, 0, grant.signal);
+    owner = await startScopedComputerMcpHttpsEndpoint(pki, computer, 0, grant.signal);
     req = request({ hostname: '127.0.0.1', port: owner.port, path: '/mcp', method: 'POST',
       ca: pki.ca, ...pki.host, agent: false,
       headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' } });

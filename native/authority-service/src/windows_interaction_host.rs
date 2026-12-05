@@ -140,7 +140,7 @@ impl HostPayload {
         }
         let mut pins = vec![verify_tree(root, sid, completed)?];
         let node = root.join("runtime/node.exe");
-        let entry = root.join("dist/interaction-host.js");
+        let entry = root.join("dist/interaction-host.bundle.mjs");
         for file in [
             &image,
             &node,
